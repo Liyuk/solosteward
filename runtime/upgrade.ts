@@ -225,7 +225,7 @@ async function runGit(
   return new Promise((resolve, reject) => {
     const child = spawnFn('git', ['-C', repoRoot, ...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
-    } as Parameters<ProcessSpawn>[2]);
+    });
     let stdout = '';
     let stderr = '';
     child.stdout?.on('data', (chunk) => { stdout += chunk.toString(); });

@@ -27,7 +27,7 @@ import type { LaneForge } from './lanes.ts';
 import type { WebhookFetch } from './outbox.ts';
 import type { ProjectRecord, SupervisorSession } from './registry.ts';
 import type { ControlWakeResult, OutboxSink, SupervisorAction, SupervisorBinding } from './supervisor-control.ts';
-import type { ProcessSpawn } from './types.ts';
+import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn } from './types.ts';
 import {
   activateInstalledPin,
   candidateInstallDir,
@@ -227,7 +227,12 @@ export async function resolveProductionClients(
 
 function childSpawn(parent: ProcessSpawn | undefined, env: NodeJS.ProcessEnv): ProcessSpawn {
   if (parent) return parent;
-  return (command, args, options) => spawn(command, args, { ...options, env: options.env ?? env });
+  return (command, args, options) => spawn(command, args, {
+    ...options,
+    env: options.env ?? env,
+    // Default pipes leave stdin open; CLIs such as `pi -p` then wait for EOF until the harness timeout.
+    stdio: options.stdio ?? CAPTURE_STDIO,
+  });
 }
 
 export function productionUsageSpawn(workspace: string, spawnFn: ProcessSpawn): ProcessSpawn {
@@ -359,6 +364,7 @@ function runExamScorerViaSpawn(
   const script = examScorerScriptPath(packageRoot);
   return new Promise((resolve, reject) => {
     const child = spawnFn(process.execPath, [script, '--workspace', workspace], { cwd: packageRoot });
+    closeChildStdin(child);
     let out = '';
     let err = '';
     child.stdout?.on('data', (chunk) => { out += String(chunk); });

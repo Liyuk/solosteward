@@ -28,14 +28,16 @@ import {
 } from './upgrade.ts';
 import { openInbox, type InboxRow } from './inbox.ts';
 import { maybeWriteHeartbeat } from './heartbeat.ts';
-import type {
-  AdapterNativeRunner,
-  CreateAdapterDeps,
-  HarnessAdapter,
-  RoleRequest,
-  RoleResult,
-  ProcessSpawn,
-  SpawnHandle,
+import {
+  CAPTURE_STDIO,
+  closeChildStdin,
+  type AdapterNativeRunner,
+  type CreateAdapterDeps,
+  type HarnessAdapter,
+  type RoleRequest,
+  type RoleResult,
+  type ProcessSpawn,
+  type SpawnHandle,
 } from './types.ts';
 
 export const CONFIG_REFUSAL = 78;
@@ -253,7 +255,8 @@ async function readGrokUsageStdout(
 ): Promise<string> {
   return new Promise((resolve) => {
     let stdout = '';
-    const child = spawn(grokCommand, ['usage', '--json'], { cwd });
+    const child = spawn(grokCommand, ['usage', '--json'], { cwd, stdio: CAPTURE_STDIO });
+    closeChildStdin(child);
     child.stdout?.on('data', (chunk) => { stdout += chunk.toString(); });
     child.on('error', () => resolve(''));
     child.on('close', (code) => resolve(code === 0 ? stdout : ''));
@@ -1296,10 +1299,8 @@ async function runGrokProcess(
       child?.kill('SIGTERM');
     }, timeoutMs);
 
-    child = spawn(command, args, {
-      cwd,
-      env,
-    });
+    child = spawn(command, args, { cwd, env, stdio: CAPTURE_STDIO });
+    closeChildStdin(child);
     child.stdout?.on('data', (chunk) => { stdout = appendCaptured(stdout, chunk); });
     child.stderr?.on('data', (chunk) => { stderr = appendCaptured(stderr, chunk); });
     child.on('error', (err) => {
