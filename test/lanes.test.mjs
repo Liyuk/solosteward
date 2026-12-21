@@ -13,6 +13,7 @@ import {
   legacyLaneBranch,
   runLaneCycle,
 } from '../runtime/lanes.ts';
+import { reconcile } from '../runtime/lanes/reconcile.ts';
 import { defaultProjectConfig } from '../runtime/project-config.ts';
 import { emptyState } from '../runtime/registry.ts';
 
@@ -427,4 +428,54 @@ test('claimFree isolates addLabels failures so active ci-wait lanes still merge 
   assert.equal(state.lanes[1].issue, null);
   assert.equal(nextIssue.labels.includes('ss:wip'), true);
   assert.equal(pulls.has('ss/1288'), true);
+});
+
+test('reconcile increments fixRound and sets failedRounds when transitioning red PR to fix', async () => {
+  const issue = { number: 1318, title: 'Red PR', body: '', labels: ['ss:wip'], state: 'open' };
+  const pr = { number: 1319, branch: 'ss/1318', headSha: 'sha-red', merged: false, body: '', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' };
+  const config = makeConfig();
+  config.maxFixRounds = 2;
+
+  const rt = {
+    config,
+    forge: {
+      async listIssues() { return [issue]; },
+      async findPull(branch) { return branch === 'ss/1318' ? pr : null; },
+      async checks() { return [{ name: 'ci', status: 'completed', conclusion: 'failure', runId: 'ci-1' }]; },
+      async failedLog() { return 'unit test failed'; },
+    },
+    recordFailure() { return ''; },
+    recordCheckFailure() { return { sig: 'sig-1', repeated: false }; },
+    sameFailureReason(fixRound, sig) { return `same failure ${fixRound} ${sig}`; },
+    async blockLane() { throw new Error('unexpected blockLane'); },
+  };
+
+  const lane = {
+    id: 0,
+    issue: 1318,
+    title: 'Red PR',
+    stage: 'ci-wait',
+    pr: 1319,
+    head: 'sha-red',
+    fixRound: 0,
+    failedRounds: 0,
+  };
+
+  await reconcile(rt, lane);
+  assert.equal(lane.stage, 'fix');
+  assert.equal(lane.fixRound, 1);
+  assert.equal(lane.failedRounds, 0);
+
+  // Calling reconcile while already in 'fix' with fixRound > 0 does not double-increment.
+  await reconcile(rt, lane);
+  assert.equal(lane.stage, 'fix');
+  assert.equal(lane.fixRound, 1);
+  assert.equal(lane.failedRounds, 0);
+
+  // Transitioning from 'ci-wait' on a subsequent round increments fixRound and updates failedRounds.
+  lane.stage = 'ci-wait';
+  await reconcile(rt, lane);
+  assert.equal(lane.stage, 'fix');
+  assert.equal(lane.fixRound, 2);
+  assert.equal(lane.failedRounds, 1);
 });
