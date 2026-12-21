@@ -18,7 +18,7 @@ Note: the v1 `test/runtime/host-patch-inventory.test.mjs` check was removed in v
 | limitmain | Main health and revert checks keep running during a usage-limit wait. | not needed after cutover: v1 fallback.mjs removed in v2 |
 | budget | Budget exhaustion (budget_exhausted, 402) counts as a quota limit, not a block. | superseded by #288 rule 10 |
 | nofunds | A balance error (402) on the primary model switches to the fallback model. | superseded by config.env single routing source (#303) |
-| routing | Each work type routes through one configured model; unknown or malformed routes are rejected. | `runtime/lib/routing.mjs` + `test/runtime/routing.test.mjs` :: routes each work type through its configured model |
+| routing | Each work type routes through one configured model; unknown or malformed routes are rejected. | `runtime/routing.ts` + `test/runtime/routing.test.mjs` :: routes each work type through its configured model |
 | allpi | Routing preset that sent every role to the pi harness. | superseded by config.env single routing source (#303) |
 | luna | Routing preset for the luna model family. | superseded by config.env single routing source (#303) |
 | w6 | Routing preset for the w6 model family. | superseded by config.env single routing source (#303) |

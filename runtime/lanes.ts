@@ -5,7 +5,7 @@ import { stripHtmlComments } from './intake.ts';
 import { createHarness, quotaDecision, runWithPolicy, type HarnessAdapter, type HarnessOutcome } from './harness.ts';
 import type { LaneRoleName, ProjectConfig } from './project-config.ts';
 import { appendOutcomeEvent, appendRunReceipt, appendSchedLogEvent, appendVetoEvent, projectDir, resolveSupervisorForSlug, writePendingPin, type LaneState, type ProjectState, type RunReceipt } from './registry.ts';
-import { recordIntervention } from './lib/interventions.mjs';
+import { recordIntervention } from './interventions.ts';
 import { clipRedacted, diffHasSecret, failureSignature, failureSignatureLine, oneLine, redactDiff } from './redact.ts';
 import { assertLanePush } from './git-github.ts';
 import { settleAsks } from './ask.ts';

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkConfigFiles, harnessTable, imTables, tightenAutonomy } from '../../runtime/lib/init-config.mjs';
+import { checkConfigFiles, harnessTable, imTables, tightenAutonomy } from '../../runtime/init-config.ts';
 
 const defaults = JSON.parse(readFileSync(new URL('../../runtime/defaults/autonomy.json', import.meta.url), 'utf8'));
 const shipped = JSON.parse(readFileSync(new URL('../../runtime/harness.config.json', import.meta.url), 'utf8'));

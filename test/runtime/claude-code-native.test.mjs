@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ROLES } from '../../runtime/lib/routing.mjs';
-import { FAMILY_MODEL } from '../../runtime/lib/claude-code-native.mjs';
-import { HARNESS_CONFIG, dispatchTarget, loadHarnessConfig, nativeLaunch, roleFamily, validateModes } from '../../runtime/lib/harness.mjs';
+import { ROLES } from '../../runtime/routing.ts';
+import { FAMILY_MODEL } from '../../runtime/claude-code-native.ts';
+import { HARNESS_CONFIG, dispatchTarget, loadHarnessConfig, nativeLaunch, roleFamily, validateModes } from '../../runtime/harness-config.ts';
 
 // Settings tables are validated in memory: the seams under test are validateModes, dispatchTarget and nativeLaunch.
 const base = (roles = {}, mainSession = 'claude-code', extra = {}) => ({ version: 1, defaultMode: 'native', mainSession, roles, implementerRole: 'developer', deny: [], ...extra });

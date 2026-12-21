@@ -1,20 +1,54 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { assertSafeId, createConfinement } from './paths.mjs';
+import { assertSafeId, createConfinement } from './paths.ts';
 
 // Per-issue and per-role record of every model call. Recording only: totals are read, never gated.
 // Pure: rows are plain objects in `ledger.rows`; no clock or network. Persistence (fs) is the thin tail below.
 
-export const createLedger = () => ({ rows: [] });
+export interface UsageRow {
+  issue?: string | number;
+  role?: string;
+  model?: string;
+  harness?: string;
+  mode?: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  wallMs: number;
+  cost: number;
+  at: number;
+  event?: string;
+  [key: string]: unknown;
+}
+
+export interface UsageLedger {
+  rows: UsageRow[];
+}
+
+export interface UsageTotals {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  wallMs: number;
+  cost: number;
+}
+
+export interface RollupTotals extends UsageTotals {
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+export const createLedger = (): UsageLedger => ({ rows: [] });
 
 /** Append one model call: { issue, role, model, inputTokens, outputTokens, wallMs, cost, at }. */
-export function recordUsage(ledger, row) {
+export function recordUsage(ledger: UsageLedger, row: UsageRow): void {
   ledger.rows.push({ ...row });
 }
 
 // Event rows (e.g. a fallback switch) are kept for audit and never counted as calls.
-const callRows = (rows) => rows.filter((r) => r.event === undefined);
+const callRows = (rows: UsageRow[]): UsageRow[] => rows.filter((r) => r.event === undefined);
 
-const totalsOf = (rows) => rows.reduce((sum, r) => ({
+const totalsOf = (rows: UsageRow[]): UsageTotals => rows.reduce((sum, r) => ({
   calls: sum.calls + 1,
   inputTokens: sum.inputTokens + r.inputTokens,
   outputTokens: sum.outputTokens + r.outputTokens,
@@ -23,9 +57,9 @@ const totalsOf = (rows) => rows.reduce((sum, r) => ({
 }), { calls: 0, inputTokens: 0, outputTokens: 0, wallMs: 0, cost: 0 });
 
 // Session-level fields default on read, so legacy rows (no new fields) roll up as 'unknown'/0 and stored rows stay verbatim.
-const withDefaults = (r) => ({ harness: 'unknown', mode: 'unknown', cacheReadTokens: 0, cacheWriteTokens: 0, ...r });
+const withDefaults = (r: UsageRow) => ({ harness: 'unknown', mode: 'unknown', cacheReadTokens: 0, cacheWriteTokens: 0, ...r });
 
-const sumRows = (rows) => rows.reduce((sum, r) => ({
+const sumRows = (rows: ReturnType<typeof withDefaults>[]): RollupTotals => rows.reduce((sum, r) => ({
   calls: sum.calls + 1,
   inputTokens: sum.inputTokens + r.inputTokens,
   outputTokens: sum.outputTokens + r.outputTokens,
@@ -40,35 +74,37 @@ const sumRows = (rows) => rows.reduce((sum, r) => ({
  * 'issue' | 'harness' | 'model' | 'role'. Returns `{ [groupKey]: totals }`; keys are strings (object-key semantics).
  * Example: rollup(ledger, 'harness') -> { pi: {...}, codex: {...} }. Legacy rows group under harness 'unknown'.
  */
-export function rollup(ledger, by) {
-  const groups = {};
-  for (const r of callRows(ledger.rows).map(withDefaults)) (groups[r[by]] ??= []).push(r);
+export function rollup(ledger: UsageLedger, by: 'issue' | 'harness' | 'model' | 'role'): Record<string, RollupTotals> {
+  const groups: Record<string, ReturnType<typeof withDefaults>[]> = {};
+  for (const r of callRows(ledger.rows).map(withDefaults)) (groups[String(r[by])] ??= []).push(r);
   return Object.fromEntries(Object.entries(groups).map(([key, rows]) => [key, sumRows(rows)]));
 }
 
-export const issueTotals = (ledger, issue) => totalsOf(callRows(ledger.rows).filter((r) => r.issue === issue));
+export const issueTotals = (ledger: UsageLedger, issue: string | number): UsageTotals =>
+  totalsOf(callRows(ledger.rows).filter((r) => r.issue === issue));
 
-export const roleTotals = (ledger, issue, role) => totalsOf(callRows(ledger.rows).filter((r) => r.issue === issue && r.role === role));
+export const roleTotals = (ledger: UsageLedger, issue: string | number, role: string): UsageTotals =>
+  totalsOf(callRows(ledger.rows).filter((r) => r.issue === issue && r.role === role));
 
 /** Input plus output tokens spent on an issue by rows recorded strictly after `afterAt`. */
-export const tokensSince = (ledger, { issue, afterAt }) => ledger.rows
+export const tokensSince = (ledger: UsageLedger, { issue, afterAt }: { issue: string | number; afterAt: number }): number => ledger.rows
   .filter((r) => r.issue === issue && r.at > afterAt)
   .reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
 
-const usagePath = (issue) => `state/usage/${assertSafeId(issue)}.json`;
+const usagePath = (issue: string | number): string => `state/usage/${assertSafeId(issue)}.json`;
 
 /** Rows for one issue as persisted; a missing file is an empty ledger. */
-export async function loadUsageLedger(workRoot, issue) {
+export async function loadUsageLedger(workRoot: string, issue: string | number): Promise<UsageLedger> {
   const confinement = await createConfinement(workRoot);
   const file = await confinement.resolve(usagePath(issue));
-  try { return { rows: JSON.parse(await readFile(file, 'utf8')) }; } catch (err) {
-    if (err.code === 'ENOENT') return createLedger();
+  try { return { rows: JSON.parse(await readFile(file, 'utf8')) as UsageRow[] }; } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return createLedger();
     throw err;
   }
 }
 
 /** Append one row to its issue's persisted ledger. */
-export async function recordUsageRow(workRoot, row) {
+export async function recordUsageRow(workRoot: string, row: UsageRow & { issue: string | number }): Promise<void> {
   const confinement = await createConfinement(workRoot);
   const { rows } = await loadUsageLedger(workRoot, row.issue);
   rows.push({ ...row });

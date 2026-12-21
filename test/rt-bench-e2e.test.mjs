@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 
 import { addProject, projectDir } from '../runtime/registry.ts';
 import { executeSupervisorActions } from '../runtime/supervisor-control.ts';
-import { recordIntervention } from '../runtime/lib/interventions.mjs';
+import { recordIntervention } from '../runtime/interventions.ts';
 import { appendSchedGap, appendSchedStart, collect, runBench } from '../scripts/rt-bench.mjs';
 
 const NOW_ISO = '2026-12-13T00:00:00.000Z';

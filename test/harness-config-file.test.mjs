@@ -4,8 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HARNESS_CONFIG, inRepoHarnessIgnored, loadHarnessConfig, resolveHarnessConfigFile } from '../runtime/lib/harness.mjs';
-import { resolveProjectPaths } from '../runtime/lib/project-paths.mjs';
+import { HARNESS_CONFIG, inRepoHarnessIgnored, loadHarnessConfig, resolveHarnessConfigFile } from '../runtime/harness-config.ts';
+import { resolveProjectPaths } from '../runtime/project-paths.ts';
 
 const withFixture = (fn) => async () => {
   const dir = await mkdtemp(join(tmpdir(), 'w2b-harness-'));
