@@ -168,11 +168,15 @@ export async function applySessionDecision(
   );
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
   let applied = false;
+  let openedAny = false;
+  let lastForgeError: unknown;
   for (const project of scope.projects) {
     let forge: LaneForge;
     try {
       forge = await openForge(project);
-    } catch {
+      openedAny = true;
+    } catch (err) {
+      lastForgeError = err;
       continue;
     }
     let projectApplied = false;
@@ -211,6 +215,12 @@ export async function applySessionDecision(
         });
       }
     }
+  }
+  if (!openedAny) {
+    const msg = oneLine(lastForgeError instanceof Error ? (lastForgeError.message || String(lastForgeError)) : String(lastForgeError), 240);
+    const reason = `${action.type} #${action.issue} skipped: openForge failed (${msg})`;
+    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+    return { skippedReason: reason };
   }
   if (!applied && !resolved) {
     throw new Error(`no pending supervisor notice for #${action.issue}`);
