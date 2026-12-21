@@ -38,6 +38,8 @@ export async function reconcile(rt: LaneRuntime, lane: LaneState): Promise<void>
         await blockOrRecover(rt, lane, rt.sameFailureReason(lane.fixRound, sig));
         return;
       }
+      lane.fixRound += 1;
+      lane.failedRounds = lane.fixRound - 1;
       lane.stage = 'fix';
       return;
     }
