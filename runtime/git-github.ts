@@ -96,11 +96,11 @@ export async function createGitClient(opts: GitGitHubOptions) {
       const base = await defaultBranch(opts);
       const remote = `origin/${branch}`;
       if (await remoteBranchExists(opts, branch)) {
-        await git(['worktree', 'add', '-B', branch, path, remote], opts);
+        await git(['worktree', 'add', '--no-track', '-B', branch, path, remote], opts);
       } else if (await branchExists(opts, branch)) {
         await git(['worktree', 'add', '-B', branch, path, branch], opts);
       } else {
-        await git(['worktree', 'add', '-b', branch, path, `origin/${base}`], opts);
+        await git(['worktree', 'add', '--no-track', '-b', branch, path, `origin/${base}`], opts);
       }
       return path;
     },
@@ -125,7 +125,7 @@ export async function createGitClient(opts: GitGitHubOptions) {
       const path = join(worktreesRoot, String(issue));
       const base = await defaultBranch(opts);
       if (!(await hasWorktree(opts, path))) {
-        await git(['worktree', 'add', '-B', branch, path, `origin/${base}`], opts);
+        await git(['worktree', 'add', '--no-track', '-B', branch, path, `origin/${base}`], opts);
       }
       await git(['fetch', 'origin', base], opts);
       let remoteHasBranch = false;
@@ -135,7 +135,7 @@ export async function createGitClient(opts: GitGitHubOptions) {
       } catch {
         remoteHasBranch = false;
       }
-      await git(['-C', path, 'checkout', '-B', branch, `origin/${base}`], opts);
+      await git(['-C', path, 'checkout', '--no-track', '-B', branch, `origin/${base}`], opts);
       if (remoteHasBranch) {
         await git(
           ['-C', path, 'push', '--force-with-lease', 'origin', `HEAD:refs/heads/${branch}`],
@@ -158,7 +158,7 @@ export async function createGitClient(opts: GitGitHubOptions) {
       if (remote) {
         await git(['-C', worktree, 'push', '--force-with-lease', 'origin', `HEAD:refs/heads/${branch}`], opts);
       } else {
-        await git(['-C', worktree, 'push', '-u', 'origin', `HEAD:refs/heads/${branch}`], opts);
+        await git(['-C', worktree, 'push', 'origin', `HEAD:refs/heads/${branch}`], opts);
       }
     },
 
