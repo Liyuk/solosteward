@@ -68,51 +68,88 @@ async function readSupervisorConfigObject(path: string): Promise<Record<string, 
   }
 }
 
-function applyConfigLayer(
+async function emitNote(
+  onNote: ((line: string) => void | Promise<void>) | undefined,
+  line: string,
+): Promise<void> {
+  if (!onNote) return;
+  try {
+    await onNote(line);
+  } catch {
+    // best-effort logging must never throw
+  }
+}
+
+async function tryBuildWebhookAdapter(
+  label: string,
+  config: { url: string; headers?: Record<string, string> },
+  options: { fetch?: WebhookFetch; timeoutMs?: number; onNote?: (line: string) => void | Promise<void> },
+): Promise<OutboxAdapter | null> {
+  try {
+    return buildWebhookAdapter(config, options);
+  } catch (err) {
+    const reason = oneLine(err instanceof Error ? err.message : String(err), 240);
+    await emitNote(options.onNote, `skipping invalid webhook URL (${label}): ${reason}`);
+    return null;
+  }
+}
+
+async function applyConfigLayer(
   row: Record<string, unknown>,
   adapters: OutboxAdapterMap,
-  options: { fetch?: WebhookFetch; timeoutMs?: number },
-): void {
+  options: { fetch?: WebhookFetch; timeoutMs?: number; onNote?: (line: string) => void | Promise<void> },
+): Promise<void> {
   const outboxObj = isPlainObject(row.outbox) ? row.outbox : null;
   let layerHasDefaultChannel = false;
 
-  const applyChannels = (rawChannels: unknown) => {
+  const applyChannels = async (rawChannels: unknown) => {
     if (!isPlainObject(rawChannels)) return;
     for (const [channel, cfg] of Object.entries(rawChannels)) {
       const parsedCfg = parseChannelConfig(cfg);
       if (parsedCfg) {
-        adapters[channel] = buildWebhookAdapter(parsedCfg, options);
-        if (channel === 'default') layerHasDefaultChannel = true;
+        const adapter = await tryBuildWebhookAdapter(`channel ${channel}`, parsedCfg, options);
+        if (adapter) {
+          adapters[channel] = adapter;
+          if (channel === 'default') layerHasDefaultChannel = true;
+        }
       }
     }
   };
 
-  applyChannels(row.channels);
-  applyChannels(outboxObj?.channels);
+  await applyChannels(row.channels);
+  await applyChannels(outboxObj?.channels);
 
   const outboxWebhookUrl = typeof outboxObj?.webhookUrl === 'string' ? outboxObj.webhookUrl.trim() : '';
   const topWebhookUrl = typeof row.webhookUrl === 'string' ? row.webhookUrl.trim() : '';
   const layerWebhookUrl = outboxWebhookUrl || topWebhookUrl;
   if (layerWebhookUrl && !layerHasDefaultChannel) {
-    adapters.default = buildWebhookAdapter({ url: layerWebhookUrl }, options);
+    const adapter = await tryBuildWebhookAdapter('webhookUrl', { url: layerWebhookUrl }, options);
+    if (adapter) {
+      adapters.default = adapter;
+    }
   }
 }
 
 export async function loadWebhookAdapters(
   home: string,
   env: NodeJS.ProcessEnv = process.env,
-  options: { fetch?: WebhookFetch; timeoutMs?: number; supervisor?: string } = {},
+  options: {
+    fetch?: WebhookFetch;
+    timeoutMs?: number;
+    supervisor?: string;
+    onNote?: (line: string) => void | Promise<void>;
+  } = {},
 ): Promise<OutboxAdapterMap> {
   const adapters: OutboxAdapterMap = {};
   const baseRow = await readSupervisorConfigObject(supervisorConfigPath(home, DEFAULT_SUPERVISOR));
   if (baseRow) {
-    applyConfigLayer(baseRow, adapters, options);
+    await applyConfigLayer(baseRow, adapters, options);
   }
 
   if (options.supervisor !== undefined && options.supervisor !== DEFAULT_SUPERVISOR) {
     const overrideRow = await readSupervisorConfigObject(supervisorConfigPath(home, options.supervisor));
     if (overrideRow) {
-      applyConfigLayer(overrideRow, adapters, options);
+      await applyConfigLayer(overrideRow, adapters, options);
     }
   }
 
@@ -120,7 +157,11 @@ export async function loadWebhookAdapters(
   const roundtableWebhookUrl = typeof env.ROUNDTABLE_WEBHOOK_URL === 'string' ? env.ROUNDTABLE_WEBHOOK_URL.trim() : '';
   const envWebhookUrl = solostewardWebhookUrl || roundtableWebhookUrl;
   if (envWebhookUrl) {
-    adapters.default = buildWebhookAdapter({ url: envWebhookUrl }, options);
+    const envVarName = solostewardWebhookUrl ? 'SOLOSTEWARD_WEBHOOK_URL' : 'ROUNDTABLE_WEBHOOK_URL';
+    const adapter = await tryBuildWebhookAdapter(envVarName, { url: envWebhookUrl }, options);
+    if (adapter) {
+      adapters.default = adapter;
+    }
   }
 
   return adapters;
@@ -150,6 +191,7 @@ export function createDefaultOutboxSink(
         fetch: options.fetch,
         timeoutMs: options.timeoutMs,
         supervisor: options.supervisor,
+        onNote: options.onNote,
       });
       const resolvedAdapters: OutboxAdapterMap = { ...adapters };
       if (adapters.default) {
