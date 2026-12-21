@@ -38,7 +38,7 @@ export interface RoutingFacts {
 }
 
 const rank = (tier: RoutingTier): number => TIERS.indexOf(tier);
-const fail = (message: string): never => { throw new RoutingError(message); };
+function fail(message: string): never { throw new RoutingError(message); }
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
 export class RoutingError extends Error {

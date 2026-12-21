@@ -16,7 +16,7 @@ const jsonEvents = (output: unknown): unknown[] => String(output).split('\n').fl
 const sumUsage = (
   usages: Record<string, number | undefined>[],
   fields: { input: string; cached: string; output: string },
-): ParsedUsage => usages.reduce((sum, u) => ({
+): ParsedUsage => usages.reduce<ParsedUsage>((sum, u) => ({
   inputTokens: sum.inputTokens + (u[fields.input] ?? 0),
   cachedInputTokens: sum.cachedInputTokens + (u[fields.cached] ?? 0),
   outputTokens: sum.outputTokens + (u[fields.output] ?? 0),

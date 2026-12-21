@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ADAPTERS, createAdapterLauncher, type AgentAdapter, type SessionStore, type SpawnFn } from './agent-adapter.ts';
+import { ADAPTERS, createAdapterLauncher, type AgentAdapter, type SessionStore, type SpawnFn, type UsageRecordRow } from './agent-adapter.ts';
 import { IN_REPO_DIR, type ProjectPaths } from './project-paths.ts';
 import { FAMILY_MODEL, nativeSubagentSpec, type NativeSubagentSpec } from './claude-code-native.ts';
 import { ROLE_ALIASES, ROLES, resolveRole, routingFacts, type CanonicalRole, type RoutingConfig, type RoutingFacts } from './routing.ts';
@@ -101,7 +101,7 @@ export interface CandidatesTable {
 }
 
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
-const fail = (message: string): never => { throw new Error(`harness config: ${message}`); };
+function fail(message: string): never { throw new Error(`harness config: ${message}`); }
 const harnessOf = (name: string): HarnessEntry | undefined => (Object.hasOwn(HARNESSES, name) ? HARNESSES[name] : undefined);
 
 function validateRow(role: string, rawRow: unknown, mainSession: string): RoleModeRow {
@@ -305,7 +305,7 @@ export function implementerLaunch({
 }) {
   const role = config.implementerRole as CanonicalRole;
   const target = dispatchTarget(config, role, { model: facts.roles[role].model }, { env, command });
-  const recordUsage = workRoot ? (row: Record<string, unknown>) => recordUsageRow(workRoot, row as never) : undefined;
+  const recordUsage = workRoot ? (row: UsageRecordRow) => recordUsageRow(workRoot, row as never) : undefined;
   const launch = createAdapterLauncher({ adapter: target.adapter, command: target.command, env, spawnFn, recordUsage, sessionStore });
   return { launch, model: target.model };
 }
