@@ -165,7 +165,11 @@ async function applyCreate(
   },
   remainingCap: number,
 ): Promise<{ created: number; skippedReason?: string }> {
-  if (remainingCap <= 0) return { created: 0 };
+  if (remainingCap <= 0) {
+    const reason = `create skipped: maxNewGo cap reached ("${oneLine(action.title, 80)}")`;
+    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+    return { created: 0, skippedReason: reason };
+  }
   const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!resolved.projects.length) return { created: 0, skippedReason: resolved.skippedReason };
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
@@ -215,7 +219,11 @@ async function applySplit(
   },
   remainingCap: number,
 ): Promise<{ created: number; skippedReason?: string }> {
-  if (remainingCap <= 0) return { created: 0 };
+  if (remainingCap <= 0) {
+    const reason = `split #${action.issue} skipped: maxNewGo cap reached`;
+    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+    return { created: 0, skippedReason: reason };
+  }
   const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!resolved.projects.length) return { created: 0, skippedReason: resolved.skippedReason };
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
@@ -244,8 +252,12 @@ async function applySplit(
     }
     const created: number[] = [];
     const skipped: string[] = [];
+    let capSkipped = 0;
     for (const child of action.children) {
-      if (created.length >= remainingCap) break;
+      if (created.length >= remainingCap) {
+        capSkipped += 1;
+        continue;
+      }
       const normalizedTitle = child.title.trim().toLowerCase();
       const existingNumber = openByTitle.get(normalizedTitle);
       if (existingNumber !== undefined) {
@@ -270,9 +282,20 @@ async function applySplit(
       }
       await forge.comment(parent.number, `Split into child issues: ${created.map((n) => `#${n}`).join(', ')}.`);
     }
-    let skippedReason: string | undefined;
+    const skipReasons: string[] = [];
     if (skipped.length) {
-      skippedReason = `split #${parent.number} skipped ${skipped.length} child issue${skipped.length === 1 ? '' : 's'}: open issue${skipped.length === 1 ? '' : 's'} already exist${skipped.length === 1 ? 's' : ''} with matching title (${skipped.join(', ')})`;
+      skipReasons.push(
+        `split #${parent.number} skipped ${skipped.length} child issue${skipped.length === 1 ? '' : 's'}: open issue${skipped.length === 1 ? '' : 's'} already exist${skipped.length === 1 ? 's' : ''} with matching title (${skipped.join(', ')})`,
+      );
+    }
+    if (capSkipped > 0) {
+      skipReasons.push(
+        `split #${parent.number} skipped ${capSkipped} child issue${capSkipped === 1 ? '' : 's'}: maxNewGo cap reached`,
+      );
+    }
+    let skippedReason: string | undefined;
+    if (skipReasons.length) {
+      skippedReason = skipReasons.join('; ');
       await recordPromoteSkip(home, skippedReason, input.onNote, input.supervisor);
     }
     return { created: created.length, ...(skippedReason ? { skippedReason } : {}) };
@@ -295,7 +318,11 @@ async function applyPromote(
   },
   remainingCap: number,
 ): Promise<{ promoted: number; skippedReason?: string }> {
-  if (remainingCap <= 0) return { promoted: 0 };
+  if (remainingCap <= 0) {
+    const reason = `promote #${action.issue} skipped: maxNewGo cap reached`;
+    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+    return { promoted: 0, skippedReason: reason };
+  }
   const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!resolved.projects.length) return { promoted: 0, skippedReason: resolved.skippedReason };
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));

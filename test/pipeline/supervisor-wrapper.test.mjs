@@ -792,8 +792,11 @@ test('executeSupervisorActions creates standalone rt:go issues and enforces MAX_
     assert.equal(created[1].title, 'Child 1');
     assert.equal(created[2].title, 'Child 2');
     assert.equal(issues.find((i) => i.number === 11).labels.includes('ss:go'), false);
-    assert.equal(notes.length, 1);
+    assert.equal(notes.length, 4);
     assert.match(notes[0], /created #99: Standalone bugfix/);
+    assert.match(notes[1], /split #10 skipped 1 child issue: maxNewGo cap reached/);
+    assert.match(notes[2], /create skipped: maxNewGo cap reached/);
+    assert.match(notes[3], /promote #11 skipped: maxNewGo cap reached/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
