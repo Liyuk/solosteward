@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { DEFAULT_SETTINGS } from '../../runtime/cli/project.ts';
 import {
   approveJournalId,
   mergeGatesPass,
@@ -14,6 +15,7 @@ import {
   runCompletionMerge,
 } from '../../runtime/completion.ts';
 import { openInbox } from '../../runtime/inbox.ts';
+import { mergeTier, pathMatches } from '../../runtime/intake.ts';
 import { issueBranchName, reviewJournalId } from '../../runtime/pipeline.ts';
 
 const E2E = 'e2e';
@@ -342,4 +344,43 @@ test('mergeGatesPass fails closed when any input is unknown', () => {
   assert.equal(mergeGatesPass(base), true);
   assert.equal(mergeGatesPass({ ...base, secretsClean: false }), false);
   assert.equal(mergeGatesPass({ ...base, tier: 'approve-first' }), false);
+});
+
+test('DEFAULT_SETTINGS.safetyPaths includes split runtime directories and classifies edits as approve-first', async (t) => {
+  const safetyPaths = DEFAULT_SETTINGS.merge.safetyPaths;
+  for (const dir of ['runtime/pipeline/', 'runtime/lanes/', 'runtime/supervisor-control/']) {
+    assert.ok(safetyPaths.includes(dir), `expected safetyPaths to include ${dir}`);
+  }
+
+  assert.equal(pathMatches('runtime/pipeline/', 'runtime/pipeline/adapter.ts'), true);
+  assert.equal(pathMatches('runtime/pipeline/', 'runtime/pipeline-other/adapter.ts'), false);
+
+  const permissiveSettings = {
+    ...SETTINGS,
+    merge: {
+      ...SETTINGS.merge,
+      autoPaths: ['runtime/**'],
+      safetyPaths,
+    },
+  };
+
+  for (const filePath of [
+    'runtime/pipeline/adapter.ts',
+    'runtime/lanes/claim.ts',
+    'runtime/supervisor-control/actions.ts',
+  ]) {
+    assert.equal(mergeTier([filePath], permissiveSettings), 'approve-first');
+  }
+
+  const workspace = pinWorkspace(t);
+  primeInbox(workspace);
+  const { forge, state } = makeForge(t, {
+    state: { changedFiles: ['runtime/pipeline/adapter.ts'] },
+  });
+  const outcome = await runCompletionMerge(
+    { workspace, settings: permissiveSettings, forge, scanSecrets: async () => true },
+    ISSUE,
+  );
+  assert.equal(outcome, 'approve-first');
+  assert.equal(state.squashCount, 0);
 });

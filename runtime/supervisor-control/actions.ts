@@ -8,7 +8,12 @@ import {
 } from '../registry.ts';
 import { childBody, type ChildSpec } from '../split.ts';
 import type { SupervisorAction } from '../supervisor-directives.ts';
-import { hasLabel, matchingLabels } from '../supervisor-inbox.ts';
+import {
+  hasLabel,
+  matchingLabels,
+  openSupervisorInbox,
+  resolveClosedIssueNotices,
+} from '../supervisor-inbox.ts';
 import { defaultForge } from './binding.ts';
 import { applySessionDecision, recordPromoteSkip, resolveActionProjects } from './decisions.ts';
 import {
@@ -285,6 +290,7 @@ async function applyClose(
   action: Extract<SupervisorAction, { type: 'close' }>,
   input: {
     supervisor?: string;
+    now?: () => number;
     openForge?: (project: ProjectRecord) => Promise<LaneForge>;
     env?: NodeJS.ProcessEnv;
     onNote?: (line: string) => void | Promise<void>;
@@ -303,7 +309,18 @@ async function applyClose(
     const issues = await forge.listIssues();
     const issue = issues.find((row) => row.number === action.issue);
     if (!issue) continue;
-    if (issue.state !== 'open') return {};
+    if (issue.state !== 'open') {
+      const inbox = openSupervisorInbox(home, { now: input.now, supervisor: input.supervisor });
+      resolveClosedIssueNotices({
+        inbox,
+        issue: issue.number,
+        slug: project.slug,
+        by: 'supervisor',
+        reply: action.reason || 'Issue closed',
+        now: input.now?.(),
+      });
+      return {};
+    }
 
     let config;
     try {
@@ -320,6 +337,15 @@ async function applyClose(
 
     await forge.comment(issue.number, action.reason);
     await forge.closeIssue(issue.number);
+    const inbox = openSupervisorInbox(home, { now: input.now, supervisor: input.supervisor });
+    resolveClosedIssueNotices({
+      inbox,
+      issue: issue.number,
+      slug: project.slug,
+      by: 'supervisor',
+      reply: action.reason || 'Issue closed',
+      now: input.now?.(),
+    });
     return {};
   }
   return {};
