@@ -347,6 +347,9 @@ export function pathMatches(pattern: string, filePath: string): boolean {
     const prefix = pattern.slice(0, -3);
     return filePath === prefix || filePath.startsWith(`${prefix}/`);
   }
+  if (pattern.endsWith("/")) {
+    return filePath.startsWith(pattern);
+  }
   return filePath === pattern;
 }
 
