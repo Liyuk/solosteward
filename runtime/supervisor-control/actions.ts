@@ -1,0 +1,326 @@
+import { findLanePull, listedPaths, type LaneForge } from '../lanes.ts';
+import { loadProjectConfig } from '../project-config.ts';
+import { oneLine } from '../redact.ts';
+import {
+  assertSafeSupervisorName,
+  loadState,
+  type ProjectRecord,
+} from '../registry.ts';
+import { childBody, type ChildSpec } from '../split.ts';
+import type { SupervisorAction } from '../supervisor-directives.ts';
+import { hasLabel, matchingLabels } from '../supervisor-inbox.ts';
+import { defaultForge } from './binding.ts';
+import { applySessionDecision, recordPromoteSkip, resolveActionProjects } from './decisions.ts';
+import {
+  commentsRecordOperatorExamPass,
+  parseDependencyIssues,
+  parseUnpassedOperatorOrExamPrerequisites,
+} from './dependencies.ts';
+import { appendSupervisorMemory, appendSupervisorMemoryFeedback, replaceSupervisorMemory } from './memory.ts';
+import {
+  MAX_NEW_GO_PER_WAKE,
+  type ControlWakeResult,
+  type OutboxSink,
+} from './types.ts';
+
+const SPLIT_BLOCKED_LABELS = new Set([
+  'ss:deferred', 'ss:ask', 'ss:blocked',
+  'rt:deferred', 'rt:ask', 'rt:blocked',
+]);
+const PROMOTE_BLOCKED_LABELS = new Set([
+  'ss:deferred', 'ss:ask', 'ss:blocked', 'ss:hold', 'ss:wip', 'ss:go',
+  'rt:deferred', 'rt:ask', 'rt:blocked', 'rt:hold', 'rt:wip', 'rt:go',
+]);
+
+export async function executeSupervisorActions(
+  actions: SupervisorAction[],
+  input: {
+    home: string;
+    supervisor?: string;
+    now?: () => number;
+    advance?: () => Promise<{ restart: boolean; failed?: boolean }>;
+    openForge?: (project: ProjectRecord) => Promise<LaneForge>;
+    env?: NodeJS.ProcessEnv;
+    maxNewGo?: number;
+    onNote?: (line: string) => void | Promise<void>;
+    outbox?: OutboxSink;
+  },
+): Promise<ControlWakeResult> {
+  const supervisor = input.supervisor === undefined ? undefined : assertSafeSupervisorName(input.supervisor);
+  let restart = false;
+  let advanceFailed = false;
+  let upgradeSha: string | undefined;
+  let upgradeCheckout: string | undefined;
+  const maxNewGo = input.maxNewGo ?? MAX_NEW_GO_PER_WAKE;
+  let newGoCount = 0;
+  const skippedPromotes: Array<{ issue: number; reason: string }> = [];
+  const skippedCloses: Array<{ issue: number; reason: string }> = [];
+  const skippedActions: Array<{ type: SupervisorAction['type']; issue?: number; reason: string }> = [];
+
+  for (const action of actions) {
+    if (action.type === 'hold') continue;
+    if (action.type === 'remember') {
+      const res = await appendSupervisorMemory(input.home, action.note, input.now, supervisor);
+      if (!res.ok) {
+        await appendSupervisorMemoryFeedback(input.home, res.reason, res.rejected, supervisor);
+      }
+    }
+    if (action.type === 'replace_memory') {
+      const res = await replaceSupervisorMemory(input.home, action.notes, input.now, supervisor);
+      if (!res.ok) {
+        await appendSupervisorMemoryFeedback(input.home, res.reason, res.rejected, supervisor);
+      }
+    }
+    if (action.type === 'restart') restart = true;
+    if (action.type === 'upgrade') {
+      upgradeSha = action.sha;
+      upgradeCheckout = action.checkout ?? '';
+    }
+    if (action.type === 'advance' && input.advance) {
+      const outcome = await input.advance();
+      if (outcome.restart) restart = true;
+      if (outcome.failed) advanceFailed = true;
+    }
+    if (action.type === 'unblock' || action.type === 'block') {
+      const outcome = await applySessionDecision(input.home, action, { ...input, supervisor });
+      if (outcome.skippedReason) {
+        skippedActions.push({ type: action.type, issue: action.issue, reason: outcome.skippedReason });
+      }
+    }
+    if (action.type === 'create') {
+      const outcome = await applyCreate(input.home, action, { ...input, supervisor }, maxNewGo - newGoCount);
+      newGoCount += outcome.created;
+      if (outcome.skippedReason) {
+        skippedActions.push({ type: 'create', reason: outcome.skippedReason });
+      }
+    }
+    if (action.type === 'split') {
+      const outcome = await applySplit(input.home, action, { ...input, supervisor }, maxNewGo - newGoCount);
+      newGoCount += outcome.created;
+      if (outcome.skippedReason) {
+        skippedActions.push({ type: 'split', issue: action.issue, reason: outcome.skippedReason });
+      }
+    }
+    if (action.type === 'promote') {
+      const outcome = await applyPromote(input.home, action, { ...input, supervisor }, maxNewGo - newGoCount);
+      newGoCount += outcome.promoted;
+      if (outcome.skippedReason) {
+        skippedPromotes.push({ issue: action.issue, reason: outcome.skippedReason });
+        skippedActions.push({ type: 'promote', issue: action.issue, reason: outcome.skippedReason });
+      }
+    }
+    if (action.type === 'close') {
+      const outcome = await applyClose(input.home, action, { ...input, supervisor });
+      if (outcome.skippedReason) {
+        skippedCloses.push({ issue: action.issue, reason: outcome.skippedReason });
+        skippedActions.push({ type: 'close', issue: action.issue, reason: outcome.skippedReason });
+      }
+    }
+  }
+  return {
+    ...(restart ? { restart } : {}),
+    ...(advanceFailed ? { advanceFailed } : {}),
+    ...(upgradeSha ? { upgradeSha, upgradeCheckout: upgradeCheckout ?? '' } : {}),
+    ...(skippedPromotes.length ? { skippedPromotes } : {}),
+    ...(skippedCloses.length ? { skippedCloses } : {}),
+    ...(skippedActions.length ? { skippedActions } : {}),
+  };
+}
+
+function standaloneIssueBody(spec: ChildSpec): string {
+  const files = spec.files.length ? spec.files.join(', ') : listedPaths(spec.body).join(', ');
+  const acceptance = spec.acceptance?.trim() ?? '';
+  return [
+    files ? `Files: ${files}` : '',
+    acceptance ? `Acceptance: ${acceptance}` : '',
+    spec.body,
+  ].filter((line) => line !== '').join('\n');
+}
+
+async function applyCreate(
+  home: string,
+  action: Extract<SupervisorAction, { type: 'create' }>,
+  input: {
+    supervisor?: string;
+    openForge?: (project: ProjectRecord) => Promise<LaneForge>;
+    env?: NodeJS.ProcessEnv;
+    onNote?: (line: string) => void | Promise<void>;
+  },
+  remainingCap: number,
+): Promise<{ created: number; skippedReason?: string }> {
+  if (remainingCap <= 0) return { created: 0 };
+  const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
+  if (!resolved.projects.length) return { created: 0, skippedReason: resolved.skippedReason };
+  const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  for (const project of resolved.projects) {
+    let forge: LaneForge;
+    try {
+      forge = await openForge(project);
+    } catch {
+      continue;
+    }
+    const res = await forge.createIssue({
+      title: action.title,
+      body: standaloneIssueBody(action),
+      labels: ['ss:go'],
+    });
+    await input.onNote?.(`created #${res.number}: ${action.title}`);
+    return { created: 1 };
+  }
+  return { created: 0 };
+}
+
+async function applySplit(
+  home: string,
+  action: Extract<SupervisorAction, { type: 'split' }>,
+  input: {
+    supervisor?: string;
+    openForge?: (project: ProjectRecord) => Promise<LaneForge>;
+    env?: NodeJS.ProcessEnv;
+    onNote?: (line: string) => void | Promise<void>;
+  },
+  remainingCap: number,
+): Promise<{ created: number; skippedReason?: string }> {
+  if (remainingCap <= 0) return { created: 0 };
+  const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
+  if (!resolved.projects.length) return { created: 0, skippedReason: resolved.skippedReason };
+  const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  for (const project of resolved.projects) {
+    let forge: LaneForge;
+    try {
+      forge = await openForge(project);
+    } catch {
+      continue;
+    }
+    const parent = (await forge.listIssues()).find((row) => row.number === action.issue && row.state === 'open');
+    if (!parent) continue;
+    if (parent.labels.some((label) => SPLIT_BLOCKED_LABELS.has(label))) return { created: 0 };
+    const created: number[] = [];
+    for (const child of action.children.slice(0, remainingCap)) {
+      const res = await forge.createIssue({
+        title: child.title,
+        body: childBody(parent.number, child),
+        labels: ['ss:go'],
+      });
+      created.push(res.number);
+    }
+    if (created.length) {
+      if (!hasLabel(parent.labels, 'hold')) {
+        await forge.addLabels(parent.number, ['ss:hold']);
+      }
+      const parentGo = matchingLabels(parent.labels, ['go']);
+      if (parentGo.length) {
+        await forge.removeLabels(parent.number, parentGo);
+      }
+      await forge.comment(parent.number, `Split into child issues: ${created.map((n) => `#${n}`).join(', ')}.`);
+    }
+    return { created: created.length };
+  }
+  return { created: 0 };
+}
+
+async function applyPromote(
+  home: string,
+  action: Extract<SupervisorAction, { type: 'promote' }>,
+  input: {
+    supervisor?: string;
+    openForge?: (project: ProjectRecord) => Promise<LaneForge>;
+    env?: NodeJS.ProcessEnv;
+    onNote?: (line: string) => void | Promise<void>;
+  },
+  remainingCap: number,
+): Promise<{ promoted: number; skippedReason?: string }> {
+  if (remainingCap <= 0) return { promoted: 0 };
+  const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
+  if (!resolved.projects.length) return { promoted: 0, skippedReason: resolved.skippedReason };
+  const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  for (const project of resolved.projects) {
+    let forge: LaneForge;
+    try {
+      forge = await openForge(project);
+    } catch {
+      continue;
+    }
+    const issues = await forge.listIssues();
+    const issue = issues.find((row) => row.number === action.issue && row.state === 'open');
+    if (!issue) continue;
+    if (issue.labels.some((label) => PROMOTE_BLOCKED_LABELS.has(label))) return { promoted: 0 };
+    const pr = await findLanePull(forge, issue.number);
+    if (pr && !pr.merged) return { promoted: 0 };
+
+    const deps = parseDependencyIssues(issue.body, issue.number);
+    if (deps.length) {
+      const openNumbers = new Set(issues.filter((row) => row.state === 'open').map((row) => row.number));
+      const openDeps = deps.filter((dep) => openNumbers.has(dep));
+      if (openDeps.length) {
+        const reason = `promote #${issue.number} skipped: open dependency ${openDeps.map((n) => `#${n}`).join(', ')}`;
+        await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+        return { promoted: 0, skippedReason: reason };
+      }
+    }
+
+    const unpassedPrereqs = parseUnpassedOperatorOrExamPrerequisites(issue.body);
+    if (unpassedPrereqs.length) {
+      let comments: Array<{ body: string }> = [];
+      try {
+        comments = await forge.listComments(issue.number);
+      } catch {
+        comments = [];
+      }
+      if (!commentsRecordOperatorExamPass(comments)) {
+        const reason = `promote #${issue.number} skipped: unpassed operator-run/exam prerequisite (${oneLine(unpassedPrereqs[0], 120)})`;
+        await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+        return { promoted: 0, skippedReason: reason };
+      }
+    }
+
+    await forge.addLabels(issue.number, ['ss:go']);
+    return { promoted: 1 };
+  }
+  return { promoted: 0 };
+}
+
+async function applyClose(
+  home: string,
+  action: Extract<SupervisorAction, { type: 'close' }>,
+  input: {
+    supervisor?: string;
+    openForge?: (project: ProjectRecord) => Promise<LaneForge>;
+    env?: NodeJS.ProcessEnv;
+    onNote?: (line: string) => void | Promise<void>;
+  },
+): Promise<{ skippedReason?: string }> {
+  const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
+  if (!resolved.projects.length) return { skippedReason: resolved.skippedReason };
+  const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  for (const project of resolved.projects) {
+    let forge: LaneForge;
+    try {
+      forge = await openForge(project);
+    } catch {
+      continue;
+    }
+    const issues = await forge.listIssues();
+    const issue = issues.find((row) => row.number === action.issue);
+    if (!issue) continue;
+    if (issue.state !== 'open') return {};
+
+    let config;
+    try {
+      config = await loadProjectConfig(project.checkout);
+    } catch {
+      config = undefined;
+    }
+    const state = await loadState(home, project.slug, config);
+    if (state.lanes.some((lane) => lane.issue === action.issue)) {
+      const reason = `close #${issue.number} refused: active lane holds issue`;
+      await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+      return { skippedReason: reason };
+    }
+
+    await forge.comment(issue.number, action.reason);
+    await forge.closeIssue(issue.number);
+    return {};
+  }
+  return {};
+}
