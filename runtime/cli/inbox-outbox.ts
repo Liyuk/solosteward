@@ -4,6 +4,8 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
   const { cmd, parsed, home, env, stdout, stderr, deps } = ctx;
   const sub = parsed.positionals[1];
   if (sub === 'serve') {
+    const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
+    if (!supFlag.ok) return supFlag.code;
     const host = parsed.values.host?.trim() || '127.0.0.1';
     let port = 0;
     if (parsed.values.port !== undefined) {
@@ -22,6 +24,7 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     const { startInboundWebhookServer } = await import('../inbox-ingest.ts');
     const server = await startInboundWebhookServer({
       home,
+      ...(supFlag.supervisor ? { supervisor: supFlag.supervisor } : {}),
       host,
       port,
       ['secret']: sharedSecret,

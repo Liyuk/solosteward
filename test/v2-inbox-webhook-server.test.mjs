@@ -418,3 +418,98 @@ test('CLI inbox serve prefers SOLOSTEWARD_INBOX_SECRET over ROUNDTABLE_INBOX_SEC
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('startInboundWebhookServer forwards supervisor option to handleInboundWebhookRequest', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-srv-sup-'));
+  const server = await startInboundWebhookServer({
+    home,
+    supervisor: 'alpha',
+    now: () => 1_700_000_000_000,
+  });
+
+  try {
+    const res = await fetch(server.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'slack',
+        sender: 'alice',
+        externalId: 'sup-alpha-1',
+        text: 'Route to alpha',
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).ok, true);
+
+    assert.equal(openSupervisorInbox(home).list({ kind: 'message' }).length, 0);
+    const alphaEntries = openSupervisorInbox(home, { supervisor: 'alpha' }).list({ kind: 'message' });
+    assert.equal(alphaEntries.length, 1);
+    assert.equal(alphaEntries[0].externalId, 'sup-alpha-1');
+    assert.equal(alphaEntries[0].reason, 'Route to alpha');
+  } finally {
+    await server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('CLI solosteward inbox serve forwards --supervisor and rejects invalid supervisor names', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-cli-sup-'));
+  try {
+    const badOut = captureStream();
+    const badErr = captureStream();
+    const badCode = await main(['inbox', 'serve', '--supervisor', '../invalid'], {
+      home,
+      stdout: badOut.stream,
+      stderr: badErr.stream,
+    });
+    assert.equal(badCode, 2);
+    assert.match(badErr.text(), /supervisor/i);
+
+    const emptyOut = captureStream();
+    const emptyErr = captureStream();
+    const emptyCode = await main(['inbox', 'serve', '--supervisor', '   '], {
+      home,
+      stdout: emptyOut.stream,
+      stderr: emptyErr.stream,
+    });
+    assert.equal(emptyCode, 2);
+    assert.match(emptyErr.text(), /--supervisor must not be empty/);
+
+    const stdout = captureStream();
+    const stderr = captureStream();
+    const controller = new AbortController();
+    const code = await main(['inbox', 'serve', '--host', '127.0.0.1', '--supervisor', 'alpha'], {
+      home,
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      abortSignal: controller.signal,
+      onInboxServerReady: async (srv) => {
+        try {
+          const res = await fetch(srv.url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              channel: 'telegram',
+              sender: 'bob',
+              externalId: 'cli-sup-1',
+              text: 'Hello alpha via CLI',
+            }),
+          });
+          assert.equal(res.status, 200);
+          assert.equal((await res.json()).ok, true);
+        } finally {
+          controller.abort();
+        }
+      },
+    });
+    assert.equal(code, 0);
+    assert.equal(stderr.text(), '');
+    assert.equal(openSupervisorInbox(home).list({ kind: 'message' }).length, 0);
+    const alphaEntries = openSupervisorInbox(home, { supervisor: 'alpha' }).list({ kind: 'message' });
+    assert.equal(alphaEntries.length, 1);
+    assert.equal(alphaEntries[0].externalId, 'cli-sup-1');
+    assert.equal(alphaEntries[0].reason, 'Hello alpha via CLI');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

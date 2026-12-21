@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { main } from '../runtime/cli.ts';
 import { ingestInboundMessage, startInboundWebhookServer } from '../runtime/inbox-ingest.ts';
 import { dataRoot } from '../runtime/registry.ts';
 import { loadInboundWebhookConfig, supervise, UPGRADE_RESTART_EXIT } from '../runtime/supervisor.ts';
@@ -643,4 +644,95 @@ test('supervise isolates inbound webhook bind and close errors without crashing 
   assert.equal(codeCloseFail, 0);
   assert.equal(errorsOnClose.length, 1);
   assert.ok(notesOnClose.some((n) => n.includes('inbound webhook close failed: close failed')));
+});
+
+function captureStream() {
+  let text = '';
+  return {
+    stream: {
+      write(chunk) {
+        text += String(chunk);
+        return true;
+      },
+    },
+    text: () => text,
+  };
+}
+
+test('startInboundWebhookServer routes webhook POSTs without payload/query supervisor to configured supervisor inbox', async (t) => {
+  const home = makeHome(t);
+  const server = await startInboundWebhookServer({
+    home,
+    supervisor: 'alpha',
+    host: '127.0.0.1',
+    port: 0,
+    now: () => 1_700_000_000_000,
+  });
+  t.after(() => server.close());
+
+  const res = await fetch(`${server.url}/inbound`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      channel: 'slack',
+      sender: 'alice',
+      externalId: 'sup-srv-1',
+      text: 'For alpha supervisor',
+    }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).ok, true);
+
+  assert.equal(openSupervisorInbox(home).list({ kind: 'message' }).length, 0);
+  const alphaEntries = openSupervisorInbox(home, { supervisor: 'alpha' }).list({ kind: 'message' });
+  assert.equal(alphaEntries.length, 1);
+  assert.equal(alphaEntries[0].reason, 'For alpha supervisor');
+});
+
+test('solosteward inbox serve --supervisor forwards supervisor flag and rejects invalid names', async (t) => {
+  const home = makeHome(t);
+
+  const badOut = captureStream();
+  const badErr = captureStream();
+  const badCode = await main(['inbox', 'serve', '--supervisor', 'bad/name'], {
+    home,
+    stdout: badOut.stream,
+    stderr: badErr.stream,
+  });
+  assert.equal(badCode, 2);
+  assert.match(badErr.text(), /supervisor/i);
+
+  const stdout = captureStream();
+  const stderr = captureStream();
+  const controller = new AbortController();
+  const code = await main(['inbox', 'serve', '--host', '127.0.0.1', '--supervisor', 'alpha'], {
+    home,
+    stdout: stdout.stream,
+    stderr: stderr.stream,
+    abortSignal: controller.signal,
+    onInboxServerReady: async (srv) => {
+      try {
+        const res = await fetch(`${srv.url}/inbound`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            channel: 'slack',
+            sender: 'bob',
+            externalId: 'sup-cli-1',
+            text: 'For alpha via inbox serve',
+          }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal((await res.json()).ok, true);
+      } finally {
+        controller.abort();
+      }
+    },
+  });
+  assert.equal(code, 0);
+  assert.equal(stderr.text(), '');
+  assert.equal(openSupervisorInbox(home).list({ kind: 'message' }).length, 0);
+  const alphaEntries = openSupervisorInbox(home, { supervisor: 'alpha' }).list({ kind: 'message' });
+  assert.equal(alphaEntries.length, 1);
+  assert.equal(alphaEntries[0].reason, 'For alpha via inbox serve');
 });
