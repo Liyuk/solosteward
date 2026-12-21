@@ -295,8 +295,8 @@ test('executeSupervisorActions reports skippedReason and logs when openForge thr
     await saveState(home, 'acme__widget', emptyState(1));
 
     const inbox = openSupervisorInbox(home, { now: () => now++ });
-    inbox.enqueue({ kind: 'block', issue: 70, slug: 'acme__widget', reason: 'Blocked' });
-    inbox.enqueue({ kind: 'ask', issue: 71, slug: 'acme__widget', reason: 'Question' });
+    const notice70 = inbox.enqueue({ kind: 'block', issue: 70, slug: 'acme__widget', reason: 'Blocked' });
+    const notice71 = inbox.enqueue({ kind: 'ask', issue: 71, slug: 'acme__widget', reason: 'Question' });
 
     const notes = [];
     const resWithNote = await executeSupervisorActions(
@@ -325,6 +325,8 @@ test('executeSupervisorActions reports skippedReason and logs when openForge thr
     assert.equal(notes.length, 2);
     assert.match(notes[0], /unblock #70 skipped: openForge failed \(gh auth token missing\)/);
     assert.match(notes[1], /block #71 skipped: openForge failed \(gh auth token missing\)/);
+    assert.equal(openSupervisorInbox(home).get(notice70.id)?.status, 'pending');
+    assert.equal(openSupervisorInbox(home).get(notice71.id)?.status, 'pending');
 
     const resWithoutPending = await executeSupervisorActions(
       [
@@ -348,6 +350,81 @@ test('executeSupervisorActions reports skippedReason and logs when openForge thr
     const logContent = readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8');
     assert.match(logContent, /unblock #72 skipped: openForge failed \(network timeout\)/);
     assert.match(logContent, /block #73 skipped: openForge failed \(network timeout\)/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('applySessionDecision preserves pending inbox notice on openForge failure and resolves/applies on retry', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-decision-retry-'));
+  try {
+    let now = 1_700_000_000_000;
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    await saveState(home, 'acme__widget', emptyState(1));
+
+    const inbox = openSupervisorInbox(home, { now: () => now++ });
+    const notice80 = inbox.enqueue({ kind: 'block', issue: 80, slug: 'acme__widget', reason: 'Blocked' });
+    const notice81 = inbox.enqueue({ kind: 'ask', issue: 81, slug: 'acme__widget', reason: 'Need input' });
+
+    const outboxEntries = [];
+    const outbox = {
+      enqueue(entry) { outboxEntries.push(entry); },
+    };
+
+    const firstAttempt = await executeSupervisorActions(
+      [
+        { type: 'unblock', issue: 80, by: 'owner', reply: 'Proceed now' },
+        { type: 'block', issue: 81, by: 'owner', reply: 'Wait for spec' },
+      ],
+      {
+        home,
+        now: () => now++,
+        outbox,
+        openForge: async () => {
+          throw new Error('temporary network failure');
+        },
+      },
+    );
+
+    assert.equal(firstAttempt.skippedActions?.length, 2);
+    assert.equal(outboxEntries.length, 0);
+    const afterFailureInbox = openSupervisorInbox(home);
+    assert.equal(afterFailureInbox.get(notice80.id)?.status, 'pending');
+    assert.equal(afterFailureInbox.get(notice81.id)?.status, 'pending');
+
+    const mock = mockForge([
+      { number: 80, title: 'Blocked issue', state: 'open', labels: ['ss:blocked'], body: '' },
+      { number: 81, title: 'Ask issue', state: 'open', labels: ['ss:ask', 'ss:go'], body: '' },
+    ]);
+
+    const retryAttempt = await executeSupervisorActions(
+      [
+        { type: 'unblock', issue: 80, by: 'owner', reply: 'Proceed now' },
+        { type: 'block', issue: 81, by: 'owner', reply: 'Wait for spec' },
+      ],
+      {
+        home,
+        now: () => now++,
+        outbox,
+        openForge: async () => mock.forge,
+      },
+    );
+
+    assert.equal(retryAttempt.skippedActions, undefined);
+    assert.deepEqual(mock.issues[0].labels, ['ss:go']);
+    assert.deepEqual(mock.issues[1].labels, ['ss:blocked']);
+    assert.equal(mock.comments.length, 2);
+    assert.equal(outboxEntries.length, 2);
+    assert.deepEqual(outboxEntries.map((e) => e.id), [`reply:${notice80.id}`, `reply:${notice81.id}`]);
+
+    const afterRetryInbox = openSupervisorInbox(home);
+    assert.equal(afterRetryInbox.get(notice80.id)?.status, 'resolved');
+    assert.ok(afterRetryInbox.get(notice80.id)?.appliedAt);
+    assert.equal(afterRetryInbox.get(notice81.id)?.status, 'resolved');
+    assert.ok(afterRetryInbox.get(notice81.id)?.appliedAt);
+    assert.deepEqual(afterRetryInbox.list({ status: 'pending' }), []);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
