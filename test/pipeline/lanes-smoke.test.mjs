@@ -54,6 +54,7 @@ test('lanes smoke: parallel claim, fixer, block, resume, and pin install', { tim
   let defaultHead = 'sha-base';
   let died = false;
   let maxInflight = 0;
+  let maxObservedTokens = 0;
   let inflight = 0;
   let snap = '';
   let release = () => {};
@@ -181,7 +182,9 @@ test('lanes smoke: parallel claim, fixer, block, resume, and pin install', { tim
     checkout: root,
     home: root,
     slug: 'acme__widget',
-    save: async () => {},
+    save: async () => {
+      maxObservedTokens = Math.max(maxObservedTokens, state.lanes.reduce((sum, lane) => sum + lane.tokens.length, 0));
+    },
     log: (line) => logs.push(line),
     crashAfter(lane, stage) {
       if (lane.issue === 14 && stage === 'implement' && !died) {
@@ -207,8 +210,9 @@ test('lanes smoke: parallel claim, fixer, block, resume, and pin install', { tim
   assert.equal(calls.filter((call) => call.issue === 12 && call.role === 'fixer').length, 1);
   assert.equal(first.restart, true);
   assert.equal(installed.length, 1);
-  const tokensBeforeReuse = state.lanes.reduce((sum, lane) => sum + lane.tokens.length, 0);
-  assert.ok(tokensBeforeReuse > 0);
+  assert.ok(maxObservedTokens > 0);
+  const tokensAfterRelease = state.lanes.reduce((sum, lane) => sum + lane.tokens.length, 0);
+  assert.equal(tokensAfterRelease, 0);
 
   await runProjectCycle(deps);
   assert.equal(died, true);
