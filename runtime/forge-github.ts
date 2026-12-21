@@ -186,7 +186,7 @@ function mapPr(raw: GhPr): ForgePullRequest {
   };
 }
 
-export async function createForgeClient(opts: ForgeGitHubOptions): Promise<CompletionForge> {
+export async function createForgeClient(opts: ForgeGitHubOptions) {
   let repoView: RepoView | null = null;
   const repo = async (): Promise<RepoView> => {
     if (repoView) return repoView;

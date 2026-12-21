@@ -84,7 +84,7 @@ async function remoteBranchExists(opts: GitGitHubOptions, branch: string): Promi
   }
 }
 
-export async function createGitClient(opts: GitGitHubOptions): Promise<GitClient> {
+export async function createGitClient(opts: GitGitHubOptions) {
   const stateDir = join(opts.workspace, '.roundtable', 'state');
   const worktreesRoot = opts.worktreesRoot ?? join(stateDir, 'worktrees');
   await mkdir(worktreesRoot, { recursive: true });

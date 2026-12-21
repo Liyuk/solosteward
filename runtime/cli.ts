@@ -1,5 +1,5 @@
 /** v2 CLI: init, doctor, run, supervise, chat, and status. */
-import { spawn } from 'node:child_process';
+import { spawn, type StdioOptions } from 'node:child_process';
 import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { accessSync, constants } from 'node:fs';
 import { homedir } from 'node:os';
@@ -227,12 +227,15 @@ export async function resolveProductionClients(
 
 function childSpawn(parent: ProcessSpawn | undefined, env: NodeJS.ProcessEnv): ProcessSpawn {
   if (parent) return parent;
-  return (command, args, options) => spawn(command, args, {
-    ...options,
-    env: options.env ?? env,
-    // Default pipes leave stdin open; CLIs such as `pi -p` then wait for EOF until the harness timeout.
-    stdio: options.stdio ?? CAPTURE_STDIO,
-  });
+  return (command, args, options) => {
+    const stdio = (options.stdio ? (Array.isArray(options.stdio) ? [...options.stdio] : options.stdio) : CAPTURE_STDIO) as StdioOptions;
+    return spawn(command, args, {
+      ...options,
+      env: options.env ?? env,
+      // Default pipes leave stdin open; CLIs such as `pi -p` then wait for EOF until the harness timeout.
+      stdio,
+    });
+  };
 }
 
 export function productionUsageSpawn(workspace: string, spawnFn: ProcessSpawn): ProcessSpawn {
@@ -272,7 +275,7 @@ export function buildUpgradeHooks(workspace: string, spawnFn: ProcessSpawn): Upg
 function upgradeForgeFromClients(
   forge: NonNullable<RunContext['forge']>,
 ): UpgradeForge | null {
-  const headFn = (forge as UpgradeForge).defaultBranchHead;
+  const headFn = (forge as { defaultBranchHead?: UpgradeForge['defaultBranchHead'] }).defaultBranchHead;
   const createIssue = (forge as { createIssue?: UpgradeForge['createIssue'] }).createIssue;
   if (typeof headFn !== 'function' || typeof createIssue !== 'function') return null;
   return {
@@ -927,56 +930,59 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     return 2;
   }
 
-  let parsed;
-  try {
-    parsed = parseArgs({
-      args: argv,
-      options: {
-        workspace: { type: 'string' },
-        repo: { type: 'string' },
-        releases: { type: 'string' },
-        sha: { type: 'string' },
-        'e2e-command': { type: 'string' },
-        'required-check': { type: 'string', multiple: true },
-        global: { type: 'boolean', default: false },
-        'log-dir': { type: 'string' },
-        harness: { type: 'string' },
-        model: { type: 'string' },
-        effort: { type: 'string' },
-        supervisor: { type: 'string' },
-        worktree: { type: 'string' },
-        'webhook-url': { type: 'string' },
-        message: { type: 'string', short: 'm' },
-        reset: { type: 'boolean', default: false },
-        stop: { type: 'boolean', default: false },
-        history: { type: 'boolean', default: false },
-        host: { type: 'string' },
-        port: { type: 'string' },
-        ['secret']: { type: 'string' },
-        text: { type: 'string' },
-        channel: { type: 'string' },
-        sender: { type: 'string' },
-        'external-id': { type: 'string' },
-        issue: { type: 'string' },
-        slug: { type: 'string' },
-        pending: { type: 'boolean', default: false },
-        status: cmd === 'chat' || cmd === 'supervisor'
-          ? { type: 'boolean', default: false }
-          : { type: 'string' },
-        json: { type: 'boolean', default: false },
-      },
-      allowPositionals: true,
-      strict: true,
-    });
-  } catch (err) {
-    stderr.write(`solosteward: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
-    return 2;
-  }
+  const parsed = (() => {
+    try {
+      return parseArgs({
+        args: argv,
+        options: {
+          workspace: { type: 'string' },
+          repo: { type: 'string' },
+          releases: { type: 'string' },
+          sha: { type: 'string' },
+          'e2e-command': { type: 'string' },
+          'required-check': { type: 'string', multiple: true },
+          global: { type: 'boolean', default: false },
+          'log-dir': { type: 'string' },
+          harness: { type: 'string' },
+          model: { type: 'string' },
+          effort: { type: 'string' },
+          supervisor: { type: 'string' },
+          worktree: { type: 'string' },
+          'webhook-url': { type: 'string' },
+          message: { type: 'string', short: 'm' },
+          reset: { type: 'boolean', default: false },
+          stop: { type: 'boolean', default: false },
+          history: { type: 'boolean', default: false },
+          host: { type: 'string' },
+          port: { type: 'string' },
+          ['secret']: { type: 'string' },
+          text: { type: 'string' },
+          channel: { type: 'string' },
+          sender: { type: 'string' },
+          'external-id': { type: 'string' },
+          issue: { type: 'string' },
+          slug: { type: 'string' },
+          pending: { type: 'boolean', default: false },
+          status: cmd === 'chat' || cmd === 'supervisor'
+            ? { type: 'boolean', default: false }
+            : { type: 'string' },
+          json: { type: 'boolean', default: false },
+        },
+        allowPositionals: true,
+        strict: true,
+      });
+    } catch (err) {
+      stderr.write(`solosteward: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
+      return null;
+    }
+  })();
+  if (!parsed) return 2;
 
-  const workspaceFlag = parsed.values.workspace ?? parsed.values.repo;
+  const parsedValues = parsed.values;
+  const workspaceFlag = parsedValues.workspace ?? parsedValues.repo;
 
   async function resolveSupervisorFlag(): Promise<{ ok: true; supervisor?: string } | { ok: false; code: number }> {
-    const raw = parsed.values.supervisor;
+    const raw = parsedValues.supervisor;
     if (raw === undefined) return { ok: true, supervisor: undefined };
     const trimmed = raw.trim();
     if (!trimmed) {

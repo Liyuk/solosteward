@@ -13,3 +13,4 @@ host/locks/
 host/status.tsv
 /.claude/agents/rt-*.md
 __pycache__/
+*.pyc

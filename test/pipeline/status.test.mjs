@@ -289,7 +289,7 @@ test('roundtable status prints pin sha from releases active file and keeps versi
   t.after(() => rmSync(releases, { recursive: true, force: true }));
   const sha = 'deadbeef1234';
   mkdirSync(join(releases, sha, 'bin'), { recursive: true });
-  writeFileSync(join(releases, sha, 'package.json'), JSON.stringify({ version: '0.2.3' }));
+  writeFileSync(join(releases, sha, 'package.json'), JSON.stringify({ version: '0.3.0' }));
   writeFileSync(join(releases, sha, 'bin', 'roundtable.ts'), '#!/usr/bin/env node\n');
   symlinkSync(sha, join(releases, 'current'));
   writeFileSync(join(releases, 'active'), `${sha}\n`);
@@ -302,7 +302,7 @@ test('roundtable status prints pin sha from releases active file and keeps versi
   });
   assert.equal(code, 0);
   const out = lines.join('');
-  assert.match(out, /^pin: deadbeef1234\nversion: 0\.2\.3\nlastJournal: none\n/);
+  assert.match(out, /^pin: deadbeef1234\nversion: 0\.3\.0\nlastJournal: none\n/);
 });
 
 test('unpaused poll resolves stale usage_pause rows under older window keys idempotently', async (t) => {

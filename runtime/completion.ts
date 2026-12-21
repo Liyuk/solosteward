@@ -782,7 +782,7 @@ function planAcceptRound(
       }
       return { mode: 'run', round };
     }
-    if (parsed?.exitCode !== 0 && parsed.signature) {
+    if (parsed && parsed.exitCode !== 0 && parsed.signature) {
       const fixId = acceptFixJournalId(requirement, parsed.signature);
       if (!inbox.applied(`effect:${fixId}`)) {
         return { mode: 'resume', round, result: { exitCode: 1, failures: [] }, signature: parsed.signature };

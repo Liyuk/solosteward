@@ -188,6 +188,7 @@ function oneLine(field, value) {
 }
 
 // Pure sched.log line formatters compatible with scripts/rt-bench/sched-log.mjs.
+/** @param {{ at: string; pid: number; dry?: boolean; once?: boolean; by?: string; reason?: string | null; prevExit?: string | number | null }} params */
 export function formatSchedStart({ at, pid, dry = false, once = false, by = 'manual', reason, prevExit }) {
   if (!Number.isInteger(pid) || pid <= 0) throw new TypeError('pid must be a positive integer');
   if (!SCHED_START_BY.includes(by)) throw new TypeError(`by must be one of ${SCHED_START_BY.join(', ')}`);
@@ -200,6 +201,7 @@ export function formatSchedStart({ at, pid, dry = false, once = false, by = 'man
   return `${toSchedStamp(at)} rt-sched start pid=${pid} dry=${flag(dry)} once=${flag(once)} ${extras.join(' ')}`;
 }
 
+/** @param {{ at: string; worker: number; rc: number; finalState?: string | null }} params */
 export function formatSchedStage({ at, worker, rc, finalState }) {
   if (!Number.isInteger(worker) || worker < 0) throw new TypeError('worker must be a non-negative integer');
   if (!Number.isInteger(rc)) throw new TypeError('rc must be an integer');
@@ -221,6 +223,7 @@ export function formatSchedSpawn({ at, worker, slot }) {
 }
 
 // Pure veto.jsonl formatter and reader (docs/autonomy-benchmark.md section 12).
+/** @param {{ at: string; kind: string; ref: string; reason: string; id?: string }} params */
 export function formatVetoRow({ at, kind, ref, reason, id }) {
   if (!VETO_KINDS.includes(kind)) throw new TypeError(`kind must be one of ${VETO_KINDS.join(', ')}`);
   const iso = toUtcIso(at);
@@ -245,6 +248,7 @@ export function readVetoJsonl(text) {
 }
 
 // Pure outcomes.jsonl formatter and reader (docs/autonomy-benchmark.md sections 9-10).
+/** @param {{ at: string; pr: number; kind: string; issue?: number | null; ref?: string | null; reason?: string | null }} params */
 export function formatOutcomeRow({ at, pr, kind, issue, ref, reason }) {
   if (!OUTCOME_KINDS.includes(kind)) throw new TypeError(`kind must be one of ${OUTCOME_KINDS.join(', ')}`);
   if (!Number.isInteger(pr) || pr <= 0) throw new TypeError('pr must be a positive integer');
@@ -273,6 +277,7 @@ export function readOutcomesJsonl(text) {
 }
 
 // Pure decisions.jsonl formatter and reader for D3 (docs/autonomy-benchmark.md section 6).
+/** @param {{ at: string; verdict: string; ref?: string | null; reason?: string | null; id?: string | null }} params */
 export function formatDecisionRow({ at, verdict, ref, reason, id }) {
   if (!DECISION_VERDICTS.includes(verdict)) {
     throw new TypeError(`verdict must be one of ${DECISION_VERDICTS.join(', ')}`);
