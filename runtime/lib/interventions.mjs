@@ -95,7 +95,10 @@ function sanitizeReason(raw) {
   return clean ? Array.from(clean).slice(0, REASON_MAX).join('') : 'unspecified';
 }
 
-/** Best-effort helper to append one sanitized intervention row under `stateDir/interventions.jsonl`. */
+/**
+ * Best-effort helper to append one sanitized intervention row under `stateDir/interventions.jsonl`.
+ * @param {{ stateDir: string; category: string; ref: string; reason: string; source: string; kind: string; internalized?: string; at?: string; key?: string; followUp?: string }} params
+ */
 export function recordIntervention({ stateDir, category, ref, reason, source, kind, internalized = 'no', at, key, followUp }) {
   try {
     const stamp = at ?? new Date().toISOString();

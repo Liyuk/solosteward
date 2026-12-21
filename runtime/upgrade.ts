@@ -280,7 +280,9 @@ export async function extractPinFromGitArchive(
     const gitBase = ['-C', repoRoot];
     const tar = spawnFn('tar', ['-x', '-C', destDir], { stdio: ['pipe', 'inherit', 'inherit'] });
     const git = spawnFn('git', [...gitBase, 'archive', sha], { stdio: ['ignore', 'pipe', 'inherit'] });
-    git.stdout?.pipe(tar.stdin!);
+    if (git.stdout && tar.stdin) {
+      (git.stdout as NodeJS.ReadableStream).pipe(tar.stdin as NodeJS.WritableStream);
+    }
     const codes = await new Promise<{ git: number; tar: number }>((resolveCodes, reject) => {
       let gitCode: number | null = null;
       let tarCode: number | null = null;
