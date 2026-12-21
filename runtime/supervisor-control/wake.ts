@@ -1,0 +1,358 @@
+import { readFile } from 'node:fs/promises';
+
+import { oneLine } from '../redact.ts';
+import { assertSafeSupervisorName } from '../registry.ts';
+import { DIRECTIVES, parseSupervisorDirectives } from '../supervisor-directives.ts';
+import { openSupervisorInbox, type SupervisorNotice } from '../supervisor-inbox.ts';
+import { createSupervisorSessionRunner, type SupervisorTurnResult } from '../supervisor-session.ts';
+import { executeSupervisorActions } from './actions.ts';
+import { loadSupervisorBinding } from './binding.ts';
+import { emitToOutbox, noticeOutboxEntries } from './decisions.ts';
+import {
+  appendTranscript,
+  clearSupervisorMemoryFeedback,
+  formatTranscript,
+  readSupervisorMemory,
+  readSupervisorMemoryFeedback,
+  readTranscript,
+} from './memory.ts';
+import { collectSupervisorSnapshot, formatQueueStatus } from './snapshot.ts';
+import {
+  MAX_NEW_GO_PER_WAKE,
+  MEMORY_MAX_CHARS,
+  MEMORY_WARN_CHARS,
+  type ChatResult,
+  type ControlDeps,
+  type ControlEvent,
+  type ControlWakeResult,
+} from './types.ts';
+
+const ROLE_URL = new URL('../prompts/supervisor-session.md', import.meta.url);
+
+export async function loadSupervisorRolePrompt(): Promise<string> {
+  const template = await readFile(ROLE_URL, 'utf8');
+  const directives = Object.values(DIRECTIVES)
+    .map((entry) => `- \`${entry.shape}\` — ${entry.summary}.`)
+    .join('\n');
+  return template
+    .replaceAll('{{DIRECTIVES}}', directives)
+    .replaceAll('{{MAX_NEW_GO}}', String(MAX_NEW_GO_PER_WAKE));
+}
+
+export function buildSupervisorPrompt(input: {
+  role: string;
+  status: string;
+  queueStatus?: string;
+  memory?: string;
+  memoryFeedback?: string;
+  memoryReview?: boolean;
+  events: ControlEvent[];
+  pending: SupervisorNotice[];
+  transcript: string[];
+  ownerMessage?: string;
+  mode: 'wake' | 'owner';
+}): string {
+  const events = input.events.length
+    ? input.events.map((event) => `${event.id} ${event.kind} ${oneLine(JSON.stringify(event.body), 400)}`).join('\n')
+    : '(none)';
+  const noticeEntries = input.pending.filter((entry) => entry.kind !== 'message');
+  const messageEntries = input.pending.filter((entry) => entry.kind === 'message');
+  const pending = noticeEntries.length
+    ? noticeEntries.map((entry) => {
+      const ask = entry.ask ? ` question=${oneLine(entry.ask.question, 200)} default=${entry.ask.defaultOption}` : '';
+      const source = entry.channel || entry.sender
+        ? ` [${[entry.channel, entry.sender].filter(Boolean).join(':')}]`
+        : '';
+      return `${entry.id} ${entry.kind}${source} #${entry.issue} ${entry.reason ?? entry.title ?? ''}${ask}`;
+    }).join('\n')
+    : '(none)';
+  const inboundMessages = messageEntries.map((entry) => {
+    const source = `[${[entry.channel?.trim() || 'default', entry.sender].filter(Boolean).join(':')}]`;
+    const issueRef = entry.issue > 0 ? ` (#${entry.issue})` : '';
+    const body = (entry.reason ?? entry.title ?? '').trim();
+    return `${entry.id} ${source}${issueRef} ${body}`.trim();
+  });
+  const transcript = input.transcript.length ? input.transcript.join('\n') : '(none)';
+  const owner = input.ownerMessage?.trim() ? input.ownerMessage.trim() : '(none)';
+  const sections = [
+    input.role.trim(),
+    '',
+    `Mode: ${input.mode}`,
+    '',
+    'Lane status:',
+    input.status.trim() || '(no projects)',
+  ];
+  if (input.queueStatus?.trim()) {
+    sections.push('', 'Queue status:', input.queueStatus.trim());
+  }
+  sections.push(
+    '',
+    'Events this wake:',
+    events,
+    '',
+    'Pending blocks and asks:',
+    pending,
+  );
+  if (inboundMessages.length) {
+    sections.push('', 'Inbound IM messages:', inboundMessages.join('\n'));
+  }
+  const memoryText = input.memory?.trim() ?? '';
+  const memoryChars = memoryText.length;
+  const memoryLines = [memoryText || '(none)'];
+  if (memoryChars >= MEMORY_WARN_CHARS) {
+    memoryLines.push('Memory is near the cap; merge duplicates or drop stale notes with replace_memory.');
+  }
+  sections.push('', `Persistent memory (${memoryChars}/${MEMORY_MAX_CHARS} chars):`, ...memoryLines);
+  if (input.memoryReview) {
+    sections.push(
+      '',
+      'Memory review:',
+      'New session started. Review Persistent memory: drop finished or stale notes and merge duplicates with replace_memory.',
+    );
+  }
+  if (input.memoryFeedback?.trim()) {
+    sections.push('', 'Memory feedback:', input.memoryFeedback.trim());
+  }
+  sections.push(
+    '',
+    'Recent session transcript:',
+    transcript,
+    '',
+    'Owner message:',
+    owner,
+  );
+  return sections.join('\n');
+}
+
+export async function runSupervisorChat(input: {
+  home: string;
+  supervisor?: string;
+  message?: string;
+  status?: string;
+  deps?: ControlDeps;
+}): Promise<ChatResult> {
+  const deps = input.deps ?? {};
+  const rawSupervisor = input.supervisor ?? deps.supervisor;
+  const supervisor = rawSupervisor === undefined ? undefined : assertSafeSupervisorName(rawSupervisor);
+  const scopedDeps: ControlDeps = supervisor !== undefined ? { ...deps, supervisor } : deps;
+  const binding = await loadSupervisorBinding(input.home, scopedDeps);
+  const now = deps.now ?? Date.now;
+  const runner = createSupervisorSessionRunner({
+    home: input.home,
+    supervisor,
+    adapter: binding.adapter,
+    worktree: binding.worktree,
+    model: binding.model,
+    effort: binding.effort,
+    timeoutSec: binding.timeoutSec,
+    contextThresholdTokens: deps.contextThresholdTokens ?? binding.contextThresholdTokens,
+    env: deps.env,
+    onNote: deps.onNote,
+    now,
+    write: true,
+  });
+  const opened = await runner.startOrResume();
+  const inbox = openSupervisorInbox(input.home, { now, supervisor });
+  const message = input.message?.trim() ?? '';
+  if (!message) {
+    const session = await runner.getSession();
+    return {
+      sessionId: opened.session.sessionId,
+      resumed: opened.resumed,
+      turnCount: session?.turnCount ?? opened.session.turnCount,
+      text: '',
+      actions: [],
+      pending: inbox.pending(),
+      wake: {},
+    };
+  }
+  await appendTranscript(input.home, 'owner', message, supervisor);
+  const role = await loadSupervisorRolePrompt();
+  const prior = await readTranscript(input.home, supervisor);
+  const memory = await readSupervisorMemory(input.home, supervisor);
+  const memoryFeedback = await readSupervisorMemoryFeedback(input.home, supervisor);
+  const memoryReview = Boolean(memory.trim()) && (await runner.willStartFreshSession());
+  const prompt = buildSupervisorPrompt({
+    role,
+    status: input.status ?? '',
+    memory,
+    memoryFeedback,
+    memoryReview,
+    events: [],
+    pending: inbox.pending(),
+    transcript: formatTranscript(prior),
+    ownerMessage: message,
+    mode: 'owner',
+  });
+  const turn = await runner.sendTurn(prompt);
+  return finishTurn(input.home, turn, scopedDeps, 'owner');
+}
+
+export async function deliverSupervisorWake(input: {
+  home: string;
+  supervisor?: string;
+  events: ControlEvent[];
+  status: string;
+  queueStatus?: string;
+  deps?: ControlDeps;
+}): Promise<ControlWakeResult> {
+  const deps = input.deps ?? {};
+  const rawSupervisor = input.supervisor ?? deps.supervisor;
+  const supervisor = rawSupervisor === undefined ? undefined : assertSafeSupervisorName(rawSupervisor);
+  const scopedDeps: ControlDeps = supervisor !== undefined ? { ...deps, supervisor } : deps;
+  const binding = await loadSupervisorBinding(input.home, scopedDeps);
+  const now = deps.now ?? Date.now;
+  const runner = createSupervisorSessionRunner({
+    home: input.home,
+    supervisor,
+    adapter: binding.adapter,
+    worktree: binding.worktree,
+    model: binding.model,
+    effort: binding.effort,
+    timeoutSec: binding.timeoutSec,
+    contextThresholdTokens: deps.contextThresholdTokens ?? binding.contextThresholdTokens,
+    env: deps.env,
+    onNote: deps.onNote,
+    now,
+    write: true,
+  });
+  await runner.startOrResume();
+  const inbox = openSupervisorInbox(input.home, { now, supervisor });
+  const role = await loadSupervisorRolePrompt();
+  const queueStatus = input.queueStatus ?? formatQueueStatus(await collectSupervisorSnapshot(input.home, scopedDeps));
+  const memory = await readSupervisorMemory(input.home, supervisor);
+  const memoryFeedback = await readSupervisorMemoryFeedback(input.home, supervisor);
+  const memoryReview = Boolean(memory.trim()) && (await runner.willStartFreshSession());
+  const pending = inbox.pending();
+  const inboundMessages = pending.filter((entry) => entry.kind === 'message');
+  await emitToOutbox(deps.outbox, noticeOutboxEntries(pending), deps.onNote);
+  const prompt = buildSupervisorPrompt({
+    role,
+    status: input.status,
+    queueStatus,
+    memory,
+    memoryFeedback,
+    memoryReview,
+    events: input.events,
+    pending,
+    transcript: formatTranscript(await readTranscript(input.home, supervisor)),
+    mode: 'wake',
+  });
+  const turn = await runner.sendTurn(prompt);
+  const finished = await finishTurn(input.home, turn, scopedDeps, 'wake');
+  if (inboundMessages.length) {
+    const resolvedAt = new Date(now()).toISOString();
+    const ackInbox = openSupervisorInbox(input.home, { now, supervisor });
+    for (const msg of inboundMessages) {
+      ackInbox.reply(msg.id, {
+        reply: finished.text,
+        by: 'supervisor',
+        resolvedAt,
+      });
+      ackInbox.markApplied(msg.id, resolvedAt);
+    }
+    if (finished.text.trim()) {
+      const channels = [...new Set(inboundMessages.map((msg) => msg.channel?.trim() || 'default'))];
+      await emitToOutbox(
+        deps.outbox,
+        channels.map((channel) => ({
+          id: `reply:${finished.sessionId}:${finished.turnCount}:${channel}`,
+          channel,
+          kind: 'reply',
+          payload: {
+            sessionId: finished.sessionId,
+            turnCount: finished.turnCount,
+            text: finished.text,
+            messageIds: inboundMessages
+              .filter((msg) => (msg.channel?.trim() || 'default') === channel)
+              .map((msg) => msg.id),
+          },
+        })),
+        deps.onNote,
+      );
+    }
+  }
+  if (!finished.actions.length) {
+    await deps.onNote?.('supervisor session returned no directive; holding');
+  }
+  return finished.wake;
+}
+
+async function finishTurn(
+  home: string,
+  turn: SupervisorTurnResult,
+  deps: ControlDeps,
+  mode: 'wake' | 'owner',
+): Promise<ChatResult> {
+  if (!turn.outcome.ok) {
+    throw new Error(turn.outcome.error ?? 'supervisor turn failed');
+  }
+  const supervisor = deps.supervisor === undefined ? undefined : assertSafeSupervisorName(deps.supervisor);
+  await clearSupervisorMemoryFeedback(home, supervisor);
+  const text = turn.outcome.text ?? '';
+  await appendTranscript(home, 'supervisor', text || '(empty)', supervisor);
+  const actions = parseSupervisorDirectives(text);
+  const wake = await executeSupervisorActions(actions, {
+    home,
+    supervisor,
+    now: deps.now,
+    advance: deps.advance,
+    openForge: deps.openForge,
+    env: deps.env,
+    onNote: deps.onNote,
+    outbox: deps.outbox,
+  });
+  if (mode === 'owner' && text.trim()) {
+    await emitToOutbox(deps.outbox, [{
+      id: `chat:${turn.session.sessionId}:${turn.session.turnCount}`,
+      channel: 'default',
+      kind: 'reply',
+      payload: {
+        sessionId: turn.session.sessionId,
+        turnCount: turn.session.turnCount,
+        text,
+      },
+    }], deps.onNote);
+  }
+  return {
+    sessionId: turn.session.sessionId,
+    resumed: turn.resumed,
+    turnCount: turn.session.turnCount,
+    text,
+    actions,
+    pending: openSupervisorInbox(home, { now: deps.now, supervisor }).pending(),
+    wake,
+  };
+}
+
+export function formatChatResult(result: ChatResult): string {
+  const lines = [
+    `session ${result.sessionId}`,
+    `resumed ${result.resumed}`,
+    `turns ${result.turnCount}`,
+  ];
+  if (result.pending.length) {
+    lines.push('pending');
+    for (const entry of result.pending) {
+      lines.push(`  ${entry.kind} #${entry.issue} ${entry.reason ?? entry.title ?? ''}`.trimEnd());
+    }
+  }
+  if (result.text) {
+    lines.push('---');
+    lines.push(result.text.trimEnd());
+  }
+  for (const action of result.actions) {
+    if (action.type === 'unblock' || action.type === 'block') {
+      lines.push(`applied ${action.type} #${action.issue} by ${action.by}`);
+    } else if (action.type === 'create') lines.push(`applied create ${action.title}`);
+    else if (action.type === 'split') lines.push(`applied split #${action.issue} (${action.children.length} children)`);
+    else if (action.type === 'promote') lines.push(`applied promote #${action.issue}`);
+    else if (action.type === 'remember') lines.push('applied remember');
+    else if (action.type === 'replace_memory') lines.push('applied replace_memory');
+    else if (action.type === 'advance') lines.push('applied advance');
+    else if (action.type === 'hold') lines.push('applied hold');
+    else if (action.type === 'upgrade') lines.push(`applied upgrade ${action.sha}`);
+    else if (action.type === 'restart') lines.push('applied restart');
+  }
+  return `${lines.join('\n')}\n`;
+}
