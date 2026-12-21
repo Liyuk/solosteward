@@ -330,6 +330,7 @@ export async function startInboundWebhookServer(
   const server = createServer((req, res) => {
     void handleInboundWebhookRequest(req, res, {
       home: options.home,
+      supervisor: options.supervisor,
       ['secret']: options.secret,
       maxBytes,
       now: options.now,
