@@ -45,6 +45,8 @@ export async function postAsk(
   ask: Ask,
   options?: { inbox?: SupervisorInbox; slug?: string; laneId?: string; title?: string; now?: () => number },
 ): Promise<void> {
+  await forge.comment(issue, formatAsk(ask));
+  await forge.addLabels(issue, ['ss:ask']);
   options?.inbox?.enqueue({
     kind: 'ask',
     issue,
@@ -54,8 +56,6 @@ export async function postAsk(
     ask,
     createdAt: options.now ? new Date(options.now()).toISOString() : undefined,
   });
-  await forge.comment(issue, formatAsk(ask));
-  await forge.addLabels(issue, ['ss:ask']);
 }
 
 export async function settleAsks(forge: LaneForge, now: number): Promise<number> {
@@ -63,7 +63,7 @@ export async function settleAsks(forge: LaneForge, now: number): Promise<number>
   for (const issue of await forge.listIssues()) {
     if (issue.state !== 'open' || (!issueHasLabel(issue, 'ss:ask') && !issueHasLabel(issue, 'rt:ask'))) continue;
     const comments = await forge.listComments(issue.number);
-    const askIndex = comments.findIndex((comment) => parseAsk(comment.body));
+    const askIndex = comments.findLastIndex((comment) => parseAsk(comment.body));
     if (askIndex < 0) continue;
     const askComment = comments[askIndex];
     const ask = parseAsk(askComment.body);

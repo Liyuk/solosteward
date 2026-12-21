@@ -1377,3 +1377,127 @@ test('collect appends solosteward timeout prefix to stderr on harness timeout', 
   assert.ok(collected.stderr.includes('\nsolosteward: harness timed out'));
   assert.equal(collected.stderr.includes('roundtable: harness timed out'), false);
 });
+
+test('settleAsks evaluates replies against the latest ask comment rather than an earlier answered ask', async () => {
+  const firstAsk = formatAsk({ question: 'First?', options: ['a', 'b'], defaultOption: 'a', timeout: '1h' });
+  const secondAsk = formatAsk({ question: 'Second?', options: ['continue', 'block'], defaultOption: 'continue', timeout: '1h' });
+  const issue = {
+    number: 50,
+    title: 'Second ask after reply',
+    body: 'Body',
+    labels: ['ss:go', 'ss:ask'],
+    state: 'open',
+  };
+  const comments = [
+    { number: 50, body: firstAsk, createdAt: '2026-01-01T00:00:00.000Z' },
+    { number: 50, body: 'Answer to first ask', createdAt: '2026-01-01T00:10:00.000Z' },
+    { number: 50, body: secondAsk, createdAt: '2026-01-01T02:00:00.000Z' },
+  ];
+  const forge = {
+    async listIssues() { return [issue]; },
+    async listComments(number) { return comments.filter((row) => row.number === number); },
+    async comment(number, body) { comments.push({ number, body, createdAt: '2026-01-01T03:00:00.000Z' }); },
+    async addLabels(_number, labels) { issue.labels.push(...labels); },
+    async removeLabels(_number, labels) { issue.labels = issue.labels.filter((label) => !labels.includes(label)); },
+    async createIssue() { throw new Error('not in this test'); },
+  };
+
+  // Old reply before the second ask must not settle the second ask.
+  assert.equal(await settleAsks(forge, Date.parse('2026-01-01T02:30:00.000Z')), 0);
+  assert.equal(issue.labels.includes('ss:ask'), true);
+
+  // A new reply after the second ask settles it.
+  comments.push({ number: 50, body: 'continue', createdAt: '2026-01-01T02:40:00.000Z' });
+  assert.equal(await settleAsks(forge, Date.parse('2026-01-01T02:45:00.000Z')), 1);
+  assert.equal(issue.labels.includes('ss:ask'), false);
+  assert.equal(comments.some((c) => c.body.startsWith('Resolved:')), false);
+});
+
+test('settleAsks evaluates timeout and defaultOption against the latest ask after an earlier timed-out ask', async () => {
+  const firstAsk = formatAsk({ question: 'First?', options: ['continue', 'block'], defaultOption: 'block', timeout: '1h' });
+  const secondAsk = formatAsk({ question: 'Second?', options: ['continue', 'block'], defaultOption: 'continue', timeout: '2h' });
+  const issue = {
+    number: 51,
+    title: 'Second ask after timeout',
+    body: 'Body',
+    labels: ['ss:go', 'ss:ask'],
+    state: 'open',
+  };
+  const comments = [
+    { number: 51, body: firstAsk, createdAt: '2026-01-01T00:00:00.000Z' },
+    { number: 51, body: 'Resolved: default\nblock', createdAt: '2026-01-01T01:00:00.000Z' },
+    { number: 51, body: secondAsk, createdAt: '2026-01-01T05:00:00.000Z' },
+  ];
+  const forge = {
+    async listIssues() { return [issue]; },
+    async listComments(number) { return comments.filter((row) => row.number === number); },
+    async comment(number, body) { comments.push({ number, body, createdAt: '2026-01-01T07:00:00.000Z' }); },
+    async addLabels(_number, labels) { issue.labels.push(...labels); },
+    async removeLabels(_number, labels) { issue.labels = issue.labels.filter((label) => !labels.includes(label)); },
+    async createIssue() { throw new Error('not in this test'); },
+  };
+
+  // At T+1h relative to second ask, first ask's 1h timeout must not trigger; second ask has 2h timeout.
+  assert.equal(await settleAsks(forge, Date.parse('2026-01-01T06:00:00.000Z')), 0);
+  assert.equal(issue.labels.includes('ss:ask'), true);
+
+  // At T+2h relative to second ask, it times out using secondAsk's defaultOption ('continue', not 'block').
+  assert.equal(await settleAsks(forge, Date.parse('2026-01-01T07:00:00.000Z')), 1);
+  assert.equal(issue.labels.includes('ss:ask'), false);
+  assert.equal(issue.labels.includes('ss:blocked'), false);
+  assert.equal(issue.labels.includes('ss:go'), true);
+  assert.equal(comments.at(-1).body, 'Resolved: default\ncontinue');
+});
+
+test('postAsk does not enqueue to inbox when forge.comment or forge.addLabels rejects', async () => {
+  const ask = { question: 'Proceed?', options: ['continue', 'block'], defaultOption: 'continue', timeout: '1h' };
+  const enqueued = [];
+  const inbox = {
+    path: null,
+    enqueue(entry) {
+      enqueued.push(entry);
+      return entry;
+    },
+    list() { return []; },
+    pending() { return []; },
+    hasPending() { return false; },
+    get() { return undefined; },
+    reply() { return null; },
+    markApplied() { return false; },
+  };
+
+  const commentFailForge = {
+    async listIssues() { return []; },
+    async listComments() { return []; },
+    async comment() { throw new Error('comment failed'); },
+    async addLabels() {},
+    async removeLabels() {},
+    async createIssue() { throw new Error('not in this test'); },
+  };
+  await assert.rejects(() => postAsk(commentFailForge, 52, ask, { inbox }), /comment failed/);
+  assert.equal(enqueued.length, 0);
+
+  const labelFailForge = {
+    async listIssues() { return []; },
+    async listComments() { return []; },
+    async comment() {},
+    async addLabels() { throw new Error('addLabels failed'); },
+    async removeLabels() {},
+    async createIssue() { throw new Error('not in this test'); },
+  };
+  await assert.rejects(() => postAsk(labelFailForge, 52, ask, { inbox }), /addLabels failed/);
+  assert.equal(enqueued.length, 0);
+
+  const okForge = {
+    async listIssues() { return []; },
+    async listComments() { return []; },
+    async comment() {},
+    async addLabels() {},
+    async removeLabels() {},
+    async createIssue() { throw new Error('not in this test'); },
+  };
+  await postAsk(okForge, 52, ask, { inbox });
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].issue, 52);
+  assert.equal(enqueued[0].kind, 'ask');
+});
