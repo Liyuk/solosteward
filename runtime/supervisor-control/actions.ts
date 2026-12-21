@@ -68,12 +68,14 @@ export async function executeSupervisorActions(
       const res = await appendSupervisorMemory(input.home, action.note, input.now, supervisor);
       if (!res.ok) {
         await appendSupervisorMemoryFeedback(input.home, res.reason, res.rejected, supervisor);
+        skippedActions.push({ type: action.type, reason: res.reason });
       }
     }
     if (action.type === 'replace_memory') {
       const res = await replaceSupervisorMemory(input.home, action.notes, input.now, supervisor);
       if (!res.ok) {
         await appendSupervisorMemoryFeedback(input.home, res.reason, res.rejected, supervisor);
+        skippedActions.push({ type: action.type, reason: res.reason });
       }
     }
     if (action.type === 'restart') restart = true;
