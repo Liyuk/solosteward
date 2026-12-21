@@ -15,7 +15,7 @@ import {
   type ProjectRecord,
   type QueueSnapshot,
 } from '../registry.ts';
-import { hasLabel, openSupervisorInbox } from '../supervisor-inbox.ts';
+import { hasLabel, openSupervisorInbox, resolveClosedIssueNotices } from '../supervisor-inbox.ts';
 import { defaultForge } from './binding.ts';
 import { extractDependenciesSection } from './dependencies.ts';
 import {
@@ -117,7 +117,6 @@ export async function collectSupervisorSnapshot(
   const supervisor = deps.supervisor === undefined ? undefined : assertSafeSupervisorName(deps.supervisor);
   const projects = await projectsForSupervisor(home, supervisor);
   const inbox = openSupervisorInbox(home, { now: deps.now, supervisor });
-  const pendingInbox = inbox.pending();
   const openForge = deps.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, deps.env));
   const nowMs = deps.now?.() ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -125,6 +124,8 @@ export async function collectSupervisorSnapshot(
   const stageMap = await readLaneStages(home, supervisor);
   let stageMapDirty = false;
   const activeStageKeys = new Set<string>();
+  const allOpenIssueNumbers = new Set<number>();
+  let allProjectsListed = projects.length > 0;
   let allLanesIdle = true;
   let idleLanes = 0;
   let goCount = 0;
@@ -211,12 +212,31 @@ export async function collectSupervisorSnapshot(
     );
 
     let issues: IssueCard[] = [];
+    let listIssuesSucceeded = false;
     if (forge) {
       try {
         issues = await forge.listIssues();
+        listIssuesSucceeded = true;
       } catch {
         issues = [];
       }
+    }
+    if (listIssuesSucceeded) {
+      const openIssueNumbers = new Set(
+        issues.filter((row) => row.state === 'open').map((row) => row.number),
+      );
+      for (const num of openIssueNumbers) allOpenIssueNumbers.add(num);
+      resolveClosedIssueNotices({
+        inbox,
+        openIssues: openIssueNumbers,
+        slug: project.slug,
+        matchUnspecifiedSlug: projects.length === 1,
+        by: 'system',
+        reply: 'Issue closed',
+        now: nowMs,
+      });
+    } else {
+      allProjectsListed = false;
     }
 
     const issueByNumber = new Map(issues.map((row) => [row.number, row]));
@@ -292,6 +312,17 @@ export async function collectSupervisorSnapshot(
     });
   }
 
+  if (allProjectsListed && projects.length > 1) {
+    resolveClosedIssueNotices({
+      inbox,
+      openIssues: allOpenIssueNumbers,
+      onlyUnspecifiedSlug: true,
+      by: 'system',
+      reply: 'Issue closed',
+      now: nowMs,
+    });
+  }
+
   for (const key of Object.keys(stageMap)) {
     if (!activeStageKeys.has(key)) {
       delete stageMap[key];
@@ -302,6 +333,7 @@ export async function collectSupervisorSnapshot(
     await writeLaneStages(home, stageMap, supervisor);
   }
 
+  const pendingInbox = inbox.pending();
   const fingerprint = JSON.stringify({
     projects: projectFingerprints,
     pending: pendingInbox.map((row) => `${row.id}:${row.kind}:${row.issue}`).sort(),
