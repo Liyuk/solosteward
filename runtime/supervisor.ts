@@ -31,6 +31,7 @@ import {
   resolveSupervisorForSlug,
   saveState,
   supervisorDir,
+  writePendingPin,
   type ProjectRecord,
   type ProjectState,
 } from './registry.ts';
@@ -607,6 +608,7 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
     for (;;) {
       sleepController.consumePending();
       let activeSupervisors: string[] = [DEFAULT_SUPERVISOR];
+      let hadSupervisorError = false;
       try {
         const inbox = deps.inbox ?? openInbox(home);
         const unappliedGlobal = inbox.rows().filter((row) => !inbox.applied(row.id));
@@ -766,6 +768,7 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
               tracker.hasCiWaitLanes = await hasAnyCiWaitLane(home, sup);
             }
           } catch (err) {
+            hadSupervisorError = true;
             tracker.consecutiveFailures += 1;
             const backoffMs = computeRetryBackoffMs(tracker.consecutiveFailures, retryBaseMs, retryMaxMs);
             tracker.retryAt = nowMs + backoffMs;
@@ -777,6 +780,9 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
         }
 
         await markConsumedGlobalRows();
+        if (!hadSupervisorError && await readPendingPin(home)) {
+          await writePendingPin(home, null);
+        }
       } catch (err) {
         const line = oneLine(err instanceof Error ? err.message : String(err));
         await appendSupervisorLog(home, line);
@@ -973,6 +979,7 @@ export async function rollbackPending(deps: SuperviseDeps, home: string, startsA
       await appendSupervisorLog(home, line);
     }
   }
+  await writePendingPin(home, null);
   await resetSupervisedStarts(startsAt);
   return UPGRADE_RESTART_EXIT;
 }
