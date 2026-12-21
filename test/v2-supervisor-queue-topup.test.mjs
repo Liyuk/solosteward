@@ -14,6 +14,7 @@ import {
   formatQueueStatus,
   loadSupervisorRolePrompt,
 } from '../runtime/supervisor-control.ts';
+import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
 
 function mockForge(issues) {
   return {
@@ -805,6 +806,65 @@ test('executeSupervisorActions reports skippedReason and logs when split, promot
     assert.match(logContent, /promote #22 skipped: issue is closed/);
     assert.match(logContent, /promote #23 skipped: issue not found/);
     assert.match(logContent, /close #30 skipped: issue not found/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('collectSupervisorSnapshot excludes hold, deferred, and pending-inbox ss:go/rt:go issues from queuedRtGoCount and claimable', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-topup-unclaimable-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    cfg.lanes = 3;
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const state = emptyState(3);
+    state.lanes[0].issue = 10;
+    state.lanes[0].stage = 'implement';
+    await saveState(home, 'acme__widget', state);
+
+    const inbox = openSupervisorInbox(home, { now: () => 1_700_000_000_000 });
+    inbox.enqueue({
+      kind: 'block',
+      issue: 15,
+      slug: 'acme__widget',
+      laneId: 'lane-1',
+      title: 'Pending block',
+      reason: 'needs decision',
+    });
+    inbox.enqueue({
+      kind: 'ask',
+      issue: 16,
+      slug: 'acme__widget',
+      laneId: 'lane-2',
+      title: 'Pending ask',
+      reason: 'clarify scope',
+    });
+
+    const issues = [
+      { number: 10, title: 'Active lane work', body: '', labels: ['ss:go', 'ss:wip'], state: 'open' },
+      { number: 11, title: 'Held ss', body: '', labels: ['ss:go', 'ss:hold'], state: 'open' },
+      { number: 12, title: 'Deferred ss', body: '', labels: ['ss:go', 'ss:deferred'], state: 'open' },
+      { number: 13, title: 'Held rt', body: '', labels: ['ss:go', 'rt:hold'], state: 'open' },
+      { number: 14, title: 'Deferred rt', body: '', labels: ['rt:go', 'rt:deferred'], state: 'open' },
+      { number: 15, title: 'Pending block', body: '', labels: ['ss:go'], state: 'open' },
+      { number: 16, title: 'Pending ask', body: '', labels: ['ss:go'], state: 'open' },
+      { number: 17, title: 'Truly claimable', body: '', labels: ['ss:go'], state: 'open' },
+      { number: 18, title: 'Candidate for promotion', body: 'Files: runtime/a.ts\n', labels: ['enhancement'], state: 'open' },
+    ];
+
+    const snapshot = await collectSupervisorSnapshot(home, { openForge: async () => mockForge(issues) });
+    assert.equal(snapshot.idleLanes, 2);
+    assert.equal(snapshot.goCount, 8);
+    assert.equal(snapshot.queuedRtGoCount, 1);
+    assert.equal(snapshot.queueSnapshots?.[0].snapshot.claimable, 1);
+
+    const queueStatus = formatQueueStatus(snapshot);
+    assert.ok(queueStatus, 'expected top-up guidance when 2 idle lanes outnumber 1 truly claimable ss:go issue');
+    assert.match(queueStatus, /2 idle lane\(s\) outnumber 1 queued ss:go issue\(s\)/);
+    assert.match(queueStatus, /up to 1 new ss:go issue\(s\)/);
+    assert.match(queueStatus, /#18 \[enhancement\] Candidate for promotion/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
