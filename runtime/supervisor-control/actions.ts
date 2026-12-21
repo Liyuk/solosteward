@@ -231,6 +231,7 @@ async function applySplit(
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
   let openedAny = false;
   let lastForgeError: unknown;
+  let sawClosedParentState: string | undefined;
   for (const project of resolved.projects) {
     let forge: LaneForge;
     try {
@@ -241,9 +242,19 @@ async function applySplit(
       continue;
     }
     const issues = await forge.listIssues();
-    const parent = issues.find((row) => row.number === action.issue && row.state === 'open');
-    if (!parent) continue;
-    if (parent.labels.some((label) => SPLIT_BLOCKED_LABELS.has(label))) return { created: 0 };
+    const candidate = issues.find((row) => row.number === action.issue);
+    if (!candidate) continue;
+    if (candidate.state !== 'open') {
+      sawClosedParentState = candidate.state;
+      continue;
+    }
+    const parent = candidate;
+    const blockedLabels = parent.labels.filter((label) => SPLIT_BLOCKED_LABELS.has(label));
+    if (blockedLabels.length) {
+      const reason = `split #${parent.number} skipped: parent has blocked label ${blockedLabels.join(', ')}`;
+      await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+      return { created: 0, skippedReason: reason };
+    }
     const openByTitle = new Map<string, number>();
     for (const row of issues) {
       if (row.state !== 'open') continue;
@@ -306,7 +317,11 @@ async function applySplit(
     const reason = await recordForgeOpenSkip(home, `split #${action.issue}`, lastForgeError, input);
     return { created: 0, skippedReason: reason };
   }
-  return { created: 0 };
+  const reason = sawClosedParentState
+    ? `split #${action.issue} skipped: parent issue is ${sawClosedParentState}`
+    : `split #${action.issue} skipped: parent issue not found`;
+  await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+  return { created: 0, skippedReason: reason };
 }
 
 async function applyPromote(
@@ -330,6 +345,7 @@ async function applyPromote(
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
   let openedAny = false;
   let lastForgeError: unknown;
+  let sawClosedIssueState: string | undefined;
   for (const project of resolved.projects) {
     let forge: LaneForge;
     try {
@@ -340,11 +356,25 @@ async function applyPromote(
       continue;
     }
     const issues = await forge.listIssues();
-    const issue = issues.find((row) => row.number === action.issue && row.state === 'open');
-    if (!issue) continue;
-    if (issue.labels.some((label) => PROMOTE_BLOCKED_LABELS.has(label))) return { promoted: 0 };
+    const candidate = issues.find((row) => row.number === action.issue);
+    if (!candidate) continue;
+    if (candidate.state !== 'open') {
+      sawClosedIssueState = candidate.state;
+      continue;
+    }
+    const issue = candidate;
+    const blockedLabels = issue.labels.filter((label) => PROMOTE_BLOCKED_LABELS.has(label));
+    if (blockedLabels.length) {
+      const reason = `promote #${issue.number} skipped: blocked label ${blockedLabels.join(', ')}`;
+      await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+      return { promoted: 0, skippedReason: reason };
+    }
     const pr = await findLanePull(forge, issue.number);
-    if (pr && !pr.merged) return { promoted: 0 };
+    if (pr && !pr.merged) {
+      const reason = `promote #${issue.number} skipped: open PR #${pr.number} already exists`;
+      await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+      return { promoted: 0, skippedReason: reason };
+    }
 
     const deps = parseDependencyIssues(issue.body, issue.number);
     if (deps.length) {
@@ -379,7 +409,11 @@ async function applyPromote(
     const reason = await recordForgeOpenSkip(home, `promote #${action.issue}`, lastForgeError, input);
     return { promoted: 0, skippedReason: reason };
   }
-  return { promoted: 0 };
+  const reason = sawClosedIssueState
+    ? `promote #${action.issue} skipped: issue is ${sawClosedIssueState}`
+    : `promote #${action.issue} skipped: issue not found`;
+  await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+  return { promoted: 0, skippedReason: reason };
 }
 
 async function applyClose(
@@ -453,5 +487,7 @@ async function applyClose(
     const reason = await recordForgeOpenSkip(home, `close #${action.issue}`, lastForgeError, input);
     return { skippedReason: reason };
   }
-  return {};
+  const reason = `close #${action.issue} skipped: issue not found`;
+  await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+  return { skippedReason: reason };
 }
