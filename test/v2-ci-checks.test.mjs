@@ -458,3 +458,224 @@ process.exit(1);
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('ciWait does not increment ciReruns when rerunIds is empty or all rerunWorkflowRun calls fail', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-ci-rerun-noop-'));
+  try {
+    const state = emptyState(1);
+    const config = makeConfig(['check']);
+    const issue = {
+      number: 1352,
+      title: 'Do not burn ciReruns on empty or failed reruns',
+      body: 'Body',
+      labels: ['rt:go', 'rt:wip'],
+      state: 'open',
+      createdAt: '2026-12-10T00:00:00.000Z',
+    };
+    const pr = {
+      number: 1353,
+      branch: 'rt/1352',
+      headSha: 'head-1352',
+      merged: false,
+      body: 'Closes #1352\n',
+    };
+    state.lanes[0] = {
+      ...state.lanes[0],
+      issue: 1352,
+      title: issue.title,
+      stage: 'ci-wait',
+      pr: pr.number,
+      head: pr.headSha,
+    };
+
+    let currentChecks = [
+      {
+        name: 'check (macos-latest)',
+        status: 'completed',
+        conclusion: 'cancelled',
+        runnerName: null,
+        stepsCount: 0,
+      },
+    ];
+    let shouldFailRerun = true;
+    const rerunAttempts = [];
+    const { deps } = makeLaneDeps({
+      root,
+      state,
+      config,
+      issue,
+      pr,
+      checksFn: async () => currentChecks,
+      rerunFn: async (id) => {
+        rerunAttempts.push(id);
+        if (shouldFailRerun) throw new Error('transient error');
+      },
+    });
+
+    // Case 1: rerunIds is empty (no workflowRunId or runId)
+    await runLaneCycle(deps);
+    assert.equal(state.lanes[0].stage, 'ci-wait');
+    assert.equal(state.lanes[0].ciReruns, 0);
+    assert.equal(rerunAttempts.length, 0);
+    assert.match(state.lanes[0].lastLog, /waiting for unassigned cancelled CI/);
+    assert.doesNotMatch(state.lanes[0].lastLog, /^reran /);
+
+    // Case 2: rerunIds present, all rerunWorkflowRun calls reject
+    currentChecks = [
+      {
+        name: 'check (macos-latest)',
+        status: 'completed',
+        conclusion: 'cancelled',
+        workflowRunId: '901',
+        runnerName: null,
+        stepsCount: 0,
+      },
+    ];
+    await runLaneCycle(deps);
+    assert.equal(state.lanes[0].stage, 'ci-wait');
+    assert.equal(state.lanes[0].ciReruns, 0);
+    assert.deepEqual(rerunAttempts, ['901']);
+    assert.match(state.lanes[0].lastLog, /waiting for unassigned cancelled CI/);
+    assert.doesNotMatch(state.lanes[0].lastLog, /^reran /);
+
+    // Case 3: subsequent rerun succeeds -> ciReruns increments to 1
+    shouldFailRerun = false;
+    await runLaneCycle(deps);
+    assert.equal(state.lanes[0].stage, 'ci-wait');
+    assert.equal(state.lanes[0].ciReruns, 1);
+    assert.deepEqual(rerunAttempts, ['901', '901']);
+    assert.match(state.lanes[0].lastLog, /reran unassigned cancelled CI \(1\/3\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ciWait increments ciReruns when at least one rerunWorkflowRun call succeeds', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-ci-rerun-partial-'));
+  try {
+    const state = emptyState(1);
+    const config = makeConfig(['check']);
+    const issue = {
+      number: 1354,
+      title: 'Partial rerun success',
+      body: 'Body',
+      labels: ['rt:go', 'rt:wip'],
+      state: 'open',
+      createdAt: '2026-12-10T00:00:00.000Z',
+    };
+    const pr = {
+      number: 1355,
+      branch: 'rt/1354',
+      headSha: 'head-1354',
+      merged: false,
+      body: 'Closes #1354\n',
+    };
+    state.lanes[0] = {
+      ...state.lanes[0],
+      issue: 1354,
+      title: issue.title,
+      stage: 'ci-wait',
+      pr: pr.number,
+      head: pr.headSha,
+    };
+
+    const { deps } = makeLaneDeps({
+      root,
+      state,
+      config,
+      issue,
+      pr,
+      checksFn: async () => [
+        {
+          name: 'check (macos-latest)',
+          status: 'completed',
+          conclusion: 'cancelled',
+          workflowRunId: '901',
+          runnerName: null,
+          stepsCount: 0,
+        },
+        {
+          name: 'check (ubuntu-latest)',
+          status: 'completed',
+          conclusion: 'cancelled',
+          workflowRunId: '902',
+          runnerName: null,
+          stepsCount: 0,
+        },
+      ],
+      rerunFn: async (id) => {
+        if (id === '901') throw new Error('transient error');
+      },
+    });
+
+    await runLaneCycle(deps);
+    assert.equal(state.lanes[0].stage, 'ci-wait');
+    assert.equal(state.lanes[0].ciReruns, 1);
+    assert.match(state.lanes[0].lastLog, /reran unassigned cancelled CI \(1\/3\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('review uses rt.config.maxFixRounds in max-fixer-rounds block reason', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-review-max-fix-'));
+  try {
+    const state = emptyState(1);
+    const config = makeConfig(['check']);
+    config.maxFixRounds = 2;
+    const issue = {
+      number: 1356,
+      title: 'Review maxFixRounds interpolation',
+      body: 'Body',
+      labels: ['rt:go', 'rt:wip'],
+      state: 'open',
+      createdAt: '2026-12-10T00:00:00.000Z',
+    };
+    const pr = {
+      number: 1357,
+      branch: 'rt/1356',
+      headSha: 'head-1356',
+      merged: false,
+      body: 'Closes #1356\n',
+    };
+    state.lanes[0] = {
+      ...state.lanes[0],
+      issue: 1356,
+      title: issue.title,
+      stage: 'review',
+      pr: pr.number,
+      head: pr.headSha,
+      fixRound: 2,
+    };
+
+    const { deps, addedLabels, comments, inbox } = makeLaneDeps({
+      root,
+      state,
+      config,
+      issue,
+      pr,
+      checksFn: async () => [
+        { name: 'check', status: 'completed', conclusion: 'success', runnerName: 'Ubuntu', stepsCount: 5 },
+      ],
+      onHarness: ({ role }) => ({
+        runId: `run-${role}`,
+        status: 'ok',
+        verdict: 'reject',
+        head: null,
+        artifacts: [],
+        evidence: ['missing coverage'],
+        usage: { input: 1, output: 1, parseOk: true },
+      }),
+    });
+
+    await runLaneCycle(deps);
+    assert.ok(addedLabels.some((entry) => entry.labels.includes('ss:blocked')));
+    assert.equal(comments.length, 1);
+    assert.match(comments[0].body, /review rejected after 2 fixer rounds/);
+    const pendingInbox = inbox.list({ status: 'pending' });
+    assert.equal(pendingInbox.length, 1);
+    assert.match(pendingInbox[0].reason, /review rejected after 2 fixer rounds/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
