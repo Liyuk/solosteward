@@ -145,20 +145,13 @@ export function isTransientModelMiss(text: string): boolean {
   return /model[^\n]{0,80}not found|unknown model|model_not_found|no such model/i.test(text);
 }
 
-function extractJsonObject(text: string): Record<string, unknown> | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    return asRecord(parsed);
-  } catch { /* fall through to the first object */ }
-  const start = trimmed.indexOf('{');
-  if (start < 0) return null;
+function parseJsonObjectAt(text: string, start: number): { rec: Record<string, unknown>; end: number } | null {
+  if (text[start] !== '{') return null;
   let depth = 0;
   let inStr = false;
   let esc = false;
-  for (let i = start; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
     if (inStr) {
       if (esc) { esc = false; continue; }
       if (ch === '\\') { esc = true; continue; }
@@ -171,7 +164,8 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
       depth -= 1;
       if (depth === 0) {
         try {
-          return asRecord(JSON.parse(trimmed.slice(start, i + 1)) as unknown);
+          const rec = asRecord(JSON.parse(text.slice(start, i + 1)) as unknown);
+          return rec ? { rec, end: i } : null;
         } catch {
           return null;
         }
@@ -181,13 +175,78 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
   return null;
 }
 
-export function parseHarnessStdout(stdout: string, stderr: string): HarnessOutcome {
-  const retryableFlag = agyErrorRetryable(stderr);
-  const direct = extractJsonObject(stdout);
-  if (!direct) {
-    return { result: bare('error', stderr || stdout || 'empty harness output'), retryable: retryableFlag, tokens: emptyTokens() };
+function extractJsonObject(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return asRecord(parsed);
+  } catch { /* fall through to the first object */ }
+  const start = trimmed.indexOf('{');
+  if (start < 0) return null;
+  return parseJsonObjectAt(trimmed, start)?.rec ?? null;
+}
+
+/** Collect JSON objects from stdout. A whole-document object is returned alone so nested fields stay nested. */
+function extractJsonObjects(text: string): Record<string, unknown>[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  try {
+    const rec = asRecord(JSON.parse(trimmed) as unknown);
+    if (rec) return [rec];
+  } catch { /* scan embedded objects */ }
+  const out: Record<string, unknown>[] = [];
+  let i = 0;
+  while (i < trimmed.length) {
+    const start = trimmed.indexOf('{', i);
+    if (start < 0) break;
+    const parsed = parseJsonObjectAt(trimmed, start);
+    if (parsed) {
+      out.push(parsed.rec);
+      i = parsed.end + 1;
+    } else {
+      i = start + 1;
+    }
   }
-  const envelopeTokens = tokensFromUsage(direct.usage);
+  return out;
+}
+
+function hasMarkdownFence(text: string): boolean {
+  return /```/.test(text);
+}
+
+const SESSION_ENVELOPE_KEYS = [
+  'response',
+  'text',
+  'result',
+  'message',
+  'error',
+  'is_error',
+  'session_id',
+  'sessionId',
+  'conversation_id',
+  'conversationId',
+  'usage',
+  'stats',
+  'structured_output',
+  'structuredOutput',
+  'status',
+] as const;
+
+function isSessionEnvelope(rec: Record<string, unknown>): boolean {
+  return SESSION_ENVELOPE_KEYS.some((key) => Object.hasOwn(rec, key));
+}
+
+function isHarnessEnvelope(rec: Record<string, unknown>): boolean {
+  if (validateRoleResult(rec)) return true;
+  if (asRecord(rec.structured_output) || asRecord(rec.structuredOutput)) return true;
+  if (typeof rec.response === 'string' || typeof rec.text === 'string' || typeof rec.result === 'string') return true;
+  if (typeof rec.error === 'string' || rec.is_error === true) return true;
+  const statusText = typeof rec.status === 'string' ? rec.status.toUpperCase() : '';
+  return statusText === 'ERROR' || statusText === 'SUCCESS';
+}
+
+function roleResultFromRecord(direct: Record<string, unknown>): RoleResult | null {
   const structured = asRecord(direct.structured_output) ?? asRecord(direct.structuredOutput);
   const responseText = typeof direct.response === 'string' ? direct.response
     : typeof direct.text === 'string' ? direct.text
@@ -199,6 +258,20 @@ export function parseHarnessStdout(stdout: string, stderr: string): HarnessOutco
       const nested = responseText ? extractJsonObject(responseText) : null;
       return nested && validateRoleResult(nested) ? nested : null;
     })();
+  return candidate && validateRoleResult(candidate) ? candidate : null;
+}
+
+function harnessOutcomeFromRecord(
+  direct: Record<string, unknown>,
+  stderr: string,
+  retryableFlag: boolean,
+): HarnessOutcome {
+  const envelopeTokens = tokensFromUsage(direct.usage);
+  const responseText = typeof direct.response === 'string' ? direct.response
+    : typeof direct.text === 'string' ? direct.text
+      : typeof direct.result === 'string' ? direct.result
+        : '';
+  const candidate = roleResultFromRecord(direct);
   const statusText = typeof direct.status === 'string' ? direct.status : '';
   const failed = statusText.toUpperCase() === 'ERROR' || direct.is_error === true;
   if (!candidate) {
@@ -206,7 +279,7 @@ export function parseHarnessStdout(stdout: string, stderr: string): HarnessOutco
     const retryable = retryableFlag || isTransientModelMiss(detail);
     return { result: bare('error', detail), retryable, tokens: envelopeTokens };
   }
-  const result: RoleResult = { ...(candidate as RoleResult), runId: randomUUID() };
+  const result: RoleResult = { ...candidate, runId: randomUUID() };
   if (result.usage == null && (envelopeTokens.input || envelopeTokens.output || envelopeTokens.total)) {
     result.usage = roleUsage(envelopeTokens, true);
   }
@@ -219,12 +292,39 @@ export function parseHarnessStdout(stdout: string, stderr: string): HarnessOutco
   return { result, retryable, tokens };
 }
 
+export function parseHarnessStdout(stdout: string, stderr: string): HarnessOutcome {
+  const retryableFlag = agyErrorRetryable(stderr);
+  const objects = extractJsonObjects(stdout);
+  if (!objects.length) {
+    return { result: bare('error', stderr || stdout || 'empty harness output'), retryable: retryableFlag, tokens: emptyTokens() };
+  }
+  for (const direct of objects) {
+    if (roleResultFromRecord(direct)) return harnessOutcomeFromRecord(direct, stderr, retryableFlag);
+    if (isHarnessEnvelope(direct)) return harnessOutcomeFromRecord(direct, stderr, retryableFlag);
+  }
+  return harnessOutcomeFromRecord(objects[0], stderr, retryableFlag);
+}
+
 function firstString(rec: Record<string, unknown>, keys: string[]): string | null {
   for (const key of keys) {
     const val = rec[key];
     if (typeof val === 'string' && val.trim()) return val.trim();
   }
   return null;
+}
+
+function extractSessionEnvelope(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    const whole = asRecord(JSON.parse(trimmed) as unknown);
+    if (whole) return isSessionEnvelope(whole) ? whole : null;
+  } catch { /* not a whole-document JSON envelope */ }
+  // Markdown replies may embed fenced JSON (directives, examples). That JSON is
+  // not a CLI session envelope, so keep the full stdout as the turn text.
+  if (hasMarkdownFence(trimmed)) return null;
+  const extracted = extractJsonObject(trimmed);
+  return extracted && isSessionEnvelope(extracted) ? extracted : null;
 }
 
 /** Parse natural-language session turn output from a harness CLI. */
@@ -235,7 +335,7 @@ export function parseSessionStdout(
   exitCode = 0,
 ): SessionTurnOutcome {
   const retryableFlag = agyErrorRetryable(stderr);
-  const direct = extractJsonObject(stdout);
+  const direct = extractSessionEnvelope(stdout);
   const fallbackId = fallbackSessionId?.trim() || null;
   if (!direct) {
     const trimmed = stdout.trim();

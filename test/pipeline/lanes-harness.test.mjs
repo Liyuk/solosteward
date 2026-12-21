@@ -12,10 +12,13 @@ import {
   collect,
   createHarness,
   parseAgyUsage,
+  parseHarnessStdout,
+  parseSessionStdout,
   quotaDecision,
   ROLE_RESULT_CONTRACT,
   runWithPolicy,
 } from '../../runtime/harness.ts';
+import { parseSupervisorDirectives } from '../../runtime/supervisor-directives.ts';
 import { listedPaths, pullRequestBody, runLaneCycle } from '../../runtime/lanes.ts';
 import { loadProjectConfig, defaultProjectConfig, formatProjectConfig, writeProjectConfig } from '../../runtime/project-config.ts';
 import { appendRunReceipt, emptyState, projectDir, writePendingPin } from '../../runtime/registry.ts';
@@ -166,6 +169,122 @@ test('the command adapter passes a free model id and puts the contract in the pr
   assert.equal(spawn.calls[0].command, 'fake-cli');
   assert.deepEqual(spawn.calls[0].args, ['--model', 'composer-2.5']);
   assert.equal(spawn.calls[0].options.env.SOLOSTEWARD_MODE, 'write');
+});
+
+test('commandAdapter.runSession keeps pi-style Markdown with a fenced directives block', async () => {
+  const stdout = [
+    'Holding is unnecessary; the queue can move.',
+    '',
+    '```solosteward-directives',
+    '{"actions":[{"type":"advance"}]}',
+    '```',
+    '',
+  ].join('\n');
+  const spawn = fakeSpawn(() => ({ code: 0, stdout }));
+  const adapter = createHarness({
+    role: { harness: 'command', model: 'pi-model', command: 'pi -p --model {model}' },
+    spawn,
+  });
+  const outcome = await adapter.runSession({
+    sessionId: 'pi-sess-1',
+    resume: true,
+    prompt: 'Decide the next step',
+    worktree: tmpdir(),
+    write: false,
+    model: 'pi-model',
+    timeoutSec: 10,
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.sessionId, 'pi-sess-1');
+  assert.equal(outcome.text, stdout.trim());
+  assert.match(outcome.text, /```solosteward-directives/);
+  assert.match(outcome.text, /"type":"advance"/);
+  assert.deepEqual(parseSupervisorDirectives(outcome.text), [{ type: 'advance' }]);
+
+  const parsed = parseSessionStdout(stdout, '', 'pi-sess-1', 0);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.text, stdout.trim());
+});
+
+test('commandAdapter.runSession still unwraps a JSON session envelope', async () => {
+  const spawn = fakeSpawn(() => ({
+    code: 0,
+    stdout: JSON.stringify({
+      status: 'SUCCESS',
+      session_id: 'cmd-env-7',
+      response: 'Envelope supervisor reply',
+      usage: { input_tokens: 11, output_tokens: 6, total_tokens: 17 },
+    }),
+  }));
+  const adapter = createHarness({
+    role: { harness: 'command', model: 'json-model', command: 'json-cli --model {model}' },
+    spawn,
+  });
+  const outcome = await adapter.runSession({
+    sessionId: 'fallback-sess',
+    resume: false,
+    prompt: 'Status?',
+    worktree: tmpdir(),
+    write: false,
+    model: 'json-model',
+    timeoutSec: 10,
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.sessionId, 'cmd-env-7');
+  assert.equal(outcome.text, 'Envelope supervisor reply');
+  assert.equal(outcome.tokens.input, 11);
+  assert.equal(outcome.tokens.output, 6);
+  assert.equal(outcome.tokens.total, 17);
+});
+
+test('commandAdapter.run accepts pi-style plain text with a fenced RoleResult', async () => {
+  const roleResult = {
+    runId: 'pi-worker',
+    status: 'ok',
+    verdict: null,
+    head: 'abc123',
+    artifacts: [],
+    evidence: ['runtime/harness.ts'],
+    usage: { input: 2, output: 3, parseOk: true },
+  };
+  const stdout = [
+    'Implemented the harness parse fix.',
+    '',
+    '```json',
+    JSON.stringify(roleResult, null, 2),
+    '```',
+    '',
+  ].join('\n');
+  const spawn = fakeSpawn(() => ({ code: 0, stdout }));
+  const adapter = createHarness({
+    role: { harness: 'command', model: 'pi-model', command: 'pi -p --model {model}', jsonSchema: false },
+    spawn,
+  });
+  const outcome = await adapter.run({
+    role: 'implementer',
+    prompt: 'implement',
+    worktree: tmpdir(),
+    write: true,
+    model: 'pi-model',
+    timeoutSec: 10,
+  });
+  assert.equal(outcome.result.status, 'ok');
+  assert.equal(outcome.result.head, 'abc123');
+  assert.deepEqual(outcome.result.evidence, ['runtime/harness.ts']);
+
+  const withEarlierFence = [
+    'Schema example:',
+    '```json',
+    '{"files":["runtime/harness.ts"]}',
+    '```',
+    '',
+    '```json',
+    JSON.stringify(roleResult),
+    '```',
+  ].join('\n');
+  const recovered = parseHarnessStdout(withEarlierFence, '');
+  assert.equal(recovered.result.status, 'ok');
+  assert.equal(recovered.result.head, 'abc123');
 });
 
 test('command harness does not hang when the child waits for stdin EOF', async (t) => {
