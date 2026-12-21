@@ -10,6 +10,7 @@ import {
   collectSupervisorSnapshot,
   deliverSupervisorWake,
   executeSupervisorActions,
+  formatChatResult,
   formatQueueStatus,
   loadSupervisorRolePrompt,
 } from '../runtime/supervisor-control.ts';
@@ -333,4 +334,19 @@ test('executeSupervisorActions deduplicates create against existing open issue b
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('formatChatResult outputs applied close #<issue> for close actions', () => {
+  const output = formatChatResult({
+    sessionId: 'sess-1',
+    resumed: false,
+    turnCount: 1,
+    text: 'Closing duplicate issue.',
+    actions: [
+      { type: 'close', issue: 42, reason: 'duplicate' },
+    ],
+    pending: [],
+    wake: {},
+  });
+  assert.match(output, /^applied close #42$/m);
 });

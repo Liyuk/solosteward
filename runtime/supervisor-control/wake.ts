@@ -347,6 +347,7 @@ export function formatChatResult(result: ChatResult): string {
     } else if (action.type === 'create') lines.push(`applied create ${action.title}`);
     else if (action.type === 'split') lines.push(`applied split #${action.issue} (${action.children.length} children)`);
     else if (action.type === 'promote') lines.push(`applied promote #${action.issue}`);
+    else if (action.type === 'close') lines.push(`applied close #${action.issue}`);
     else if (action.type === 'remember') lines.push('applied remember');
     else if (action.type === 'replace_memory') lines.push('applied replace_memory');
     else if (action.type === 'advance') lines.push('applied advance');
