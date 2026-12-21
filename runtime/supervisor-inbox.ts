@@ -212,6 +212,7 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
     for (let i = order.length - 1; i >= 0; i -= 1) {
       const hit = entries.get(order[i]);
       if (!hit || hit.status !== 'pending') continue;
+      if (hit.kind !== 'block' && hit.kind !== 'ask') continue;
       if (target.issue != null && hit.issue !== target.issue) continue;
       if (!slugMatches(hit.slug, target.slug)) continue;
       return hit;
@@ -266,7 +267,9 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
       return list({ status: 'pending', slug });
     },
     hasPending(issue, slug) {
-      return list({ status: 'pending', issue, slug }).length > 0;
+      return list({ status: 'pending', issue, slug }).some(
+        (entry) => entry.kind === 'block' || entry.kind === 'ask',
+      );
     },
     get(id) {
       const hit = entries.get(id);
@@ -379,7 +382,9 @@ export async function applyInboxResolutions(input: {
   mirrorLabels?: boolean;
   now?: number;
 }): Promise<{ resumed: number[]; blocked: number[] }> {
-  const pendingApply = input.inbox.list({ status: 'resolved', unappliedOnly: true, slug: input.slug });
+  const pendingApply = input.inbox
+    .list({ status: 'resolved', unappliedOnly: true, slug: input.slug })
+    .filter((entry) => entry.kind === 'block' || entry.kind === 'ask');
   const resumed: number[] = [];
   const blocked: number[] = [];
   if (!pendingApply.length) return { resumed, blocked };
