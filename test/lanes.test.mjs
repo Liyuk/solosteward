@@ -13,7 +13,7 @@ import {
   legacyLaneBranch,
   runLaneCycle,
 } from '../runtime/lanes.ts';
-import { adoptOrphans, block, claimFree, release } from '../runtime/lanes/claim.ts';
+import { adoptOrphans, applyQuota, block, claimFree, release } from '../runtime/lanes/claim.ts';
 import { reconcile } from '../runtime/lanes/reconcile.ts';
 import { defaultProjectConfig } from '../runtime/project-config.ts';
 import { emptyState } from '../runtime/registry.ts';
@@ -779,4 +779,110 @@ test('reconcile still evaluates CI normally when lane.head matches pr.headSha an
     assert.equal(lane.issue, null);
     assert.equal(lane.stage, 'idle');
   }
+});
+
+test('block() removes ss:wip and legacy labels individually even when removing ss:go throws', async () => {
+  const issue = {
+    number: 1370,
+    title: 'Blocked label isolation',
+    body: '',
+    labels: ['ss:wip', 'ss:go', 'rt:wip', 'rt:go'],
+    state: 'open',
+  };
+  const removeCalls = [];
+  const addedLabels = [];
+  const comments = [];
+
+  const forge = {
+    async addLabels(_n, labels) {
+      addedLabels.push(...labels);
+      for (const l of labels) if (!issue.labels.includes(l)) issue.labels.push(l);
+    },
+    async removeLabels(_n, labels) {
+      removeCalls.push([...labels]);
+      if (labels.includes('ss:go')) {
+        throw new Error("label 'ss:go' not found");
+      }
+      issue.labels = issue.labels.filter((l) => !labels.includes(l));
+    },
+    async comment(_n, body) {
+      comments.push(body);
+    },
+  };
+
+  const lane = emptyState(1).lanes[0];
+  lane.issue = 1370;
+  lane.title = 'Blocked label isolation';
+  lane.stage = 'implement';
+
+  await block(forge, lane, 'probe failure');
+
+  assert.deepEqual(addedLabels, ['ss:blocked']);
+  assert.deepEqual(removeCalls, [['ss:wip'], ['ss:go'], ['rt:wip'], ['rt:go']]);
+  assert.equal(issue.labels.includes('ss:blocked'), true);
+  assert.equal(issue.labels.includes('ss:wip'), false);
+  assert.equal(issue.labels.includes('rt:wip'), false);
+  assert.equal(issue.labels.includes('rt:go'), false);
+  assert.equal(issue.labels.includes('ss:go'), true);
+  assert.match(comments[0], /^<!-- ss:note -->\nprobe failure\n$/);
+});
+
+test('applyQuota() clears cache and re-probes within 5 minutes after adapter.usage() throws', async () => {
+  const config = makeConfig();
+  const state = emptyState(1);
+  state.usageCache = { fiveHourRemaining: 90, weeklyRemaining: 90, fiveHourReset: null, weeklyReset: null };
+  state.usageCheckedAt = null;
+
+  let now = 1_700_000_000_000;
+  let usageCalls = 0;
+  let shouldThrow = true;
+  const logs = [];
+
+  const deps = {
+    config,
+    state,
+    spawn: makeSpawn(),
+    createHarness: () => ({
+      name: 'fake',
+      supportsJsonSchema: false,
+      async run() { throw new Error('unused'); },
+      async usage() {
+        usageCalls += 1;
+        if (shouldThrow) throw new Error('usage command failed');
+        return { fiveHourRemaining: 80, weeklyRemaining: 85, fiveHourReset: null, weeklyReset: null };
+      },
+    }),
+  };
+
+  // Cycle 1: probe throws -> paused, cache cleared so next cycle will re-probe
+  const paused1 = await applyQuota(deps, () => now, (line) => logs.push(line));
+  assert.equal(paused1, true);
+  assert.equal(usageCalls, 1);
+  assert.equal(state.usageCheckedAt, null);
+  assert.equal(state.usageCache, null);
+  assert.match(state.pauseReason ?? '', /usage probe failed: usage command failed/);
+
+  // Cycle 2 (1 minute later, within 5-minute cache window): must re-probe, not unpause from stale/null cache
+  now += 60_000;
+  const paused2 = await applyQuota(deps, () => now, (line) => logs.push(line));
+  assert.equal(paused2, true);
+  assert.equal(usageCalls, 2);
+  assert.equal(state.usageCheckedAt, null);
+  assert.equal(state.usageCache, null);
+
+  // Cycle 3 (2 minutes later, still within 5-minute window): probe succeeds -> unpauses and caches
+  now += 60_000;
+  shouldThrow = false;
+  const paused3 = await applyQuota(deps, () => now, (line) => logs.push(line));
+  assert.equal(paused3, false);
+  assert.equal(usageCalls, 3);
+  assert.equal(state.pauseReason, null);
+  assert.equal(state.pauseUntil, null);
+  assert.equal(state.usageCheckedAt, new Date(now).toISOString());
+  assert.deepEqual(state.usageCache, {
+    fiveHourRemaining: 80,
+    weeklyRemaining: 85,
+    fiveHourReset: null,
+    weeklyReset: null,
+  });
 });

@@ -74,9 +74,8 @@ export async function block(
   lane.stage = 'blocked';
   if (issue != null) {
     await forge.addLabels(issue, ['ss:blocked']);
-    try { await forge.removeLabels(issue, ['ss:wip', 'ss:go']); } catch { /* already gone */ }
-    for (const legacy of ['rt:wip', 'rt:go']) {
-      try { await forge.removeLabels(issue, [legacy]); } catch { /* legacy cleanup */ }
+    for (const label of ['ss:wip', 'ss:go', 'rt:wip', 'rt:go']) {
+      try { await forge.removeLabels(issue, [label]); } catch { /* already gone */ }
     }
     await forge.comment(issue, blockedNote(reason));
     inbox?.enqueue({
@@ -122,7 +121,7 @@ export async function applyQuota(deps: LaneCycleDeps, nowMs: () => number, log: 
   let probe = fresh ? state.usageCache : null;
   if (!fresh) {
     try {
-      const adapter = createHarness({
+      const adapter = (deps.createHarness ?? createHarness)({
         role: config.roles.implementer,
         spawn: deps.spawn,
         sensitivePaths: config.sensitivePaths,
@@ -132,7 +131,8 @@ export async function applyQuota(deps: LaneCycleDeps, nowMs: () => number, log: 
     } catch (err) {
       const reason = `usage probe failed: ${err instanceof Error ? err.message : String(err)}`;
       state.pauseReason = reason;
-      state.usageCheckedAt = new Date(now).toISOString();
+      state.usageCheckedAt = null;
+      state.usageCache = null;
       log(reason);
       return true;
     }
