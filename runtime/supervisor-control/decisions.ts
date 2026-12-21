@@ -154,7 +154,24 @@ export async function applySessionDecision(
 ): Promise<{ skippedReason?: string }> {
   const scope = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!scope.projects.length) return { skippedReason: scope.skippedReason };
-  const targetProject = scope.projects[0];
+  const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  const opened: Array<{ project: ProjectRecord; forge: LaneForge }> = [];
+  let lastForgeError: unknown;
+  for (const project of scope.projects) {
+    try {
+      const forge = await openForge(project);
+      opened.push({ project, forge });
+    } catch (err) {
+      lastForgeError = err;
+    }
+  }
+  if (!opened.length) {
+    const msg = oneLine(lastForgeError instanceof Error ? (lastForgeError.message || String(lastForgeError)) : String(lastForgeError), 240);
+    const reason = `${action.type} #${action.issue} skipped: openForge failed (${msg})`;
+    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+    return { skippedReason: reason };
+  }
+  const targetProject = opened[0].project;
   const now = typeof input.now === 'function' ? input.now() : typeof input.now === 'number' ? input.now : Date.now();
   const inbox = openSupervisorInbox(home, { now: () => now, supervisor: input.supervisor });
   const resolved = inbox.reply(
@@ -166,19 +183,8 @@ export async function applySessionDecision(
       resolvedAt: new Date(now).toISOString(),
     },
   );
-  const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
   let applied = false;
-  let openedAny = false;
-  let lastForgeError: unknown;
-  for (const project of scope.projects) {
-    let forge: LaneForge;
-    try {
-      forge = await openForge(project);
-      openedAny = true;
-    } catch (err) {
-      lastForgeError = err;
-      continue;
-    }
+  for (const { project, forge } of opened) {
     let projectApplied = false;
     if (resolved) {
       const outcome = await applyInboxResolutions({
@@ -215,12 +221,6 @@ export async function applySessionDecision(
         });
       }
     }
-  }
-  if (!openedAny) {
-    const msg = oneLine(lastForgeError instanceof Error ? (lastForgeError.message || String(lastForgeError)) : String(lastForgeError), 240);
-    const reason = `${action.type} #${action.issue} skipped: openForge failed (${msg})`;
-    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
-    return { skippedReason: reason };
   }
   if (!applied && !resolved) {
     throw new Error(`no pending supervisor notice for #${action.issue}`);
