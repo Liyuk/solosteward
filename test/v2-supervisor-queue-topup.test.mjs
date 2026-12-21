@@ -487,3 +487,37 @@ test('formatChatResult outputs applied close #<issue> for close actions', () => 
   });
   assert.match(output, /^applied close #42$/m);
 });
+
+test('formatChatResult formats skippedActions as skipped with reason instead of applied', () => {
+  const output = formatChatResult({
+    sessionId: 'sess-2',
+    resumed: true,
+    turnCount: 3,
+    text: 'Attempted several actions.',
+    actions: [
+      { type: 'create', title: 'Duplicate issue', body: 'Already exists' },
+      { type: 'create', title: 'Fresh issue', body: 'New work' },
+      { type: 'promote', issue: 20 },
+      { type: 'close', issue: 30, reason: 'obsolete' },
+      { type: 'close', issue: 31, reason: 'done' },
+      { type: 'advance' },
+    ],
+    pending: [],
+    wake: {
+      skippedActions: [
+        { type: 'create', reason: 'duplicate of #42' },
+        { type: 'promote', issue: 20, reason: 'openForge failed (gh auth token missing)' },
+        { type: 'close', issue: 30, reason: 'openForge failed (gh auth token missing)' },
+      ],
+    },
+  });
+  assert.match(output, /^skipped create: duplicate of #42$/m);
+  assert.match(output, /^applied create Fresh issue$/m);
+  assert.doesNotMatch(output, /^applied create Duplicate issue$/m);
+  assert.match(output, /^skipped promote #20: openForge failed \(gh auth token missing\)$/m);
+  assert.doesNotMatch(output, /^applied promote #20$/m);
+  assert.match(output, /^skipped close #30: openForge failed \(gh auth token missing\)$/m);
+  assert.doesNotMatch(output, /^applied close #30$/m);
+  assert.match(output, /^applied close #31$/m);
+  assert.match(output, /^applied advance$/m);
+});

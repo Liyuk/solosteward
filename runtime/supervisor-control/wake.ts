@@ -341,8 +341,17 @@ export function formatChatResult(result: ChatResult): string {
     lines.push('---');
     lines.push(result.text.trimEnd());
   }
+  const remainingSkips = [...(result.wake.skippedActions ?? [])];
   for (const action of result.actions) {
-    if (action.type === 'unblock' || action.type === 'block') {
+    const actionIssue = 'issue' in action ? action.issue : undefined;
+    const skipIdx = remainingSkips.findIndex(
+      (skip) => skip.type === action.type && skip.issue === actionIssue,
+    );
+    if (skipIdx !== -1) {
+      const [skip] = remainingSkips.splice(skipIdx, 1);
+      const issueLabel = skip.issue !== undefined ? ` #${skip.issue}` : '';
+      lines.push(`skipped ${skip.type}${issueLabel}: ${skip.reason}`);
+    } else if (action.type === 'unblock' || action.type === 'block') {
       lines.push(`applied ${action.type} #${action.issue} by ${action.by}`);
     } else if (action.type === 'create') lines.push(`applied create ${action.title}`);
     else if (action.type === 'split') lines.push(`applied split #${action.issue} (${action.children.length} children)`);
