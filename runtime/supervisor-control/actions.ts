@@ -180,6 +180,15 @@ async function applyCreate(
       lastForgeError = err;
       continue;
     }
+    const normalizedTitle = action.title.trim().toLowerCase();
+    const existing = (await forge.listIssues()).find(
+      (row) => row.state === 'open' && row.title.trim().toLowerCase() === normalizedTitle,
+    );
+    if (existing) {
+      const reason = `create skipped: open issue #${existing.number} already exists with matching title`;
+      await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+      return { created: 0, skippedReason: reason };
+    }
     const res = await forge.createIssue({
       title: action.title,
       body: standaloneIssueBody(action),
