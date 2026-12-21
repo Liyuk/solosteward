@@ -5,8 +5,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ROLES, validateRouting } from '../../runtime/lib/routing.mjs';
-import { applyDeny, buildCandidates, CANDIDATES_FILE, validateCandidates } from '../../runtime/lib/harness.mjs';
+import { ROLES, validateRouting } from '../../runtime/routing.ts';
+import { applyDeny, buildCandidates, CANDIDATES_FILE, validateCandidates } from '../../runtime/harness-config.ts';
 
 const installer = fileURLToPath(new URL('../../scripts/install.mjs', import.meta.url));
 const doctor = fileURLToPath(new URL('../../scripts/doctor.mjs', import.meta.url));

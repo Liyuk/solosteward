@@ -2,7 +2,7 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import type { LaneForge } from '../lanes.ts';
-import { recordIntervention } from '../lib/interventions.mjs';
+import { recordIntervention } from '../interventions.ts';
 import { oneLine } from '../redact.ts';
 import {
   appendDecisionEvent,

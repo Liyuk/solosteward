@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyProbeResult } from '../scripts/doctor.mjs';
-import { HARNESSES } from '../runtime/lib/harness.mjs';
+import { HARNESSES } from '../runtime/harness-config.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 

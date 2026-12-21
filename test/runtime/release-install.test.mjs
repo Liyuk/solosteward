@@ -6,7 +6,7 @@ import { mkdtemp, mkdir, readdir, readFile, readlink, rm, lstat, writeFile } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveCurrentRelease } from '../../runtime/lib/release.mjs';
+import { resolveCurrentRelease } from '../../runtime/release.ts';
 
 const script = fileURLToPath(new URL('../../scripts/release.mjs', import.meta.url));
 

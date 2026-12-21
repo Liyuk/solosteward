@@ -8,30 +8,65 @@ import { pathToFileURL } from 'node:url';
 
 export const IN_REPO_DIR = '.roundtable';
 const PROJECT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const defaultGit = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
-export function configRoot(env = process.env, home = homedir()) {
+export type GitRunner = (args: string[], cwd: string) => string;
+
+const defaultGit: GitRunner = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+export interface ProjectPaths {
+  repoRoot: string;
+  projectId: string;
+  projectIdSource: 'in-repo' | 'derived';
+  layout: 'legacy-in-repo' | 'external';
+  configRoot: string;
+  projectConfigDir: string;
+  inRepoDir: string;
+  stateBase: string;
+  anchorRoot: string;
+  stateDir: string;
+  logsDir: string;
+  worktreesDir: string;
+  ticketsDir: string;
+  memoryDir: string;
+  sessionsDir: string;
+  candidatesFile: string;
+  heartbeatFile: string;
+  teamFile: string;
+  policyFile: string;
+}
+
+export function configRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   if (env.RTW_CONFIG_DIR) return resolve(env.RTW_CONFIG_DIR);
   if (env.XDG_CONFIG_HOME) return join(resolve(env.XDG_CONFIG_HOME), 'rtd');
   return resolve(home, '.config', 'rtd');
 }
 
-export function stateBase(env = process.env, home = homedir()) {
+export function stateBase(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   if (env.RTW_STATE_DIR) return resolve(env.RTW_STATE_DIR);
   if (env.XDG_STATE_HOME) return join(resolve(env.XDG_STATE_HOME), 'roundtable');
   return resolve(home, '.local', 'state', 'roundtable');
 }
 
 /** Derived project id: slug of the main checkout name plus a hash of the git common dir (see the issue). */
-export function deriveProjectId({ commonDir }) {
+export function deriveProjectId({ commonDir }: { commonDir: string }): string {
   const mainRoot = basename(commonDir) === '.git' ? dirname(commonDir) : commonDir.replace(/\.git$/, '');
   const slug = basename(mainRoot).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'repo';
   const hash = createHash('sha256').update(`rtw-project-v1\0${commonDir}`).digest('hex').slice(0, 12);
   return `${slug}-${hash}`;
 }
 
-export async function resolveProjectPaths({ workspace, env = process.env, home = homedir(), git = defaultGit }) {
-  let repoRoot;
+export async function resolveProjectPaths({
+  workspace,
+  env = process.env,
+  home = homedir(),
+  git = defaultGit,
+}: {
+  workspace: string;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  git?: GitRunner;
+}): Promise<ProjectPaths> {
+  let repoRoot: string;
   try { repoRoot = git(['rev-parse', '--show-toplevel'], workspace); } catch {
     throw Object.assign(new Error('not a git work tree'), { code: 'NOT_A_REPO' });
   }
@@ -50,7 +85,7 @@ export async function resolveProjectPaths({ workspace, env = process.env, home =
   const anchorRoot = legacy ? (pinned && !env.RTW_STATE_DIR ? external : base) : external;
   const root = legacy ? inRepoDir : anchorRoot;
   const stateDir = join(root, 'state');
-  const overlayOr = (name) => (existsSync(join(projectConfigDir, name)) ? join(projectConfigDir, name) : join(inRepoDir, name));
+  const overlayOr = (name: string): string => (existsSync(join(projectConfigDir, name)) ? join(projectConfigDir, name) : join(inRepoDir, name));
 
   return {
     repoRoot,
@@ -76,9 +111,12 @@ export async function resolveProjectPaths({ workspace, env = process.env, home =
 }
 
 /** Creates the external roots and, with `inRepo`, the only repo files `--in-repo` may write. */
-export async function ensureProjectRoots(paths, { inRepo = false, limits } = {}) {
-  const written = [];
-  const write = async (file, text) => {
+export async function ensureProjectRoots(
+  paths: ProjectPaths,
+  { inRepo = false, limits }: { inRepo?: boolean; limits?: Record<string, unknown> } = {},
+): Promise<{ written: string[] }> {
+  const written: string[] = [];
+  const write = async (file: string, text: string): Promise<void> => {
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, text);
     written.push(file);
@@ -98,16 +136,16 @@ export async function ensureProjectRoots(paths, { inRepo = false, limits } = {})
 }
 
 /** The `projectId` of `<repoRoot>/<IN_REPO_DIR>/project.json`; `undefined` when the file or the key is absent. */
-export async function readProjectId(repoRoot) {
-  let text;
-  try { text = await readFile(join(repoRoot, IN_REPO_DIR, 'project.json'), 'utf8'); } catch (err) {
-    if (err.code === 'ENOENT') return undefined;
+export async function readProjectId(repoRoot: string): Promise<unknown> {
+  let text: string;
+  try { text = await readFile(join(repoRoot, IN_REPO_DIR, 'project.json'), 'utf8'); } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
   }
-  let value;
+  let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error('Invalid project file'); }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid project file');
-  return value.projectId;
+  return (value as Record<string, unknown>).projectId;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

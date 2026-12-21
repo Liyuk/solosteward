@@ -192,7 +192,7 @@ Text for the site, matching `scenario.json` `limits`:
 | Installer and read-only doctor scripts; doctor reports background wake-up as unverified | Implemented (scripts and a test) | `scripts/doctor.mjs`, `scripts/install.mjs`, `test/doctor.test.mjs` |
 | CI runs the install and test commands on pushes and pull requests | Implemented (CI) | `.github/workflows/check.yml` |
 | Pull requests link an issue and report checks run and not run | Implemented (convention) | `README.md` |
-| Host capability mapping with the rule that unsupported tools are treated as unsupported | Implemented (reference) | `runtime/lib/harness.mjs` |
+| Host capability mapping with the rule that unsupported tools are treated as unsupported | Implemented (reference) | `runtime/harness-config.ts` |
 | Background wake-up of the Chief after a turn ends | Planned, not claimed; depends on the host and is unverified | `docs/design/v2.md` |
 | Loop that turns external events into issues and queued work | Planned, not claimed; candidate design with no receiving service | `docs/design/v2.md` |
 | Restart recovery with outbox, idempotency keys and lease fencing | Planned, not claimed; design only | `docs/design/v2.md` |

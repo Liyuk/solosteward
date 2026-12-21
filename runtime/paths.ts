@@ -1,16 +1,30 @@
 import { lstat, realpath, open, mkdir } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
 
 export class PathEscapeError extends Error {
-  constructor(message) {
+  code: string;
+
+  constructor(message: string) {
     super(message);
     this.name = 'PathEscapeError';
     this.code = 'RT_PATH_ESCAPE';
   }
 }
 
-const within = (root, path) => path === root || path.startsWith(root + sep);
+export interface Confinement {
+  root: string;
+  realRoot: string;
+  resolve(...parts: string[]): Promise<string>;
+  withParent<T>(
+    path: string,
+    fn: (dir: string, base: string) => Promise<T> | T,
+    options?: { create?: boolean; fs?: { mkdir: typeof mkdir } },
+  ): Promise<T>;
+}
+
+const within = (root: string, path: string): boolean => path === root || path.startsWith(root + sep);
 
 /**
  * Create a resolver that confines every path to `workRoot`.
@@ -18,7 +32,7 @@ const within = (root, path) => path === root || path.startsWith(root + sep);
  * (checked with realpath on the deepest existing ancestor) and dangling symlinks.
  * The work root itself must already exist.
  */
-export async function createConfinement(workRoot) {
+export async function createConfinement(workRoot: string): Promise<Confinement> {
   if (typeof workRoot !== 'string' || workRoot === '') throw new TypeError('workRoot must be a non-empty string');
   const lexicalRoot = resolve(workRoot);
   const realRoot = await realpath(lexicalRoot);
@@ -28,7 +42,7 @@ export async function createConfinement(workRoot) {
     if (root === parse(root).root) throw new TypeError(`workRoot must not be a filesystem root: ${root}`);
   }
 
-  async function resolveInside(...parts) {
+  async function resolveInside(...parts: string[]): Promise<string> {
     for (const part of parts) {
       if (typeof part !== 'string' || part === '' || part.includes('\0')) throw new PathEscapeError(`Invalid path segment: ${JSON.stringify(part)}`);
     }
@@ -37,7 +51,7 @@ export async function createConfinement(workRoot) {
 
     // Resolve symlinks on the deepest existing ancestor, then re-attach the missing tail.
     let current = lexical;
-    const tail = [];
+    const tail: string[] = [];
     let retries = 0;
     for (;;) {
       try {
@@ -45,18 +59,20 @@ export async function createConfinement(workRoot) {
         const full = resolve(real, ...tail.reverse());
         if (!within(realRoot, full)) throw new PathEscapeError(`Symlink escapes the work root: ${parts.join('/')}`);
         return lexical;
-      } catch (err) {
+      } catch (err: unknown) {
         if (err instanceof PathEscapeError) throw err;
-        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
       }
       try {
         const entry = await lstat(current);
         if (entry.isSymbolicLink()) throw new PathEscapeError(`Dangling symlink under the work root: ${parts.join('/')}`);
         if (++retries > 8) throw new PathEscapeError(`Unable to resolve unstable path under the work root: ${parts.join('/')}`);
         continue;
-      } catch (err) {
+      } catch (err: unknown) {
         if (err instanceof PathEscapeError) throw err;
-        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
       }
       const parent = resolve(current, '..');
       if (parent === current) throw new PathEscapeError(`No existing ancestor for: ${parts.join('/')}`);
@@ -71,46 +87,52 @@ export async function createConfinement(workRoot) {
   // directory against its real pathname before and after each operation. This
   // detects replacement but cannot prevent a transient pathname swap during an
   // operation; a native fd-relative primitive is needed to close that race.
-  async function withParent(path, fn, { create = false, fs = { mkdir } } = {}) {
+  async function withParent<T>(
+    this: Confinement,
+    path: string,
+    fn: (dir: string, base: string) => Promise<T> | T,
+    { create = false, fs = { mkdir } }: { create?: boolean; fs?: { mkdir: typeof mkdir } } = {},
+  ): Promise<T> {
     const lexical = await this.resolve(path);
     const components = relative(lexicalRoot, dirname(lexical)).split(sep).filter(Boolean);
-    const handles = [];
+    const handles: FileHandle[] = [];
     try {
       const rootHandle = await open(realRoot, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       handles.push(rootHandle);
       const stat = await rootHandle.stat();
       if (stat.dev !== rootStat.dev || stat.ino !== rootStat.ino) throw new PathEscapeError('Work root changed');
       let parentPath = realRoot;
-      const verifyParent = async (handle, path) => {
-        const [pinned, actual] = await Promise.all([handle.stat(), lstat(path)]);
+      const verifyParent = async (handle: FileHandle, targetPath: string): Promise<void> => {
+        const [pinned, actual] = await Promise.all([handle.stat(), lstat(targetPath)]);
         if (!actual.isDirectory() || pinned.dev !== actual.dev || pinned.ino !== actual.ino) {
           throw new PathEscapeError('Pinned parent changed');
         }
       };
       const linux = process.platform === 'linux';
       for (const component of components) {
-        const parent = handles.at(-1);
+        const parent = handles.at(-1)!;
         if (!linux) await verifyParent(parent, parentPath);
         const anchor = linux ? `/proc/self/fd/${parent.fd}` : parentPath;
         const next = `${anchor}/${component}`;
         if (create) {
           try { await fs.mkdir(next); }
-          catch (err) { if (err.code !== 'EEXIST') throw err; }
+          catch (err: unknown) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; }
         }
         if (!linux) await verifyParent(parent, parentPath);
         try { handles.push(await open(next, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)); }
-        catch (err) {
-          if (err.code === 'ELOOP' || err.code === 'ENOTDIR') throw new PathEscapeError('Symlink or non-directory in confined path');
+        catch (err: unknown) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ELOOP' || code === 'ENOTDIR') throw new PathEscapeError('Symlink or non-directory in confined path');
           throw err;
         }
         if (!linux) {
           await verifyParent(parent, parentPath);
           parentPath = await realpath(next);
           if (!within(realRoot, parentPath)) throw new PathEscapeError('Parent escaped work root');
-          await verifyParent(handles.at(-1), parentPath);
+          await verifyParent(handles.at(-1)!, parentPath);
         }
       }
-      const parent = handles.at(-1);
+      const parent = handles.at(-1)!;
       if (!linux) await verifyParent(parent, parentPath);
       try {
         return await fn(linux ? `/proc/self/fd/${parent.fd}` : parentPath, basename(lexical));
@@ -128,7 +150,7 @@ export async function createConfinement(workRoot) {
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** Issue ids become file names, so only a conservative character set is allowed. */
-export function assertSafeId(id) {
+export function assertSafeId(id: unknown): string {
   const text = String(id);
   if (!SAFE_ID.test(text) || text.includes('..')) throw new PathEscapeError(`Unsafe id: ${JSON.stringify(text)}`);
   return text;

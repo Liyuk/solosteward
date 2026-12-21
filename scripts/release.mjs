@@ -6,7 +6,7 @@ import { lstat, mkdir, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { assertCurrentReplaceable, replaceCurrentLink } from '../runtime/lib/release.mjs';
+import { assertCurrentReplaceable, replaceCurrentLink } from '../runtime/release.ts';
 
 const defaultBase = () => (process.env.XDG_DATA_HOME
   ? join(process.env.XDG_DATA_HOME, 'rtd')
