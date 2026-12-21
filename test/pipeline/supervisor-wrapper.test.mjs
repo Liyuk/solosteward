@@ -7,7 +7,7 @@ import test from 'node:test';
 import { openInbox } from '../../runtime/inbox.ts';
 import { runProjectCycle } from '../../runtime/lanes.ts';
 import { defaultProjectConfig, writeProjectConfig } from '../../runtime/project-config.ts';
-import { addProject, dataRoot, emptyState, saveState, saveSupervisorSession, writePendingPin } from '../../runtime/registry.ts';
+import { addProject, dataRoot, emptyState, readPendingPin, saveState, saveSupervisorSession, writePendingPin } from '../../runtime/registry.ts';
 import {
   MAX_NEW_GO_PER_WAKE,
   collectSupervisorSnapshot,
@@ -189,6 +189,7 @@ test('launchd crash-restart budget triggers rollbackPending before waking superv
     assert.equal(rollbacks[0].issue, 77);
     assert.equal(await readActiveSha(releases), 'oldsha');
     assert.equal(createdIssues.length, 1);
+    assert.equal(await readPendingPin(home), null);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -1146,5 +1147,124 @@ test('supervisor-session prefers SOLOSTEWARD_SUPERVISOR_CONTEXT_THRESHOLD with R
     assert.equal(await legacyFallback.willStartFreshSession(), true);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('supervise clears pending-pin.json after a healthy tick but preserves it on error, restart, or upgrade', async () => {
+  // 1. Healthy tick clears pending-pin.json.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-clearpin-ok-'));
+    try {
+      await writePendingPin(home, { sha: 'abc123', slug: 'acme__widget', issue: 55 });
+      assert.notEqual(await readPendingPin(home), null);
+
+      const code = await supervise({
+        home,
+        once: true,
+        now: () => 1_700_000_000_000,
+        session: {
+          async ensureAlive() {},
+          async deliver() {},
+        },
+      });
+
+      assert.equal(code, 0);
+      assert.equal(await readPendingPin(home), null);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Supervisor error preserves pending-pin.json; subsequent healthy tick clears it.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-clearpin-err-'));
+    try {
+      await writePendingPin(home, { sha: 'abc123', slug: 'acme__widget', issue: 56 });
+      const inbox = openInbox(home);
+      let attempts = 0;
+
+      const errCode = await supervise({
+        home,
+        inbox,
+        once: true,
+        now: () => 1_700_000_000_000,
+        onError: () => {},
+        session: {
+          async ensureAlive() {},
+          async deliver() {
+            attempts += 1;
+            throw new Error('boom');
+          },
+        },
+      });
+      assert.equal(errCode, 1);
+      assert.equal(attempts, 1);
+      assert.deepEqual(await readPendingPin(home), { sha: 'abc123', slug: 'acme__widget', issue: 56 });
+
+      // Also verify in daemon loop (once: false): error tick preserves it, next healthy tick clears it.
+      let loopAttempt = 0;
+      const pinsAfterSleep = [];
+      const loopCode = await supervise({
+        home,
+        inbox,
+        now: () => 1_700_000_000_000 + loopAttempt * 1000,
+        onError: () => {},
+        sleep: async () => {
+          pinsAfterSleep.push(await readPendingPin(home));
+          inbox.append({ id: `ev-${loopAttempt}`, kind: 'tick', body: {} });
+        },
+        session: {
+          async ensureAlive() {},
+          async deliver() {
+            loopAttempt += 1;
+            if (loopAttempt === 1) throw new Error('transient');
+            if (loopAttempt === 2) return; // healthy tick -> clears pending-pin.json
+            return { restart: true };
+          },
+        },
+      });
+      assert.equal(loopCode, UPGRADE_RESTART_EXIT);
+      assert.deepEqual(pinsAfterSleep, [
+        { sha: 'abc123', slug: 'acme__widget', issue: 56 },
+        null,
+      ]);
+      assert.equal(await readPendingPin(home), null);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Restart or upgradeSha preserves pending-pin.json.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-clearpin-restart-'));
+    try {
+      await writePendingPin(home, { sha: 'abc123', slug: 'acme__widget', issue: 57 });
+      const restartCode = await supervise({
+        home,
+        once: true,
+        now: () => 1_700_000_000_000,
+        session: {
+          async ensureAlive() {},
+          async deliver() { return { restart: true }; },
+        },
+      });
+      assert.equal(restartCode, UPGRADE_RESTART_EXIT);
+      assert.deepEqual(await readPendingPin(home), { sha: 'abc123', slug: 'acme__widget', issue: 57 });
+
+      const upgradeCode = await supervise({
+        home,
+        once: true,
+        now: () => 1_700_000_000_000,
+        installPin: async () => {},
+        session: {
+          async ensureAlive() {},
+          async deliver() { return { upgradeSha: 'def456', upgradeCheckout: '/tmp/repo' }; },
+        },
+      });
+      assert.equal(upgradeCode, UPGRADE_RESTART_EXIT);
+      assert.deepEqual(await readPendingPin(home), { sha: 'abc123', slug: 'acme__widget', issue: 57 });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   }
 });
