@@ -142,6 +142,18 @@ function standaloneIssueBody(spec: ChildSpec): string {
   ].filter((line) => line !== '').join('\n');
 }
 
+async function recordForgeOpenSkip(
+  home: string,
+  label: string,
+  err: unknown,
+  input: { supervisor?: string; onNote?: (line: string) => void | Promise<void> },
+): Promise<string> {
+  const msg = oneLine(err instanceof Error ? (err.message || String(err)) : String(err), 240);
+  const reason = `${label} skipped: openForge failed (${msg})`;
+  await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+  return reason;
+}
+
 async function applyCreate(
   home: string,
   action: Extract<SupervisorAction, { type: 'create' }>,
@@ -157,11 +169,15 @@ async function applyCreate(
   const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!resolved.projects.length) return { created: 0, skippedReason: resolved.skippedReason };
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  let openedAny = false;
+  let lastForgeError: unknown;
   for (const project of resolved.projects) {
     let forge: LaneForge;
     try {
       forge = await openForge(project);
-    } catch {
+      openedAny = true;
+    } catch (err) {
+      lastForgeError = err;
       continue;
     }
     const normalizedTitle = action.title.trim().toLowerCase();
@@ -181,6 +197,10 @@ async function applyCreate(
     await input.onNote?.(`created #${res.number}: ${action.title}`);
     return { created: 1 };
   }
+  if (!openedAny) {
+    const reason = await recordForgeOpenSkip(home, 'create', lastForgeError, input);
+    return { created: 0, skippedReason: reason };
+  }
   return { created: 0 };
 }
 
@@ -199,11 +219,15 @@ async function applySplit(
   const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!resolved.projects.length) return { created: 0, skippedReason: resolved.skippedReason };
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  let openedAny = false;
+  let lastForgeError: unknown;
   for (const project of resolved.projects) {
     let forge: LaneForge;
     try {
       forge = await openForge(project);
-    } catch {
+      openedAny = true;
+    } catch (err) {
+      lastForgeError = err;
       continue;
     }
     const parent = (await forge.listIssues()).find((row) => row.number === action.issue && row.state === 'open');
@@ -230,6 +254,10 @@ async function applySplit(
     }
     return { created: created.length };
   }
+  if (!openedAny) {
+    const reason = await recordForgeOpenSkip(home, `split #${action.issue}`, lastForgeError, input);
+    return { created: 0, skippedReason: reason };
+  }
   return { created: 0 };
 }
 
@@ -248,11 +276,15 @@ async function applyPromote(
   const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!resolved.projects.length) return { promoted: 0, skippedReason: resolved.skippedReason };
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  let openedAny = false;
+  let lastForgeError: unknown;
   for (const project of resolved.projects) {
     let forge: LaneForge;
     try {
       forge = await openForge(project);
-    } catch {
+      openedAny = true;
+    } catch (err) {
+      lastForgeError = err;
       continue;
     }
     const issues = await forge.listIssues();
@@ -291,6 +323,10 @@ async function applyPromote(
     await forge.addLabels(issue.number, ['ss:go']);
     return { promoted: 1 };
   }
+  if (!openedAny) {
+    const reason = await recordForgeOpenSkip(home, `promote #${action.issue}`, lastForgeError, input);
+    return { promoted: 0, skippedReason: reason };
+  }
   return { promoted: 0 };
 }
 
@@ -308,11 +344,15 @@ async function applyClose(
   const resolved = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
   if (!resolved.projects.length) return { skippedReason: resolved.skippedReason };
   const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  let openedAny = false;
+  let lastForgeError: unknown;
   for (const project of resolved.projects) {
     let forge: LaneForge;
     try {
       forge = await openForge(project);
-    } catch {
+      openedAny = true;
+    } catch (err) {
+      lastForgeError = err;
       continue;
     }
     const issues = await forge.listIssues();
@@ -356,6 +396,10 @@ async function applyClose(
       now: input.now?.(),
     });
     return {};
+  }
+  if (!openedAny) {
+    const reason = await recordForgeOpenSkip(home, `close #${action.issue}`, lastForgeError, input);
+    return { skippedReason: reason };
   }
   return {};
 }

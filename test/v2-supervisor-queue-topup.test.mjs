@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 import { defaultProjectConfig, writeProjectConfig } from '../runtime/project-config.ts';
-import { addProject, emptyState, saveState } from '../runtime/registry.ts';
+import { addProject, emptyState, saveState, supervisorDir } from '../runtime/registry.ts';
 import {
   collectSupervisorSnapshot,
   deliverSupervisorWake,
@@ -201,6 +201,66 @@ test('supervisor-session.md lists directive format and action types', async () =
   assert.match(prompt, /"type":"split"/);
   assert.match(prompt, /"type":"create"/);
   assert.match(prompt, /"type":"promote"/);
+});
+
+test('executeSupervisorActions reports skippedReason and logs when openForge throws for create, split, promote, or close', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-openforge-fail-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const actions = [
+      { type: 'create', title: 'New task', body: 'Do the thing', files: ['a.ts'] },
+      { type: 'split', issue: 10, children: [{ title: 'Child task', body: 'Part 1', files: ['b.ts'] }] },
+      { type: 'promote', issue: 20 },
+      { type: 'close', issue: 30, reason: 'obsolete' },
+    ];
+
+    const notes = [];
+    const resWithNote = await executeSupervisorActions(actions, {
+      home,
+      onNote: (line) => { notes.push(line); },
+      openForge: async () => {
+        throw new Error('gh auth token missing');
+      },
+    });
+
+    assert.equal(resWithNote.skippedActions?.length, 4);
+    assert.deepEqual(resWithNote.skippedActions?.map((a) => a.type), ['create', 'split', 'promote', 'close']);
+    assert.equal(resWithNote.skippedActions?.[0].issue, undefined);
+    assert.equal(resWithNote.skippedActions?.[1].issue, 10);
+    assert.equal(resWithNote.skippedActions?.[2].issue, 20);
+    assert.equal(resWithNote.skippedActions?.[3].issue, 30);
+    for (const entry of resWithNote.skippedActions ?? []) {
+      assert.match(entry.reason, /openForge failed \(gh auth token missing\)/);
+    }
+    assert.equal(resWithNote.skippedPromotes?.length, 1);
+    assert.equal(resWithNote.skippedPromotes?.[0].issue, 20);
+    assert.match(resWithNote.skippedPromotes?.[0].reason ?? '', /openForge failed/);
+    assert.equal(resWithNote.skippedCloses?.length, 1);
+    assert.equal(resWithNote.skippedCloses?.[0].issue, 30);
+    assert.match(resWithNote.skippedCloses?.[0].reason ?? '', /openForge failed/);
+    assert.equal(notes.length, 4);
+    for (const note of notes) {
+      assert.match(note, /openForge failed \(gh auth token missing\)/);
+    }
+
+    const resWithLog = await executeSupervisorActions(actions, {
+      home,
+      openForge: async () => {
+        throw new Error('network timeout');
+      },
+    });
+    assert.equal(resWithLog.skippedActions?.length, 4);
+    const logContent = readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.match(logContent, /create skipped: openForge failed \(network timeout\)/);
+    assert.match(logContent, /split #10 skipped: openForge failed \(network timeout\)/);
+    assert.match(logContent, /promote #20 skipped: openForge failed \(network timeout\)/);
+    assert.match(logContent, /close #30 skipped: openForge failed \(network timeout\)/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('executeSupervisorActions deduplicates create against existing open issue by normalized title', async () => {
