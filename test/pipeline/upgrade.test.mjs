@@ -29,6 +29,7 @@ import {
   releasesRootForEntry,
   resetSupervisedStarts,
   resolvePinnedSha,
+  rollbackJournalId,
   supervisedStartsPath,
   runPinRollback,
   runUpgradeOneShot,
@@ -212,6 +213,57 @@ test('exhausting the start limit on the new pin restores the previous pin and po
   });
   assert.equal(again, false);
   assert.equal(state.issues.length, 1);
+});
+
+test('a second distinct failedSha can roll back to the same previous pin while duplicate rollback stays idempotent', async (t) => {
+  const layout = pinTree(t, { currentSha: 'badpinB', previousSha: 'goodpinA' });
+  const state = { issues: [] };
+
+  const first = await runPinRollback({
+    workspace: layout.workspace,
+    releasesRoot: layout.releases,
+    failedSha: 'badpinB',
+    forge: forgeStub({ ...state, head: 'ignored' }),
+  });
+  assert.equal(first, true);
+  assert.equal(await readActiveSha(layout.releases), 'goodpinA');
+  assert.equal(readlinkSync(join(layout.releases, CURRENT_LINK)), 'goodpinA');
+  assert.equal(state.issues.length, 1);
+
+  // Duplicate rollback of the same failedSha remains idempotent
+  const duplicateFirst = await runPinRollback({
+    workspace: layout.workspace,
+    releasesRoot: layout.releases,
+    failedSha: 'badpinB',
+    forge: forgeStub({ ...state, head: 'ignored' }),
+  });
+  assert.equal(duplicateFirst, false);
+  assert.equal(state.issues.length, 1);
+
+  // Subsequent upgrade to a different bad pin C that also rolls back to A succeeds
+  const second = await runPinRollback({
+    workspace: layout.workspace,
+    releasesRoot: layout.releases,
+    failedSha: 'badpinC',
+    forge: forgeStub({ ...state, head: 'ignored' }),
+  });
+  assert.equal(second, true);
+  assert.equal(await readActiveSha(layout.releases), 'goodpinA');
+  assert.equal(readlinkSync(join(layout.releases, CURRENT_LINK)), 'goodpinA');
+  assert.equal(state.issues.length, 2);
+
+  // Duplicate rollback of the second failedSha remains idempotent
+  const duplicateSecond = await runPinRollback({
+    workspace: layout.workspace,
+    releasesRoot: layout.releases,
+    failedSha: 'badpinC',
+    forge: forgeStub({ ...state, head: 'ignored' }),
+  });
+  assert.equal(duplicateSecond, false);
+  assert.equal(state.issues.length, 2);
+
+  assert.equal(rollbackJournalId('goodpinA'), 'upgrade:rollback:goodpinA');
+  assert.equal(rollbackJournalId('goodpinA', 'badpinB'), 'upgrade:rollback:badpinB->goodpinA');
 });
 
 test('runLoop exits 75 after a successful pin switch', async (t) => {
