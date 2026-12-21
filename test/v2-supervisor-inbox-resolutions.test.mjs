@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 import { defaultProjectConfig, writeProjectConfig } from '../runtime/project-config.ts';
-import { addProject, emptyState, saveState } from '../runtime/registry.ts';
+import { addProject, emptyState, saveState, supervisorDir } from '../runtime/registry.ts';
 import {
   collectSupervisorSnapshot,
   executeSupervisorActions,
@@ -280,6 +280,74 @@ test('collectSupervisorSnapshot leaves pending notices untouched when listIssues
     assert.equal(reopened.get(blockNotice.id)?.appliedAt, undefined);
     assert.equal(reopened.get(askNotice.id)?.status, 'pending');
     assert.equal(reopened.get(askNotice.id)?.appliedAt, undefined);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeSupervisorActions reports skippedReason and logs when openForge throws for unblock or block', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-decision-openforge-fail-'));
+  try {
+    let now = 1_700_000_000_000;
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    await saveState(home, 'acme__widget', emptyState(1));
+
+    const inbox = openSupervisorInbox(home, { now: () => now++ });
+    inbox.enqueue({ kind: 'block', issue: 70, slug: 'acme__widget', reason: 'Blocked' });
+    inbox.enqueue({ kind: 'ask', issue: 71, slug: 'acme__widget', reason: 'Question' });
+
+    const notes = [];
+    const resWithNote = await executeSupervisorActions(
+      [
+        { type: 'unblock', issue: 70, by: 'owner', reply: 'Proceed' },
+        { type: 'block', issue: 71, by: 'owner', reply: 'Hold' },
+      ],
+      {
+        home,
+        now: () => now++,
+        onNote: (line) => { notes.push(line); },
+        openForge: async () => {
+          throw new Error('gh auth token missing');
+        },
+      },
+    );
+
+    assert.equal(resWithNote.skippedActions?.length, 2);
+    assert.deepEqual(resWithNote.skippedActions?.map((a) => ({ type: a.type, issue: a.issue })), [
+      { type: 'unblock', issue: 70 },
+      { type: 'block', issue: 71 },
+    ]);
+    for (const entry of resWithNote.skippedActions ?? []) {
+      assert.match(entry.reason, /openForge failed \(gh auth token missing\)/);
+    }
+    assert.equal(notes.length, 2);
+    assert.match(notes[0], /unblock #70 skipped: openForge failed \(gh auth token missing\)/);
+    assert.match(notes[1], /block #71 skipped: openForge failed \(gh auth token missing\)/);
+
+    const resWithoutPending = await executeSupervisorActions(
+      [
+        { type: 'unblock', issue: 72, by: 'owner', reply: 'Proceed without notice' },
+        { type: 'block', issue: 73, by: 'owner', reply: 'Hold without notice' },
+      ],
+      {
+        home,
+        now: () => now++,
+        openForge: async () => {
+          throw new Error('network timeout');
+        },
+      },
+    );
+
+    assert.equal(resWithoutPending.skippedActions?.length, 2);
+    assert.deepEqual(resWithoutPending.skippedActions?.map((a) => ({ type: a.type, issue: a.issue })), [
+      { type: 'unblock', issue: 72 },
+      { type: 'block', issue: 73 },
+    ]);
+    const logContent = readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.match(logContent, /unblock #72 skipped: openForge failed \(network timeout\)/);
+    assert.match(logContent, /block #73 skipped: openForge failed \(network timeout\)/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
