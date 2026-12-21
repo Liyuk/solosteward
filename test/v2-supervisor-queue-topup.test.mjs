@@ -334,3 +334,140 @@ test('executeSupervisorActions deduplicates create against existing open issue b
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('executeSupervisorActions deduplicates split children against existing open issues by normalized title', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-split-dedup-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const issues = [
+      {
+        number: 10,
+        title: 'Parent Epic',
+        body: 'Large task to split',
+        labels: ['ss:go'],
+        state: 'open',
+      },
+      {
+        number: 42,
+        title: '  Fix: Handle Null Input  ',
+        body: 'Existing open child',
+        labels: ['ss:go'],
+        state: 'open',
+      },
+      {
+        number: 17,
+        title: 'Old closed child',
+        body: 'Already closed',
+        labels: [],
+        state: 'closed',
+      },
+    ];
+    const createdCalls = [];
+    const addedLabels = [];
+    const removedLabels = [];
+    const comments = [];
+    const notes = [];
+    let nextNumber = 100;
+    const forge = {
+      ...mockForge(issues),
+      async createIssue(input) {
+        const number = nextNumber++;
+        createdCalls.push({ number, ...input });
+        issues.push({ number, title: input.title, body: input.body, labels: input.labels, state: 'open' });
+        return { number };
+      },
+      async addLabels(issue, labels) {
+        addedLabels.push({ issue, labels });
+      },
+      async removeLabels(issue, labels) {
+        removedLabels.push({ issue, labels });
+      },
+      async comment(issue, body) {
+        comments.push({ issue, body });
+      },
+    };
+
+    // Partial skip: one duplicate open child (#42), one closed-title child (should create)
+    const partialResult = await executeSupervisorActions(
+      [
+        {
+          type: 'split',
+          issue: 10,
+          children: [
+            {
+              title: 'fix: handle null input',
+              body: 'Duplicate child from rotated supervisor session.',
+              files: ['runtime/a.ts'],
+              acceptance: 'Handles null.',
+            },
+            {
+              title: '  OLD CLOSED CHILD ',
+              body: 'Should be created because #17 is closed.',
+              files: ['runtime/b.ts'],
+              acceptance: 'Works.',
+            },
+          ],
+        },
+      ],
+      {
+        home,
+        openForge: async () => forge,
+        onNote: (line) => { notes.push(line); },
+      },
+    );
+
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0].title, '  OLD CLOSED CHILD ');
+    assert.deepEqual(addedLabels, [{ issue: 10, labels: ['ss:hold'] }]);
+    assert.deepEqual(removedLabels, [{ issue: 10, labels: ['ss:go'] }]);
+    assert.equal(comments.length, 1);
+    assert.equal(comments[0].issue, 10);
+    assert.match(comments[0].body, /#100/);
+    assert.equal(partialResult.skippedActions?.length, 1);
+    assert.equal(partialResult.skippedActions?.[0].type, 'split');
+    assert.equal(partialResult.skippedActions?.[0].issue, 10);
+    assert.match(partialResult.skippedActions?.[0].reason ?? '', /#42/);
+    assert.ok(notes.some((n) => n.includes('split #10') && n.includes('#42') && n.includes('skipped')));
+
+    // All-skipped case without onNote: logs to supervisor.log and does not hold/comment parent
+    createdCalls.length = 0;
+    addedLabels.length = 0;
+    removedLabels.length = 0;
+    comments.length = 0;
+    const allSkippedResult = await executeSupervisorActions(
+      [
+        {
+          type: 'split',
+          issue: 10,
+          children: [
+            {
+              title: 'FIX: HANDLE NULL INPUT',
+              body: 'Still open as #42.',
+              files: ['runtime/a.ts'],
+            },
+          ],
+        },
+      ],
+      {
+        home,
+        openForge: async () => forge,
+      },
+    );
+
+    assert.equal(createdCalls.length, 0);
+    assert.equal(addedLabels.length, 0);
+    assert.equal(removedLabels.length, 0);
+    assert.equal(comments.length, 0);
+    assert.equal(allSkippedResult.skippedActions?.length, 1);
+    assert.equal(allSkippedResult.skippedActions?.[0].type, 'split');
+    assert.equal(allSkippedResult.skippedActions?.[0].issue, 10);
+    assert.match(allSkippedResult.skippedActions?.[0].reason ?? '', /#42/);
+    const logContent = readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.match(logContent, /split #10 skipped 1 child issue:.*#42/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
