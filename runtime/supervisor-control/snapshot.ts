@@ -266,12 +266,13 @@ export async function collectSupervisorSnapshot(
           || hasLabel(issue.labels, 'wip')
           || hasLabel(issue.labels, 'blocked')
           || hasLabel(issue.labels, 'ask')
-          || hasLabel(issue.labels, 'requirement');
+          || hasLabel(issue.labels, 'requirement')
+          || hasLabel(issue.labels, 'hold')
+          || hasLabel(issue.labels, 'deferred')
+          || inbox.hasPending(issue.number, project.slug);
         if (!blockedFromClaim) {
           queuedRtGoCount += 1;
-          if (!inbox.hasPending(issue.number, project.slug)) {
-            claimable += 1;
-          }
+          claimable += 1;
         }
       } else if (!issue.labels.some((label) => PROMOTE_BLOCKED_LABELS.has(label))) {
         const dependencies = extractDependenciesSection(issue.body);
