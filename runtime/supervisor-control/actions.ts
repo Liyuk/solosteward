@@ -230,17 +230,35 @@ async function applySplit(
       lastForgeError = err;
       continue;
     }
-    const parent = (await forge.listIssues()).find((row) => row.number === action.issue && row.state === 'open');
+    const issues = await forge.listIssues();
+    const parent = issues.find((row) => row.number === action.issue && row.state === 'open');
     if (!parent) continue;
     if (parent.labels.some((label) => SPLIT_BLOCKED_LABELS.has(label))) return { created: 0 };
+    const openByTitle = new Map<string, number>();
+    for (const row of issues) {
+      if (row.state !== 'open') continue;
+      const normalizedTitle = row.title.trim().toLowerCase();
+      if (!openByTitle.has(normalizedTitle)) {
+        openByTitle.set(normalizedTitle, row.number);
+      }
+    }
     const created: number[] = [];
-    for (const child of action.children.slice(0, remainingCap)) {
+    const skipped: string[] = [];
+    for (const child of action.children) {
+      if (created.length >= remainingCap) break;
+      const normalizedTitle = child.title.trim().toLowerCase();
+      const existingNumber = openByTitle.get(normalizedTitle);
+      if (existingNumber !== undefined) {
+        skipped.push(`#${existingNumber} ("${oneLine(child.title, 80)}")`);
+        continue;
+      }
       const res = await forge.createIssue({
         title: child.title,
         body: childBody(parent.number, child),
         labels: ['ss:go'],
       });
       created.push(res.number);
+      openByTitle.set(normalizedTitle, res.number);
     }
     if (created.length) {
       if (!hasLabel(parent.labels, 'hold')) {
@@ -252,7 +270,12 @@ async function applySplit(
       }
       await forge.comment(parent.number, `Split into child issues: ${created.map((n) => `#${n}`).join(', ')}.`);
     }
-    return { created: created.length };
+    let skippedReason: string | undefined;
+    if (skipped.length) {
+      skippedReason = `split #${parent.number} skipped ${skipped.length} child issue${skipped.length === 1 ? '' : 's'}: open issue${skipped.length === 1 ? '' : 's'} already exist${skipped.length === 1 ? 's' : ''} with matching title (${skipped.join(', ')})`;
+      await recordPromoteSkip(home, skippedReason, input.onNote, input.supervisor);
+    }
+    return { created: created.length, ...(skippedReason ? { skippedReason } : {}) };
   }
   if (!openedAny) {
     const reason = await recordForgeOpenSkip(home, `split #${action.issue}`, lastForgeError, input);
