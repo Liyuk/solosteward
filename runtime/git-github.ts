@@ -166,7 +166,10 @@ export async function createGitClient(opts: GitGitHubOptions) {
       const base = await defaultBranch(opts);
       await git(['-C', worktree, 'fetch', 'origin', base], opts);
       try {
-        await git(['-C', worktree, 'merge', '--no-edit', `origin/${base}`], opts);
+        await git(
+          ['-c', 'user.email=solosteward@invalid', '-c', 'user.name=solosteward', '-C', worktree, 'merge', '--no-edit', `origin/${base}`],
+          opts,
+        );
       } catch {
         try { await git(['-C', worktree, 'merge', '--abort'], opts); } catch { /* no merge to abort */ }
         const head = (await git(['-C', worktree, 'rev-parse', 'HEAD'], opts)).trim();

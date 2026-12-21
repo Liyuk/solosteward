@@ -610,3 +610,75 @@ test('resetToDefaultHead passes --no-track when adding worktree and resetting br
   const gitConfig = readFileSync(join(workspace, '.git', 'config'), 'utf8');
   assert.equal(gitConfig.includes(`[branch "${branch}"]`), false);
 });
+
+function envWithoutGitIdentity(parentEnv, root) {
+  const env = {
+    ...parentEnv,
+    HOME: root,
+    XDG_CONFIG_HOME: join(root, 'xdg'),
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+  delete env.GIT_AUTHOR_NAME;
+  delete env.GIT_AUTHOR_EMAIL;
+  delete env.GIT_COMMITTER_NAME;
+  delete env.GIT_COMMITTER_EMAIL;
+  delete env.EMAIL;
+  return env;
+}
+
+test('updateFromDefault succeeds on non-fast-forward merge without global git identity', async (t) => {
+  const { workspace, gitLog, parentEnv, root } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  const isolatedEnv = envWithoutGitIdentity(parentEnv, root);
+  const gitClient = await createGitClient({ workspace, env: isolatedEnv });
+
+  const wt = await gitClient.ensureWorktree(1356, 'ss/1356');
+  writeFileSync(join(wt, 'lane.txt'), 'lane\n');
+  await gitClient.commitAll(wt, 'lane commit');
+
+  writeFileSync(join(workspace, 'main.txt'), 'main\n');
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'add', 'main.txt'], workspace);
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'commit', '-q', '-m', 'main commit'], workspace);
+  git(['push', '-q', 'origin', 'main'], workspace);
+
+  const res = await gitClient.updateFromDefault(wt);
+  assert.equal(res.status, 'clean');
+  assert.match(res.head, /^[0-9a-f]{40}$/);
+  assert.equal(res.head, await gitClient.head(wt));
+
+  const mergeCall = readLog(gitLog).find((args) => args.includes('merge') && args.includes('--no-edit'));
+  assert.ok(mergeCall);
+  assert.ok(mergeCall.includes('user.email=solosteward@invalid'));
+  assert.ok(mergeCall.includes('user.name=solosteward'));
+
+  const author = execFileSync(GIT, ['-C', wt, 'log', '-1', '--format=%an <%ae>'], { encoding: 'utf8', env: isolatedEnv }).trim();
+  assert.equal(author, 'solosteward <solosteward@invalid>');
+  assert.equal(readFileSync(join(wt, 'lane.txt'), 'utf8'), 'lane\n');
+  assert.equal(readFileSync(join(wt, 'main.txt'), 'utf8'), 'main\n');
+});
+
+test('updateFromDefault aborts and returns conflict on genuine merge conflict without global git identity', async (t) => {
+  const { workspace, parentEnv, root } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  writeFileSync(join(workspace, 'shared.txt'), 'base\n');
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'add', 'shared.txt'], workspace);
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'commit', '-q', '-m', 'base commit'], workspace);
+  git(['push', '-q', 'origin', 'main'], workspace);
+
+  const isolatedEnv = envWithoutGitIdentity(parentEnv, root);
+  const gitClient = await createGitClient({ workspace, env: isolatedEnv });
+
+  const wt = await gitClient.ensureWorktree(1357, 'ss/1357');
+  writeFileSync(join(wt, 'shared.txt'), 'lane\n');
+  const headBefore = await gitClient.commitAll(wt, 'lane conflict commit');
+
+  writeFileSync(join(workspace, 'shared.txt'), 'main\n');
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'add', 'shared.txt'], workspace);
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'commit', '-q', '-m', 'main conflict commit'], workspace);
+  git(['push', '-q', 'origin', 'main'], workspace);
+
+  const res = await gitClient.updateFromDefault(wt);
+  assert.equal(res.status, 'conflict');
+  assert.equal(res.head, headBefore);
+  assert.equal(execFileSync(GIT, ['-C', wt, 'status', '--porcelain'], { encoding: 'utf8', env: isolatedEnv }).trim(), '');
+});
