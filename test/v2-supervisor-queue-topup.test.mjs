@@ -700,3 +700,112 @@ test('executeSupervisorActions records skippedActions when remember or replace_m
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('executeSupervisorActions reports skippedReason and logs when split, promote, or close skips for blocked labels, open PR, or missing/closed issue', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-skip-reasons-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const issues = [
+      { number: 10, title: 'Blocked split parent', body: 'Body', labels: ['ss:deferred'], state: 'open' },
+      { number: 11, title: 'Closed split parent', body: 'Body', labels: [], state: 'closed' },
+      { number: 20, title: 'Blocked promote issue', body: 'Body', labels: ['ss:hold'], state: 'open' },
+      { number: 21, title: 'Open PR promote issue', body: 'Body', labels: [], state: 'open' },
+      { number: 22, title: 'Closed promote issue', body: 'Body', labels: [], state: 'closed' },
+    ];
+    const forge = {
+      ...mockForge(issues),
+      async findPull(branch) {
+        if (branch === 'ss/21') {
+          return { number: 77, branch: 'ss/21', headSha: 'deadbeef', merged: false, body: '' };
+        }
+        return null;
+      },
+    };
+
+    const actions = [
+      { type: 'split', issue: 10, children: [{ title: 'Child A', body: 'Work', files: ['a.ts'] }] },
+      { type: 'split', issue: 11, children: [{ title: 'Child B', body: 'Work', files: ['b.ts'] }] },
+      { type: 'split', issue: 12, children: [{ title: 'Child C', body: 'Work', files: ['c.ts'] }] },
+      { type: 'promote', issue: 20 },
+      { type: 'promote', issue: 21 },
+      { type: 'promote', issue: 22 },
+      { type: 'promote', issue: 23 },
+      { type: 'close', issue: 30, reason: 'no longer needed' },
+    ];
+
+    const notes = [];
+    const resWithNote = await executeSupervisorActions(actions, {
+      home,
+      openForge: async () => forge,
+      onNote: (line) => { notes.push(line); },
+    });
+
+    assert.equal(resWithNote.skippedActions?.length, 8);
+    assert.deepEqual(
+      resWithNote.skippedActions?.map((a) => ({ type: a.type, issue: a.issue })),
+      [
+        { type: 'split', issue: 10 },
+        { type: 'split', issue: 11 },
+        { type: 'split', issue: 12 },
+        { type: 'promote', issue: 20 },
+        { type: 'promote', issue: 21 },
+        { type: 'promote', issue: 22 },
+        { type: 'promote', issue: 23 },
+        { type: 'close', issue: 30 },
+      ],
+    );
+    assert.match(resWithNote.skippedActions?.[0].reason ?? '', /split #10 skipped: parent has blocked label ss:deferred/);
+    assert.match(resWithNote.skippedActions?.[1].reason ?? '', /split #11 skipped: parent issue is closed/);
+    assert.match(resWithNote.skippedActions?.[2].reason ?? '', /split #12 skipped: parent issue not found/);
+    assert.match(resWithNote.skippedActions?.[3].reason ?? '', /promote #20 skipped: blocked label ss:hold/);
+    assert.match(resWithNote.skippedActions?.[4].reason ?? '', /promote #21 skipped: open PR #77 already exists/);
+    assert.match(resWithNote.skippedActions?.[5].reason ?? '', /promote #22 skipped: issue is closed/);
+    assert.match(resWithNote.skippedActions?.[6].reason ?? '', /promote #23 skipped: issue not found/);
+    assert.match(resWithNote.skippedActions?.[7].reason ?? '', /close #30 skipped: issue not found/);
+
+    assert.equal(resWithNote.skippedPromotes?.length, 4);
+    assert.deepEqual(resWithNote.skippedPromotes?.map((p) => p.issue), [20, 21, 22, 23]);
+    assert.equal(resWithNote.skippedCloses?.length, 1);
+    assert.equal(resWithNote.skippedCloses?.[0].issue, 30);
+    assert.equal(notes.length, 8);
+
+    const formatted = formatChatResult({
+      sessionId: 'sess-skips',
+      resumed: false,
+      turnCount: 1,
+      text: 'Checked actions.',
+      actions,
+      pending: [],
+      wake: resWithNote,
+    });
+    assert.match(formatted, /^skipped split #10: split #10 skipped: parent has blocked label ss:deferred$/m);
+    assert.match(formatted, /^skipped split #11: split #11 skipped: parent issue is closed$/m);
+    assert.match(formatted, /^skipped split #12: split #12 skipped: parent issue not found$/m);
+    assert.match(formatted, /^skipped promote #20: promote #20 skipped: blocked label ss:hold$/m);
+    assert.match(formatted, /^skipped promote #21: promote #21 skipped: open PR #77 already exists$/m);
+    assert.match(formatted, /^skipped promote #22: promote #22 skipped: issue is closed$/m);
+    assert.match(formatted, /^skipped promote #23: promote #23 skipped: issue not found$/m);
+    assert.match(formatted, /^skipped close #30: close #30 skipped: issue not found$/m);
+    assert.doesNotMatch(formatted, /^applied /m);
+
+    // Without onNote, skips are written to supervisor.log
+    await executeSupervisorActions(actions, {
+      home,
+      openForge: async () => forge,
+    });
+    const logContent = readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.match(logContent, /split #10 skipped: parent has blocked label ss:deferred/);
+    assert.match(logContent, /split #11 skipped: parent issue is closed/);
+    assert.match(logContent, /split #12 skipped: parent issue not found/);
+    assert.match(logContent, /promote #20 skipped: blocked label ss:hold/);
+    assert.match(logContent, /promote #21 skipped: open PR #77 already exists/);
+    assert.match(logContent, /promote #22 skipped: issue is closed/);
+    assert.match(logContent, /promote #23 skipped: issue not found/);
+    assert.match(logContent, /close #30 skipped: issue not found/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
