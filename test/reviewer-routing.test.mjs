@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createModelRouter, routingFacts, validateRouting } from '../runtime/lib/routing.mjs';
+import { createModelRouter, routingFacts, validateRouting } from '../runtime/routing.ts';
 
 const ALLOWED = 'vendor/standard-7,vendor/developer-7,vendor/reviewer-7';
 const ESCALATION = { RT_DECIDER_MODEL: 'vendor/standard-7', RT_CROSSCHECK_MODEL: 'vendor/standard-7' };

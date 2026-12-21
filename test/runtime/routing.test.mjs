@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ROLES, RoutingError, activeWindow, createModelRouter, escalationAttemptBudget, formatRoutingFacts, loadRouting, resolveRole, routingFacts, validateRouting,
-} from '../../runtime/lib/routing.mjs';
+} from '../../runtime/routing.ts';
 
 
 const env = {

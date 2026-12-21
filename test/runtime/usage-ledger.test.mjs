@@ -3,7 +3,7 @@ import { mkdtemp, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { createLedger, issueTotals, loadUsageLedger, recordUsage, recordUsageRow, roleTotals, tokensSince } from '../../runtime/lib/usage-ledger.mjs';
+import { createLedger, issueTotals, loadUsageLedger, recordUsage, recordUsageRow, roleTotals, tokensSince } from '../../runtime/usage-ledger.ts';
 
 test('per-issue and per-role totals equal the sum of recorded rows', () => {
   const ledger = createLedger();

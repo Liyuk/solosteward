@@ -10,7 +10,7 @@
 export const SAFETY_FILE = /^(?:\.githooks\/|.*(?:^|\/)(?:pre-push|limits|policy)(?:\.|$)|bin\/gh$|runtime\/lib\/guard[^/]*|\.github\/workflows\/|scripts\/check\.mjs$|runtime\/goals\.json$)/i;
 
 /** De-duplicated, sorted safety-file paths from a list of changed paths. */
-export function safetyFiles(paths) {
+export function safetyFiles(paths: unknown): string[] {
   if (!Array.isArray(paths)) throw new TypeError('Changed file paths must be an array');
-  return [...new Set(paths.filter((path) => typeof path === 'string' && SAFETY_FILE.test(path)))].sort();
+  return [...new Set(paths.filter((path): path is string => typeof path === 'string' && SAFETY_FILE.test(path)))].sort();
 }

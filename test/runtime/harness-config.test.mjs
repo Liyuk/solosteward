@@ -4,8 +4,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadHarnessConfig, implementerLaunch, HARNESS_CONFIG } from '../../runtime/lib/harness.mjs';
-import { ROLES } from '../../runtime/lib/routing.mjs';
+import { loadHarnessConfig, implementerLaunch, HARNESS_CONFIG } from '../../runtime/harness-config.ts';
+import { ROLES } from '../../runtime/routing.ts';
 
 const withDir = (fn) => async () => {
   const dir = await mkdtemp(join(tmpdir(), 'rt303-harness-'));

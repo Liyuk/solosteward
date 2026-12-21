@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HARNESS_CONFIG, loadHarnessConfig, roleFamily, roleMode } from '../../runtime/lib/harness.mjs';
-import { ROLES } from '../../runtime/lib/routing.mjs';
+import { HARNESS_CONFIG, loadHarnessConfig, roleFamily, roleMode } from '../../runtime/harness-config.ts';
+import { ROLES } from '../../runtime/routing.ts';
 
 const withDir = (fn) => async () => {
   const dir = await mkdtemp(join(tmpdir(), 'rt-families-'));

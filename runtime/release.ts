@@ -2,18 +2,25 @@ import { lstat, realpath, rename, stat, symlink } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 
 export class ReleaseError extends Error {
-  constructor(message) {
+  code: string;
+
+  constructor(message: string) {
     super(message);
     this.name = 'ReleaseError';
     this.code = 'RT_RELEASE_FAILED';
   }
 }
 
-const fail = (reason) => { throw new ReleaseError(`${reason}; no work started`); };
+export interface ResolvedRelease {
+  sha: string;
+  path: string;
+}
+
+const fail = (reason: string): never => { throw new ReleaseError(`${reason}; no work started`); };
 const SHA = /^[0-9a-f]{7,40}$/;
 
 /** Resolve `<baseDir>/current` to `releases/<sha>`, failing closed. */
-export async function resolveCurrentRelease(baseDir) {
+export async function resolveCurrentRelease(baseDir: string): Promise<ResolvedRelease> {
   if (typeof baseDir !== 'string' || baseDir === '') throw new TypeError('baseDir must be a non-empty string');
   const base = resolve(baseDir);
   const current = join(base, 'current');
@@ -28,13 +35,13 @@ export async function resolveCurrentRelease(baseDir) {
 }
 
 /** Fail unless `<baseDir>/current` is absent or already a symlink. */
-export async function assertCurrentReplaceable(baseDir) {
+export async function assertCurrentReplaceable(baseDir: string): Promise<void> {
   const existing = await lstat(join(resolve(baseDir), 'current')).catch(() => null);
   if (existing && !existing.isSymbolicLink()) fail('current exists and is not a symlink');
 }
 
 /** Atomically point `<baseDir>/current` at `releases/<sha>` and validate it. */
-export async function replaceCurrentLink(baseDir, sha) {
+export async function replaceCurrentLink(baseDir: string, sha: string): Promise<ResolvedRelease> {
   const base = resolve(baseDir);
   await assertCurrentReplaceable(base);
   const current = join(base, 'current');

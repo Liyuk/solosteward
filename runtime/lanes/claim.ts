@@ -1,5 +1,5 @@
 import { createHarness, quotaDecision } from '../harness.ts';
-import { recordIntervention } from '../lib/interventions.mjs';
+import { recordIntervention } from '../interventions.ts';
 import { oneLine } from '../redact.ts';
 import { appendSchedLogEvent, resolveSupervisorForSlug, type LaneState, type ProjectState } from '../registry.ts';
 import { openSupervisorInbox, type SupervisorInbox } from '../supervisor-inbox.ts';

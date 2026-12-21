@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ASK_CATEGORIES, DECISIONS, IllegalTransitionError, decide, classifyPause, validPause, resumeFromPause, pickQueue,
-} from '../../runtime/lib/machine.mjs';
+} from '../../runtime/machine.ts';
 
 const ready = { decision: 'done', pr: 42, ciGreen: true, reviewAccepted: true };
 
@@ -93,6 +93,6 @@ test('pickQueue never returns rt:proposed items, with or without rt:approved', (
 });
 
 test('the machine exposes no merge action', async () => {
-  const mod = await import('../../runtime/lib/machine.mjs');
+  const mod = await import('../../runtime/machine.ts');
   assert.equal(Object.keys(mod).some((k) => /merge/i.test(k)), false);
 });

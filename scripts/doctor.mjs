@@ -5,10 +5,10 @@ import { parseArgs } from 'node:util';
 import { exists, harnessDirs, skillSource, skillVersion } from './install.mjs';
 import { isEntry } from './entry.mjs';
 import { askConsent, checkSkills, loadManifest, MANIFEST } from './skill-deps.mjs';
-import { CANDIDATES_FILE, HARNESS_CONFIG, HARNESSES, loadHarnessConfig, validateCandidates } from '../runtime/lib/harness.mjs';
-import { checkConfigFiles } from '../runtime/lib/init-config.mjs';
-import { loadRouting } from '../runtime/lib/routing.mjs';
-import { IN_REPO_DIR } from '../runtime/lib/project-paths.mjs';
+import { CANDIDATES_FILE, HARNESS_CONFIG, HARNESSES, loadHarnessConfig, validateCandidates } from '../runtime/harness-config.ts';
+import { checkConfigFiles } from '../runtime/init-config.ts';
+import { loadRouting } from '../runtime/routing.ts';
+import { IN_REPO_DIR } from '../runtime/project-paths.ts';
 
 export function classifyProbeResult(run, timeoutMs = 5000) {
   // A timed-out probe can still surface status 0 in sandboxes that report

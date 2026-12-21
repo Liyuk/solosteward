@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { exists } from './install.mjs';
-import { IN_REPO_DIR } from '../runtime/lib/project-paths.mjs';
+import { IN_REPO_DIR } from '../runtime/project-paths.ts';
 
 export const MANIFEST = resolve(import.meta.dirname, '..', 'practice', 'skills', 'manifest.json');
 export const PIN_FILE = '.rt-pin';
