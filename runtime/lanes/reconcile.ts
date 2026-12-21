@@ -19,6 +19,9 @@ export async function reconcile(rt: LaneRuntime, lane: LaneState): Promise<void>
   }
   if (pr) {
     lane.pr = pr.number;
+    if ((lane.stage === 'local-check' || lane.stage === 'pr') && lane.head && lane.head !== pr.headSha) {
+      return;
+    }
     lane.head = pr.headSha;
     const checks = await rt.forge.checks(pr.headSha);
     const phase = checksPhase(checks, rt.config.requiredChecks);
