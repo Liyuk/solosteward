@@ -319,6 +319,58 @@ export function matchingLabels(labels: readonly string[], names: readonly string
   return labels.filter((label) => wanted.has(label));
 }
 
+/** Auto-resolve pending block/ask notices for closed issues and mark them applied. */
+export function resolveClosedIssueNotices(input: {
+  inbox: SupervisorInbox;
+  issue?: number;
+  openIssues?: ReadonlySet<number>;
+  slug?: string;
+  matchUnspecifiedSlug?: boolean;
+  onlyUnspecifiedSlug?: boolean;
+  by?: string;
+  reply?: string;
+  now?: number;
+}): SupervisorNotice[] {
+  if (input.issue == null && !input.openIssues) return [];
+  const pending = input.inbox.list({
+    status: 'pending',
+    ...(input.issue != null ? { issue: input.issue } : {}),
+  });
+  const at = new Date(input.now ?? Date.now()).toISOString();
+  const by = input.by?.trim() || 'system';
+  const reply = input.reply ?? 'Issue closed';
+  const resolved: SupervisorNotice[] = [];
+
+  for (const entry of pending) {
+    if (entry.kind !== 'block' && entry.kind !== 'ask') continue;
+    if (input.onlyUnspecifiedSlug) {
+      if (entry.slug) continue;
+    } else if (input.slug) {
+      if (input.matchUnspecifiedSlug === false) {
+        if (entry.slug !== input.slug) continue;
+      } else if (!slugMatches(entry.slug, input.slug)) {
+        continue;
+      }
+    }
+    if (input.issue != null) {
+      if (entry.issue !== input.issue) continue;
+    } else if (input.openIssues?.has(entry.issue)) {
+      continue;
+    }
+    const next = input.inbox.reply(entry.id, {
+      by,
+      reply,
+      action: 'resume',
+      resolvedAt: at,
+    });
+    if (next) {
+      input.inbox.markApplied(next.id, at);
+      resolved.push(input.inbox.get(next.id) ?? next);
+    }
+  }
+  return resolved;
+}
+
 /** Apply resolved notices: clear mirrored labels and re-queue, or keep the block mirror. */
 export async function applyInboxResolutions(input: {
   inbox: SupervisorInbox;
