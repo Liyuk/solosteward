@@ -550,3 +550,63 @@ test('forge prepareRevertBranch uses solosteward author name and email', async (
   const author = execFileSync(GIT, ['-C', bare, 'log', '-1', '--format=%an <%ae>', headSha], { encoding: 'utf8' }).trim();
   assert.equal(author, 'solosteward <solosteward@invalid>');
 });
+
+test('ensureWorktree passes --no-track from remote refs and pushLaneBranch pushes without -u', async (t) => {
+  const { workspace, gitLog, bare, parentEnv } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  const gitClient = await createGitClient({ workspace, env: parentEnv });
+
+  // 1. New branch from origin/main
+  const wtNew = await gitClient.ensureWorktree(1327, 'ss/1327');
+  const addNew = readLog(gitLog).find((args) => args.includes('worktree') && args.includes('add') && args.includes('ss/1327'));
+  assert.ok(addNew);
+  assert.ok(addNew.includes('--no-track'), `expected --no-track in ${JSON.stringify(addNew)}`);
+  assert.ok(addNew.includes('origin/main'));
+
+  // Push new lane branch without -u
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', wtNew, 'commit', '-q', '--allow-empty', '-m', 'lane commit'], workspace);
+  await gitClient.pushLaneBranch('ss/1327', wtNew);
+  const pushNew = readLog(gitLog).find((args) => args.includes('push') && args.includes('HEAD:refs/heads/ss/1327'));
+  assert.ok(pushNew);
+  assert.equal(pushNew.includes('-u'), false, `expected no -u in ${JSON.stringify(pushNew)}`);
+  const remoteHead = execFileSync(GIT, ['-C', bare, 'rev-parse', 'refs/heads/ss/1327'], { encoding: 'utf8' }).trim();
+  const wtHead = execFileSync(GIT, ['-C', wtNew, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.equal(remoteHead, wtHead);
+
+  // 2. Existing remote branch origin/<branch>
+  git(['branch', 'ss/1328', 'main'], workspace);
+  git(['push', '-q', 'origin', 'ss/1328'], workspace);
+  git(['branch', '-D', 'ss/1328'], workspace);
+  git(['fetch', '-q', 'origin'], workspace);
+  const wtRemote = await gitClient.ensureWorktree(1328, 'ss/1328');
+  const addRemote = readLog(gitLog).find((args) => args.includes('worktree') && args.includes('add') && args.includes('ss/1328'));
+  assert.ok(addRemote);
+  assert.ok(addRemote.includes('--no-track'), `expected --no-track in ${JSON.stringify(addRemote)}`);
+  assert.ok(addRemote.includes('origin/ss/1328'));
+  assert.ok(existsSync(wtRemote));
+
+  // Neither branch should have upstream tracking config in .git/config
+  const gitConfig = readFileSync(join(workspace, '.git', 'config'), 'utf8');
+  assert.equal(gitConfig.includes('[branch "ss/1327"]'), false);
+  assert.equal(gitConfig.includes('[branch "ss/1328"]'), false);
+});
+
+test('resetToDefaultHead passes --no-track when adding worktree and resetting branch', async (t) => {
+  const { workspace, gitLog, parentEnv } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  const gitClient = await createGitClient({ workspace, env: parentEnv });
+  const branch = 'ss/1329';
+
+  const wt = await gitClient.resetToDefaultHead(1329, branch);
+  assert.ok(existsSync(wt));
+
+  const logs = readLog(gitLog);
+  const worktreeAdd = logs.find((args) => args.includes('worktree') && args.includes('add') && args.includes(branch));
+  assert.ok(worktreeAdd);
+  assert.ok(worktreeAdd.includes('--no-track'), `expected --no-track in ${JSON.stringify(worktreeAdd)}`);
+
+  const checkoutReset = logs.find((args) => args.includes('checkout') && args.includes('-B') && args.includes(branch));
+  assert.ok(checkoutReset);
+  assert.ok(checkoutReset.includes('--no-track'), `expected --no-track in ${JSON.stringify(checkoutReset)}`);
+
+  const gitConfig = readFileSync(join(workspace, '.git', 'config'), 'utf8');
+  assert.equal(gitConfig.includes(`[branch "${branch}"]`), false);
+});
