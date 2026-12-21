@@ -41,8 +41,8 @@ export interface SpawnHandle {
   on(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
   on(event: 'error', listener: (err: Error) => void): void;
   stdin?: { end(): void } | null;
-  stdout?: { on(event: 'data', listener: (chunk: Buffer) => void): void };
-  stderr?: { on(event: 'data', listener: (chunk: Buffer) => void): void };
+  stdout?: { on(event: 'data', listener: (chunk: Buffer) => void): void } | null;
+  stderr?: { on(event: 'data', listener: (chunk: Buffer) => void): void } | null;
   kill(signal?: NodeJS.Signals): void;
 }
 

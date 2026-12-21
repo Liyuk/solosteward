@@ -84,7 +84,7 @@ export type RunReceipt = {
   model: string | null;
   status: string;
   durationMs: number;
-  tokens: TokenUse | null;
+  tokens: Omit<TokenUse, 'step'> | null;
   headBefore: string | null;
   headAfter: string | null;
   checkExit: number | null;

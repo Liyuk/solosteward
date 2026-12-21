@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { stripHtmlComments } from './intake.ts';
 import { createHarness, quotaDecision, runWithPolicy, type HarnessAdapter, type HarnessOutcome } from './harness.ts';
-import type { ProjectConfig } from './project-config.ts';
+import type { LaneRoleName, ProjectConfig } from './project-config.ts';
 import { appendOutcomeEvent, appendRunReceipt, appendSchedLogEvent, appendVetoEvent, projectDir, resolveSupervisorForSlug, writePendingPin, type LaneState, type ProjectState, type RunReceipt } from './registry.ts';
 import { recordIntervention } from './lib/interventions.mjs';
 import { clipRedacted, diffHasSecret, failureSignature, failureSignatureLine, oneLine, redactDiff } from './redact.ts';
@@ -612,7 +612,7 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
       }
     }
   };
-  const effectiveModel = (role: keyof ProjectConfig['roles'], failedRounds: number): string => (
+  const effectiveModel = (role: LaneRoleName, failedRounds: number): string => (
     failedRounds >= 2 && config.escalationModel ? config.escalationModel : config.roles[role].model
   );
 
@@ -639,7 +639,7 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
 
   const makeHarness = deps.createHarness ?? createHarness;
   const harnesses = new Map<string, HarnessAdapter>();
-  const harnessFor = (role: keyof ProjectConfig['roles']) => {
+  const harnessFor = (role: LaneRoleName) => {
     const cached = harnesses.get(role);
     if (cached) return cached;
     const created = makeHarness({

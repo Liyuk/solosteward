@@ -41,6 +41,8 @@ type Line =
   | { type: 'row'; id: string; kind: string; body: Record<string, unknown>; at: number }
   | { type: 'applied'; id: string; at: number };
 
+export type InboxHandle = ReturnType<typeof openInbox>;
+
 export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {}) {
   const file = inboxPath(root, stateDir);
   const rows = new Map<string, StoredRow>();
