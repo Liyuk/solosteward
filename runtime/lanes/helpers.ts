@@ -1,0 +1,171 @@
+import type { HarnessOutcome } from '../harness.ts';
+import { stripHtmlComments } from '../intake.ts';
+import { oneLine } from '../redact.ts';
+import type { LaneState } from '../registry.ts';
+import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn } from '../types.ts';
+import type { IssueCard, LaneForge, LaneGit, PullCard } from './types.ts';
+
+export function prSignOff(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.RT_PR_SIGN_OFF ?? '').trim();
+}
+
+export function laneBranch(issue: number): string {
+  return `ss/${issue}`;
+}
+
+export function legacyLaneBranch(issue: number): string {
+  return `rt/${issue}`;
+}
+
+export function pullRequestBody(issue: number, env: NodeJS.ProcessEnv = process.env): string {
+  const signOff = prSignOff(env);
+  return signOff ? `Closes #${issue}\n\n${signOff}\n` : `Closes #${issue}\n`;
+}
+
+export function blockedNote(reason: string): string {
+  return `<!-- ss:note -->\n${oneLine(reason, 1200)}\n`;
+}
+
+export function displayStage(lane: LaneState): string {
+  if (lane.stage === 'fix') return `fix ${Math.max(1, lane.fixRound)}`;
+  return lane.stage;
+}
+
+export function isTestPath(path: string): boolean {
+  return /(^|\/)test\/.+\.(mjs|cjs|js|ts)$/.test(path) || /\.(test|spec)\.(mjs|cjs|js|ts|tsx)$/.test(path);
+}
+
+export function listedPaths(body: string): string[] {
+  const text = stripHtmlComments(body);
+  const found = new Set<string>();
+  const filesLine = text.match(/^Files:\s*(.+)$/im);
+  if (filesLine) {
+    for (const part of filesLine[1].split(/[\s,]+/)) {
+      const cleaned = part.replace(/^[`'"[]|[`'"\]]$/g, '');
+      if (cleaned.includes('/') || /\.[A-Za-z0-9]+$/.test(cleaned)) found.add(cleaned);
+    }
+  }
+  for (const match of text.matchAll(/(?:^|[\s`'])((?:[\w.-]+\/)+[\w.-]+\.[\w.-]+)/g)) found.add(match[1]);
+  return [...found];
+}
+
+export function isPullMergeable(pr: PullCard): boolean {
+  if (pr.mergeable != null && (pr.mergeable === false || pr.mergeable === 'CONFLICTING')) return false;
+  if (pr.mergeStateStatus != null) {
+    const status = pr.mergeStateStatus.toUpperCase();
+    if (status === 'DIRTY' || status === 'DRAFT' || status === 'UNSTABLE') return false;
+  }
+  return true;
+}
+
+export function hasLabel(issue: IssueCard, name: string): boolean {
+  return issue.labels.includes(name);
+}
+
+export function hasStateLabel(issue: IssueCard, tag: string): boolean {
+  return hasLabel(issue, `ss:${tag}`) || hasLabel(issue, `rt:${tag}`);
+}
+
+export async function findLanePull(forge: LaneForge, issue: number): Promise<PullCard | null> {
+  return (await forge.findPull(laneBranch(issue))) ?? (await forge.findPull(legacyLaneBranch(issue)));
+}
+
+export async function activeLaneBranch(forge: LaneForge, issue: number): Promise<string> {
+  const pr = await findLanePull(forge, issue);
+  return pr?.branch || laneBranch(issue);
+}
+
+export function byAge(a: IssueCard, b: IssueCard): number {
+  if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  return a.number - b.number;
+}
+
+export function promptFor(role: string, issue: IssueCard, extra: string): string {
+  const paths = listedPaths(issue.body);
+  const files = paths.length ? `Target files:\n${paths.map((p) => `- ${p}`).join('\n')}\n` : '';
+  return [
+    `Role: ${role}`,
+    `Issue #${issue.number}`,
+    issue.title,
+    stripHtmlComments(issue.body),
+    files,
+    extra,
+  ].filter(Boolean).join('\n\n');
+}
+
+export async function resumeContext(
+  git: LaneGit,
+  lane: LaneState,
+  worktree: string,
+  timeoutSec: number,
+): Promise<string> {
+  if (!lane.lastFailure && lane.failedRounds <= 0) return '';
+  let status: { dirty: string[]; stat: string };
+  try {
+    status = git.status ? await git.status(worktree) : { dirty: [], stat: '' };
+  } catch {
+    return '';
+  }
+  if (!status.dirty.length && !status.stat) return '';
+  const prevStatus = lane.lastFailure?.kind === 'timeout' ? `timeout after ${timeoutSec}s` : 'error';
+  const parts = [`Previous attempt status: ${prevStatus}`];
+  if (status.dirty.length) parts.push(`Uncommitted files:\n${status.dirty.join('\n')}`);
+  if (status.stat) parts.push(`Diff stat:\n${status.stat}`);
+  parts.push('Continue from the existing worktree changes. Do not start over.');
+  return parts.join('\n\n');
+}
+
+export function roleWrites(stage: string): boolean {
+  return stage === 'implement' || stage === 'fix';
+}
+
+export async function remember(lane: LaneState, stage: string, outcome: HarnessOutcome): Promise<void> {
+  lane.tokens.push({ step: stage, ...outcome.tokens });
+  if (roleWrites(stage)) lane.writerRunId = outcome.result.runId;
+  if (stage === 'review') lane.reviewRunId = outcome.result.runId;
+}
+
+export function failureCause(outcome: HarnessOutcome, timeoutSec: number): string {
+  const status = outcome.result.status;
+  if (status === 'timeout') return `last: timeout after ${timeoutSec}s`;
+  const detail = oneLine(outcome.result.evidence.join('; '), 160);
+  return detail ? `last: ${status}: ${detail}` : `last: ${status}`;
+}
+
+export type Collected = { code: number; stdout: string; stderr: string };
+
+export function runSpawn(
+  spawn: ProcessSpawn,
+  command: string,
+  args: string[],
+  cwd: string,
+  timeoutSec: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<Collected> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      resolve({ code, stdout, stderr });
+    };
+    let child: ReturnType<ProcessSpawn>;
+    try {
+      child = spawn(command, args, { cwd, env, stdio: CAPTURE_STDIO });
+      closeChildStdin(child);
+    } catch {
+      finish(1);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      finish(124);
+    }, Math.max(1, timeoutSec) * 1000);
+    child.stdout?.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.on('error', () => { clearTimeout(timer); finish(1); });
+    child.on('close', (code) => { clearTimeout(timer); finish(code ?? 1); });
+  });
+}
