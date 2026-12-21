@@ -85,12 +85,26 @@ export async function ciWait(rt: LaneRuntime, lane: LaneState): Promise<Step> {
             .map((check) => check.workflowRunId ?? check.runId)
             .filter((id): id is string => Boolean(id)),
         )];
+        let reran = 0;
         for (const id of rerunIds) {
-          try { await rt.forge.rerunWorkflowRun(id); } catch { /* stay in ci-wait */ }
+          try {
+            await rt.forge.rerunWorkflowRun(id);
+            reran += 1;
+          } catch { /* stay in ci-wait */ }
         }
-        lane.ciReruns = used + 1;
+        if (reran > 0) {
+          lane.ciReruns = used + 1;
+          lane.stage = 'ci-wait';
+          lane.lastLog = oneLine(`reran unassigned cancelled CI (${lane.ciReruns}/${MAX_CI_RERUNS}): ${names}`);
+          return 'pause';
+        }
+        lane.ciReruns = used;
         lane.stage = 'ci-wait';
-        lane.lastLog = oneLine(`reran unassigned cancelled CI (${lane.ciReruns}/${MAX_CI_RERUNS}): ${names}`);
+        lane.lastLog = oneLine(
+          rerunIds.length === 0
+            ? `waiting for unassigned cancelled CI (no rerun IDs, ${used}/${MAX_CI_RERUNS}): ${names}`
+            : `waiting for unassigned cancelled CI (rerun failed, ${used}/${MAX_CI_RERUNS}): ${names}`,
+        );
         return 'pause';
       }
       lane.stage = 'ci-wait';
@@ -265,7 +279,7 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
     }
     rt.recordFailure(lane, 'review', 'review-reject', outcome.result.evidence.join('\n') || 'review rejected');
     if (lane.fixRound >= rt.config.maxFixRounds) {
-      await rt.blockLane(lane, 'review rejected after 3 fixer rounds', 'decision');
+      await rt.blockLane(lane, `review rejected after ${rt.config.maxFixRounds} fixer rounds`, 'decision');
       return 'stop';
     }
     lane.fixRound += 1;

@@ -583,3 +583,200 @@ test('release() and block() clear all per-issue lane fields when freeing a lane'
   assertCleared(blockedLane);
   assert.equal(blockedLane.lastLog, 'too many failures');
 });
+
+test('reconcile preserves local-check and pr stages and local head when unpushed local head differs from open PR headSha', async () => {
+  const config = makeConfig();
+  config.maxFixRounds = 2;
+
+  for (const stage of ['local-check', 'pr']) {
+    for (const conclusion of ['failure', 'success']) {
+      const issue = { number: 1358, title: 'Unpushed fix', body: '', labels: ['ss:wip'], state: 'open' };
+      const pr = {
+        number: 1359,
+        branch: 'ss/1358',
+        headSha: 'sha-remote-stale',
+        merged: false,
+        body: '',
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'CLEAN',
+      };
+      let checksCalled = 0;
+      const rt = {
+        config,
+        forge: {
+          async listIssues() { return [issue]; },
+          async findPull(branch) { return branch === 'ss/1358' ? pr : null; },
+          async checks() {
+            checksCalled += 1;
+            return [{ name: 'ci', status: 'completed', conclusion, runId: 'ci-1' }];
+          },
+          async failedLog() { return 'unit test failed'; },
+        },
+        recordFailure() { throw new Error('unexpected recordFailure'); },
+        recordCheckFailure() { throw new Error('unexpected recordCheckFailure'); },
+        sameFailureReason() { throw new Error('unexpected sameFailureReason'); },
+        async blockLane() { throw new Error('unexpected blockLane'); },
+      };
+
+      const lane = {
+        id: 0,
+        issue: 1358,
+        title: 'Unpushed fix',
+        stage,
+        pr: null,
+        head: 'sha-local-unpushed',
+        fixRound: 1,
+        failedRounds: 0,
+      };
+
+      await reconcile(rt, lane);
+      assert.equal(lane.stage, stage);
+      assert.equal(lane.head, 'sha-local-unpushed');
+      assert.equal(lane.pr, 1359);
+      assert.equal(lane.fixRound, 1);
+      assert.equal(checksCalled, 0);
+    }
+  }
+});
+
+test('reconcile still evaluates CI normally when lane.head matches pr.headSha and still releases closed/merged PRs', async () => {
+  const config = makeConfig();
+  config.maxFixRounds = 2;
+
+  // 1. Pushed commit (lane.head === pr.headSha) in 'pr' stage with green CI -> 'review'
+  {
+    const issue = { number: 1358, title: 'Pushed green', body: '', labels: ['ss:wip'], state: 'open' };
+    const pr = {
+      number: 1359,
+      branch: 'ss/1358',
+      headSha: 'sha-pushed',
+      merged: false,
+      body: '',
+      mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN',
+    };
+    let checksCalled = 0;
+    const rt = {
+      config,
+      forge: {
+        async listIssues() { return [issue]; },
+        async findPull(branch) { return branch === 'ss/1358' ? pr : null; },
+        async checks() {
+          checksCalled += 1;
+          return [{ name: 'ci', status: 'completed', conclusion: 'success', runId: 'ci-1' }];
+        },
+      },
+    };
+    const lane = {
+      id: 0,
+      issue: 1358,
+      title: 'Pushed green',
+      stage: 'pr',
+      pr: 1359,
+      head: 'sha-pushed',
+      fixRound: 1,
+      failedRounds: 0,
+    };
+    await reconcile(rt, lane);
+    assert.equal(checksCalled, 1);
+    assert.equal(lane.stage, 'review');
+    assert.equal(lane.head, 'sha-pushed');
+  }
+
+  // 2. Pushed commit (lane.head === pr.headSha) in 'local-check' stage with red CI -> 'fix'
+  {
+    const issue = { number: 1358, title: 'Pushed red', body: '', labels: ['ss:wip'], state: 'open' };
+    const pr = {
+      number: 1359,
+      branch: 'ss/1358',
+      headSha: 'sha-pushed',
+      merged: false,
+      body: '',
+      mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN',
+    };
+    let checksCalled = 0;
+    const rt = {
+      config,
+      forge: {
+        async listIssues() { return [issue]; },
+        async findPull(branch) { return branch === 'ss/1358' ? pr : null; },
+        async checks() {
+          checksCalled += 1;
+          return [{ name: 'ci', status: 'completed', conclusion: 'failure', runId: 'ci-1' }];
+        },
+        async failedLog() { return 'test failed'; },
+      },
+      recordCheckFailure() { return { sig: 'sig-1', repeated: false }; },
+      sameFailureReason(fixRound, sig) { return `same ${fixRound} ${sig}`; },
+      async blockLane() { throw new Error('unexpected blockLane'); },
+    };
+    const lane = {
+      id: 0,
+      issue: 1358,
+      title: 'Pushed red',
+      stage: 'local-check',
+      pr: 1359,
+      head: 'sha-pushed',
+      fixRound: 0,
+      failedRounds: 0,
+    };
+    await reconcile(rt, lane);
+    assert.equal(checksCalled, 1);
+    assert.equal(lane.stage, 'fix');
+    assert.equal(lane.fixRound, 1);
+    assert.equal(lane.head, 'sha-pushed');
+  }
+
+  // 3. Merged PR still releases lane even when stage is local-check and head differs
+  {
+    const issue = { number: 1358, title: 'Merged PR', body: '', labels: ['ss:wip'], state: 'open' };
+    const pr = {
+      number: 1359,
+      branch: 'ss/1358',
+      headSha: 'sha-remote',
+      merged: true,
+      body: '',
+      mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN',
+    };
+    const rt = {
+      config,
+      forge: {
+        async listIssues() { return [issue]; },
+        async findPull(branch) { return branch === 'ss/1358' ? pr : null; },
+        async addLabels() {},
+        async removeLabels() {},
+      },
+    };
+    const lane = emptyState(1).lanes[0];
+    lane.issue = 1358;
+    lane.title = 'Merged PR';
+    lane.stage = 'local-check';
+    lane.head = 'sha-local';
+    await reconcile(rt, lane);
+    assert.equal(lane.issue, null);
+    assert.equal(lane.stage, 'idle');
+  }
+
+  // 4. Closed issue still releases lane even when stage is pr and head differs
+  {
+    const issue = { number: 1358, title: 'Closed issue', body: '', labels: ['ss:wip'], state: 'closed' };
+    const rt = {
+      config,
+      forge: {
+        async listIssues() { return [issue]; },
+        async addLabels() {},
+        async removeLabels() {},
+      },
+    };
+    const lane = emptyState(1).lanes[0];
+    lane.issue = 1358;
+    lane.title = 'Closed issue';
+    lane.stage = 'pr';
+    lane.head = 'sha-local';
+    await reconcile(rt, lane);
+    assert.equal(lane.issue, null);
+    assert.equal(lane.stage, 'idle');
+  }
+});
