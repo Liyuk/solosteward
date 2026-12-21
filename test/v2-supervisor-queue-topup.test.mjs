@@ -9,6 +9,7 @@ import { addProject, emptyState, saveState } from '../runtime/registry.ts';
 import {
   collectSupervisorSnapshot,
   deliverSupervisorWake,
+  executeSupervisorActions,
   formatQueueStatus,
   loadSupervisorRolePrompt,
 } from '../runtime/supervisor-control.ts';
@@ -200,4 +201,76 @@ test('supervisor-session.md lists directive format and action types', async () =
   assert.match(prompt, /"type":"split"/);
   assert.match(prompt, /"type":"create"/);
   assert.match(prompt, /"type":"promote"/);
+});
+
+test('executeSupervisorActions deduplicates create against existing open issue by normalized title', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-create-dedup-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const issues = [
+      {
+        number: 42,
+        title: '  Fix: Handle Null Input  ',
+        body: 'Existing open issue',
+        labels: ['ss:go'],
+        state: 'open',
+      },
+      {
+        number: 17,
+        title: 'Old closed task',
+        body: 'Already closed',
+        labels: [],
+        state: 'closed',
+      },
+    ];
+    const createdCalls = [];
+    const notes = [];
+    let nextNumber = 100;
+    const forge = {
+      ...mockForge(issues),
+      async createIssue(input) {
+        const number = nextNumber++;
+        createdCalls.push({ number, ...input });
+        issues.push({ number, title: input.title, body: input.body, labels: input.labels, state: 'open' });
+        return { number };
+      },
+    };
+
+    const result = await executeSupervisorActions(
+      [
+        {
+          type: 'create',
+          title: 'fix: handle null input',
+          body: 'Duplicate create from rotated supervisor session.',
+          files: ['runtime/a.ts'],
+          acceptance: 'Handles null.',
+        },
+        {
+          type: 'create',
+          title: '  OLD CLOSED TASK ',
+          body: 'Should be created because #17 is closed.',
+          files: ['runtime/b.ts'],
+          acceptance: 'Works.',
+        },
+      ],
+      {
+        home,
+        openForge: async () => forge,
+        onNote: (line) => { notes.push(line); },
+      },
+    );
+
+    assert.equal(createdCalls.length, 1);
+    assert.equal(createdCalls[0].title, '  OLD CLOSED TASK ');
+    assert.equal(result.skippedActions?.length, 1);
+    assert.equal(result.skippedActions?.[0].type, 'create');
+    assert.match(result.skippedActions?.[0].reason ?? '', /#42/);
+    assert.ok(notes.some((n) => n.includes('#42') && n.includes('skipped')));
+    assert.ok(notes.some((n) => n.includes('created #100')));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
