@@ -42,6 +42,7 @@
     "roundtable": "bin/roundtable.ts"
   },
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "check": "node scripts/check.mjs",
     "test": "node scripts/run-tests.mjs",
     "check:leaks": "node scripts/check-leaks.mjs",
@@ -51,5 +52,9 @@
     "build:site": "node scripts/build-site.mjs",
     "validate:site": "node scripts/validate-site.mjs",
     "preview:site": "node scripts/preview-site.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.1.2"
   }
 }

@@ -22,6 +22,7 @@ jobs:
       - name: Verify macOS has no /proc
         if: runner.os == 'macOS'
         run: test ! -e /proc
+      - run: npm run typecheck
       - run: npm test
       # Every code path and issue named in docs/architecture.md must exist. Uses only the job's own read-only GITHUB_TOKEN.
       - name: Check architecture references

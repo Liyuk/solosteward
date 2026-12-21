@@ -60,9 +60,8 @@ test('the checked-in site equals a fresh build from v2.md and autonomy-benchmark
 test('package.json has the build:site script and no runtime dependencies', () => {
   const pkg = JSON.parse(read(join(root, 'package.json')));
   assert.equal(pkg.scripts['build:site'], 'node scripts/build-site.mjs');
-  assert.deepEqual(Object.keys(pkg.scripts).sort(), ['build:site', 'check', 'check:architecture-refs', 'check:leaks', 'doctor', 'preview:site', 'setup', 'test', 'validate:site']);
+  assert.deepEqual(Object.keys(pkg.scripts).sort(), ['build:site', 'check', 'check:architecture-refs', 'check:leaks', 'doctor', 'preview:site', 'setup', 'test', 'typecheck', 'validate:site']);
   assert.equal(pkg.dependencies, undefined);
-  assert.equal(pkg.devDependencies, undefined);
 });
 
 test('all local links, assets and anchors resolve; ids are unique', () => {
