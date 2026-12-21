@@ -13,6 +13,7 @@ import {
   legacyLaneBranch,
   runLaneCycle,
 } from '../runtime/lanes.ts';
+import { adoptOrphans, block, claimFree, release } from '../runtime/lanes/claim.ts';
 import { reconcile } from '../runtime/lanes/reconcile.ts';
 import { defaultProjectConfig } from '../runtime/project-config.ts';
 import { emptyState } from '../runtime/registry.ts';
@@ -478,4 +479,107 @@ test('reconcile increments fixRound and sets failedRounds when transitioning red
   assert.equal(lane.stage, 'fix');
   assert.equal(lane.fixRound, 2);
   assert.equal(lane.failedRounds, 1);
+});
+
+test('claimFree and adoptOrphans skip issues with ss:hold, rt:hold, ss:deferred, or rt:deferred even when ss:go is present', async () => {
+  const heldSs = { number: 1401, title: 'ss hold', body: '', labels: ['ss:go', 'ss:hold'], state: 'open' };
+  const heldRt = { number: 1402, title: 'rt hold', body: '', labels: ['ss:go', 'rt:hold'], state: 'open' };
+  const deferredSs = { number: 1403, title: 'ss deferred', body: '', labels: ['ss:go', 'ss:deferred'], state: 'open' };
+  const deferredRt = { number: 1404, title: 'rt deferred', body: '', labels: ['ss:go', 'rt:deferred'], state: 'open' };
+  const eligibleClaim = { number: 1405, title: 'eligible claim', body: '', labels: ['ss:go'], state: 'open' };
+
+  const heldOrphanSs = { number: 1406, title: 'orphan ss hold', body: '', labels: ['ss:go', 'ss:wip', 'ss:hold'], state: 'open' };
+  const heldOrphanRt = { number: 1407, title: 'orphan rt hold', body: '', labels: ['ss:go', 'ss:wip', 'rt:hold'], state: 'open' };
+  const deferredOrphanSs = { number: 1408, title: 'orphan ss deferred', body: '', labels: ['ss:go', 'ss:wip', 'ss:deferred'], state: 'open' };
+  const deferredOrphanRt = { number: 1409, title: 'orphan rt deferred', body: '', labels: ['ss:go', 'ss:wip', 'rt:deferred'], state: 'open' };
+  const eligibleOrphan = { number: 1410, title: 'eligible orphan', body: '', labels: ['ss:go', 'ss:wip'], state: 'open' };
+
+  const added = [];
+  const forge = {
+    async addLabels(num, labels) { added.push({ num, labels }); },
+  };
+
+  const adoptState = emptyState(5);
+  await adoptOrphans(
+    forge,
+    adoptState,
+    [heldOrphanSs, heldOrphanRt, deferredOrphanSs, deferredOrphanRt, eligibleOrphan],
+    '2026-01-01T00:00:00.000Z',
+  );
+  assert.equal(adoptState.lanes[0].issue, 1410);
+  assert.deepEqual(adoptState.lanes.slice(1).map((l) => l.issue), [null, null, null, null]);
+
+  const claimState = emptyState(5);
+  await claimFree(
+    forge,
+    claimState,
+    [heldSs, heldRt, deferredSs, deferredRt, eligibleClaim],
+    '2026-01-01T00:00:00.000Z',
+    () => {},
+  );
+  assert.equal(claimState.lanes[0].issue, 1405);
+  assert.deepEqual(claimState.lanes.slice(1).map((l) => l.issue), [null, null, null, null]);
+  assert.deepEqual(added, [{ num: 1405, labels: ['ss:wip'] }]);
+});
+
+test('release() and block() clear all per-issue lane fields when freeing a lane', async () => {
+  const populateLane = (lane, issue) => {
+    lane.issue = issue;
+    lane.title = `Issue ${issue}`;
+    lane.stage = 'review';
+    lane.fixRound = 2;
+    lane.failedRounds = 1;
+    lane.startedAt = '2026-01-01T00:00:00.000Z';
+    lane.lastLog = 'previous log';
+    lane.alive = true;
+    lane.pr = 900 + issue;
+    lane.head = 'abc123';
+    lane.reviewedHead = 'abc123';
+    lane.writerRunId = 'writer-1';
+    lane.reviewRunId = 'review-1';
+    lane.tokens = [{ step: 'implement', input: 10, output: 5, thinking: 0, cacheRead: 0, total: 15 }];
+    lane.ciReruns = 2;
+    lane.ciRerunHead = 'abc123';
+    lane.lastFailure = { stage: 'ci', kind: 'test', excerpt: 'fail', head: 'abc123', at: '2026-01-01T00:00:00.000Z' };
+    lane.failureSigs = ['sig-1'];
+    lane.lastLocalCheck = { command: 'npm test', exit: 1, head: 'abc123' };
+  };
+
+  const assertCleared = (lane) => {
+    assert.equal(lane.issue, null);
+    assert.equal(lane.title, '');
+    assert.equal(lane.stage, 'idle');
+    assert.equal(lane.fixRound, 0);
+    assert.equal(lane.failedRounds, 0);
+    assert.equal(lane.startedAt, null);
+    assert.equal(lane.alive, false);
+    assert.equal(lane.pr, null);
+    assert.equal(lane.head, null);
+    assert.equal(lane.reviewedHead, null);
+    assert.equal(lane.writerRunId, null);
+    assert.equal(lane.reviewRunId, null);
+    assert.deepEqual(lane.tokens, []);
+    assert.equal(lane.ciReruns, 0);
+    assert.equal(lane.ciRerunHead, null);
+    assert.equal('lastFailure' in lane, false);
+    assert.equal('failureSigs' in lane, false);
+    assert.equal('lastLocalCheck' in lane, false);
+  };
+
+  const forge = {
+    async addLabels() {},
+    async removeLabels() {},
+    async comment() {},
+  };
+
+  const releasedLane = emptyState(1).lanes[0];
+  populateLane(releasedLane, 501);
+  await release(forge, releasedLane);
+  assertCleared(releasedLane);
+
+  const blockedLane = emptyState(1).lanes[0];
+  populateLane(blockedLane, 502);
+  await block(forge, blockedLane, 'too many failures');
+  assertCleared(blockedLane);
+  assert.equal(blockedLane.lastLog, 'too many failures');
 });

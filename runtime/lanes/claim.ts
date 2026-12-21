@@ -28,22 +28,33 @@ export function assign(lane: LaneState, issue: IssueCard, now: string): void {
   delete lane.lastLocalCheck;
 }
 
-export async function release(forge: LaneForge, lane: LaneState): Promise<void> {
-  if (lane.issue != null) {
-    try { await forge.removeLabels(lane.issue, ['ss:wip']); } catch { /* already gone */ }
-    try { await forge.removeLabels(lane.issue, ['rt:wip']); } catch { /* legacy cleanup */ }
-  }
+function resetLane(lane: LaneState): void {
   lane.issue = null;
   lane.title = '';
   lane.stage = 'idle';
+  lane.fixRound = 0;
+  lane.failedRounds = 0;
+  lane.startedAt = null;
+  lane.alive = false;
   lane.pr = null;
   lane.head = null;
-  lane.alive = false;
+  lane.reviewedHead = null;
+  lane.writerRunId = null;
+  lane.reviewRunId = null;
+  lane.tokens = [];
   lane.ciReruns = 0;
   lane.ciRerunHead = null;
   delete lane.lastFailure;
   delete lane.failureSigs;
   delete lane.lastLocalCheck;
+}
+
+export async function release(forge: LaneForge, lane: LaneState): Promise<void> {
+  if (lane.issue != null) {
+    try { await forge.removeLabels(lane.issue, ['ss:wip']); } catch { /* already gone */ }
+    try { await forge.removeLabels(lane.issue, ['rt:wip']); } catch { /* legacy cleanup */ }
+  }
+  resetLane(lane);
 }
 
 export async function block(
@@ -90,14 +101,7 @@ export async function block(
       });
     }
   }
-  lane.issue = null;
-  lane.title = '';
-  lane.stage = 'idle';
-  lane.alive = false;
-  lane.pr = null;
-  delete lane.lastFailure;
-  delete lane.failureSigs;
-  delete lane.lastLocalCheck;
+  resetLane(lane);
 }
 
 export async function resolveCycleInbox(
@@ -164,7 +168,14 @@ export async function adoptOrphans(
   const held = new Set(state.lanes.map((lane) => lane.issue).filter((issue): issue is number => issue != null));
   for (const issue of issues) {
     if (!hasStateLabel(issue, 'wip') || !hasStateLabel(issue, 'go')) continue;
-    if (hasStateLabel(issue, 'blocked') || hasStateLabel(issue, 'ask') || hasStateLabel(issue, 'requirement') || inbox?.hasPending(issue.number, slug)) continue;
+    if (
+      hasStateLabel(issue, 'blocked')
+      || hasStateLabel(issue, 'ask')
+      || hasStateLabel(issue, 'requirement')
+      || hasStateLabel(issue, 'hold')
+      || hasStateLabel(issue, 'deferred')
+      || inbox?.hasPending(issue.number, slug)
+    ) continue;
     if (held.has(issue.number)) continue;
     const free = state.lanes.find((lane) => lane.issue == null);
     if (!free) return;
@@ -188,7 +199,14 @@ export async function claimFree(
   const held = new Set(state.lanes.map((lane) => lane.issue).filter((issue): issue is number => issue != null));
   for (const issue of issues) {
     if (!hasStateLabel(issue, 'go')) continue;
-    if (hasStateLabel(issue, 'blocked') || hasStateLabel(issue, 'ask') || hasStateLabel(issue, 'requirement') || inbox?.hasPending(issue.number, slug)) continue;
+    if (
+      hasStateLabel(issue, 'blocked')
+      || hasStateLabel(issue, 'ask')
+      || hasStateLabel(issue, 'requirement')
+      || hasStateLabel(issue, 'hold')
+      || hasStateLabel(issue, 'deferred')
+      || inbox?.hasPending(issue.number, slug)
+    ) continue;
     if (held.has(issue.number)) continue;
     if (hasStateLabel(issue, 'wip')) continue;
     const slot = state.lanes.findIndex((lane) => lane.issue == null);
