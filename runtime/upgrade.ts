@@ -23,8 +23,8 @@ export function upgradeJournalId(sha: string): string {
   return `upgrade:${sha}`;
 }
 
-export function rollbackJournalId(restoredSha: string): string {
-  return `upgrade:rollback:${restoredSha}`;
+export function rollbackJournalId(restoredSha: string, failedSha?: string): string {
+  return failedSha ? `upgrade:rollback:${failedSha}->${restoredSha}` : `upgrade:rollback:${restoredSha}`;
 }
 
 export function releasesRootForEntry(entryPath: string): string {
@@ -401,7 +401,7 @@ export async function runPinRollback(deps: RollbackDeps): Promise<boolean> {
   if (!previous) return false;
 
   const inbox = deps.inbox ?? openInbox(deps.workspace);
-  const journalId = rollbackJournalId(previous);
+  const journalId = rollbackJournalId(previous, deps.failedSha);
   if (inbox.applied(journalId)) return false;
 
   await runJournalStep(inbox, { id: journalId, kind: 'upgrade_rollback', body: { previous, failedSha: deps.failedSha } }, async () => {
