@@ -395,7 +395,12 @@ export async function applyInboxResolutions(input: {
 
   for (const entry of pendingApply) {
     const issue = issues.find((row) => row.number === entry.issue);
-    if (!issue) continue;
+    if (!issue) {
+      if (!input.slug || entry.slug === input.slug) {
+        input.inbox.markApplied(entry.id, appliedAt);
+      }
+      continue;
+    }
     if (issue.state !== 'open') {
       input.inbox.markApplied(entry.id, appliedAt);
       continue;

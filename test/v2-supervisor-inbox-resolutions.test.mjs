@@ -493,3 +493,53 @@ test('applyInboxResolutions skips resolved kind=message entries', async () => {
   assert.equal(inbox.get(msgNotice.id)?.appliedAt, undefined);
   assert.ok(inbox.get(askNotice.id)?.appliedAt);
 });
+
+test('applyInboxResolutions marks resolved block/ask notices applied when issue is absent and slug matches', async () => {
+  let now = 1_700_000_000_000;
+  const inbox = createInMemorySupervisorInbox({ now: () => now++ });
+  const blockNotice = inbox.enqueue({ kind: 'block', issue: 200, slug: 'acme__widget', reason: 'Blocked' });
+  inbox.reply(blockNotice.id, { by: 'owner', reply: 'Resume', action: 'resume' });
+  const askNotice = inbox.enqueue({ kind: 'ask', issue: 201, slug: 'acme__widget', reason: 'Need input' });
+  inbox.reply(askNotice.id, { by: 'owner', reply: 'Block', action: 'block' });
+
+  // Simulate GitHub `gh issue list --state open`: closed issues #200 and #201 are absent
+  const mock = mockForge([
+    { number: 202, title: 'Other open issue', state: 'open', labels: ['ss:go'], body: '' },
+  ]);
+
+  const result = await applyInboxResolutions({ inbox, forge: mock.forge, slug: 'acme__widget', now });
+  assert.deepEqual(result, { resumed: [], blocked: [] });
+  assert.deepEqual(mock.removed, []);
+  assert.deepEqual(mock.added, []);
+  assert.deepEqual(mock.comments, []);
+  assert.ok(inbox.get(blockNotice.id)?.appliedAt);
+  assert.ok(inbox.get(askNotice.id)?.appliedAt);
+  assert.deepEqual(inbox.list({ status: 'resolved', unappliedOnly: true }), []);
+});
+
+test('applyInboxResolutions preserves unscoped absent notices when input.slug is set, and marks them applied when input.slug is undefined', async () => {
+  let now = 1_700_000_000_000;
+  const inbox = createInMemorySupervisorInbox({ now: () => now++ });
+  const unscopedBlock = inbox.enqueue({ kind: 'block', issue: 210, reason: 'Legacy unscoped block' });
+  inbox.reply(unscopedBlock.id, { by: 'owner', reply: 'Resume', action: 'resume' });
+  const unscopedAsk = inbox.enqueue({ kind: 'ask', issue: 211, reason: 'Legacy unscoped ask' });
+  inbox.reply(unscopedAsk.id, { by: 'owner', reply: 'Block', action: 'block' });
+
+  const mock = mockForge([]);
+
+  // Scoped call must not prematurely consume unscoped notices when issues are absent
+  const scopedResult = await applyInboxResolutions({ inbox, forge: mock.forge, slug: 'acme__widget', now });
+  assert.deepEqual(scopedResult, { resumed: [], blocked: [] });
+  assert.equal(inbox.get(unscopedBlock.id)?.appliedAt, undefined);
+  assert.equal(inbox.get(unscopedAsk.id)?.appliedAt, undefined);
+
+  // Unscoped call marks them applied when issues are absent
+  const unscopedResult = await applyInboxResolutions({ inbox, forge: mock.forge, now });
+  assert.deepEqual(unscopedResult, { resumed: [], blocked: [] });
+  assert.deepEqual(mock.removed, []);
+  assert.deepEqual(mock.added, []);
+  assert.deepEqual(mock.comments, []);
+  assert.ok(inbox.get(unscopedBlock.id)?.appliedAt);
+  assert.ok(inbox.get(unscopedAsk.id)?.appliedAt);
+  assert.deepEqual(inbox.list({ status: 'resolved', unappliedOnly: true }), []);
+});
