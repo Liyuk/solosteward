@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { RoleName, Settings } from './pipeline.ts';
 import { createAdapter, ROLE_RESULT_CONTRACT, roleResultSchema, validateRoleResult } from './pipeline.ts';
-import type { NativeRunner, ProcessSpawn, RoleResult } from './types.ts';
+import { CAPTURE_STDIO, closeChildStdin, type NativeRunner, type ProcessSpawn, type ProcessSpawnOptions, type RoleResult } from './types.ts';
 import type { RoleConfig } from './project-config.ts';
 import { clipRedacted } from './redact.ts';
 
@@ -349,7 +349,7 @@ export function splitCommand(template: string, vars: Record<string, string>): st
 
 export type Collected = { code: number; stdout: string; stderr: string };
 
-export function collect(spawn: ProcessSpawn, command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }, timeoutSec: number): Promise<Collected> {
+export function collect(spawn: ProcessSpawn, command: string, args: string[], options: ProcessSpawnOptions, timeoutSec: number): Promise<Collected> {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -361,7 +361,8 @@ export function collect(spawn: ProcessSpawn, command: string, args: string[], op
     };
     let child: ReturnType<ProcessSpawn>;
     try {
-      child = spawn(command, args, options);
+      child = spawn(command, args, { ...options, stdio: options.stdio ?? CAPTURE_STDIO });
+      closeChildStdin(child);
     } catch (err) {
       stderr = err instanceof Error ? err.message : String(err);
       finish(1);

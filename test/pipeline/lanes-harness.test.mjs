@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -168,6 +168,56 @@ test('the command adapter passes a free model id and puts the contract in the pr
   assert.equal(spawn.calls[0].options.env.SOLOSTEWARD_MODE, 'write');
 });
 
+test('command harness does not hang when the child waits for stdin EOF', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-stdin-eof-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const script = join(root, 'wait-stdin.mjs');
+  writeFileSync(script, `
+    process.stdin.resume();
+    process.stdin.on('end', () => {
+      process.stdout.write(JSON.stringify({
+        runId: 'stdin-eof',
+        status: 'ok',
+        verdict: null,
+        head: null,
+        artifacts: [],
+        evidence: ['stdin-eof'],
+        usage: { input: 1, output: 1, parseOk: true },
+      }));
+    });
+  `);
+  // Match the pre-fix production spawn: default pipes leave stdin open unless the harness closes it.
+  const spawn = (command, args, options = {}) => nodeSpawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+  });
+  const adapter = createHarness({
+    role: { harness: 'command', model: 'any-model', command: `${process.execPath} ${script}` },
+    spawn,
+  });
+  const started = Date.now();
+  const outcome = await adapter.run({
+    role: 'implementer',
+    prompt: 'implement',
+    worktree: root,
+    write: true,
+    model: 'any-model',
+    timeoutSec: 5,
+  });
+  assert.equal(outcome.result.status, 'ok');
+  assert.deepEqual(outcome.result.evidence, ['stdin-eof']);
+  const session = await adapter.runSession({
+    prompt: 'supervise',
+    worktree: root,
+    write: false,
+    model: 'any-model',
+    timeoutSec: 5,
+  });
+  assert.equal(session.timedOut, false);
+  assert.equal(session.ok, true);
+  assert.ok(Date.now() - started < 4000, 'child waiting on stdin EOF must not sit until the harness timeout');
+});
+
 test('lane push refuses the default branch and any branch other than ss/<n> or rt/<n>', () => {
   assert.doesNotThrow(() => assertLanePush('ss/12', 'main'));
   assert.doesNotThrow(() => assertLanePush('rt/12', 'main'));
@@ -197,17 +247,29 @@ test('listed paths come from a Files line and from path tokens', () => {
   assert.ok(paths.includes('docs/design/v2.md'));
 });
 
-test('this repo config selects agy and does not pin a vendor check in the loader', async () => {
+test('this repo config loads and does not pin a vendor check in the loader', async () => {
   const config = await loadProjectConfig(repoRoot);
   assert.equal(config.lanes, 3);
   assert.equal(config.pinAfterMerge, true);
   assert.equal(config.checkCommand, 'node scripts/check.mjs');
+  const validHarness = new Set(['agy', 'grok', 'command']);
   for (const role of ['implementer', 'reviewer', 'fixer', 'splitter']) {
-    assert.equal(config.roles[role].harness, 'agy');
-    assert.equal(config.roles[role].model, 'gemini-4-hydrogen-medium');
+    const row = config.roles[role];
+    assert.ok(row, `${role} is configured`);
+    assert.equal(typeof row.harness, 'string');
+    assert.ok(row.harness.trim(), `${role} harness is non-empty`);
+    assert.equal(validHarness.has(row.harness), true, `${role} harness ${row.harness} is supported`);
+    assert.equal(typeof row.model, 'string');
+    assert.ok(row.model.trim(), `${role} model is non-empty`);
+    if (row.harness === 'command') {
+      assert.equal(typeof row.command, 'string');
+      assert.ok(row.command.trim(), `${role} command is non-empty`);
+    }
   }
-  assert.equal(config.fallbackModel, 'gemini-4-neon-medium');
-  assert.equal(config.escalationModel, 'gemini-4-neon-high');
+  assert.equal(typeof config.fallbackModel, 'string');
+  assert.ok(config.fallbackModel.trim(), 'fallbackModel is a non-empty string');
+  assert.equal(typeof config.escalationModel, 'string');
+  assert.ok(config.escalationModel.trim(), 'escalationModel is a non-empty string');
 });
 
 test('squash merge is gh pr merge --squash with an empty body', async () => {

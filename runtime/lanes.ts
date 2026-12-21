@@ -11,7 +11,7 @@ import { assertLanePush } from './git-github.ts';
 import { settleAsks } from './ask.ts';
 import { splitOpenRequirements } from './split.ts';
 import { applyInboxResolutions, openSupervisorInbox, type SupervisorInbox } from './supervisor-inbox.ts';
-import type { ProcessSpawn } from './types.ts';
+import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn } from './types.ts';
 
 export function prSignOff(env: NodeJS.ProcessEnv = process.env): string {
   return (env.RT_PR_SIGN_OFF ?? '').trim();
@@ -504,7 +504,8 @@ function runSpawn(spawn: ProcessSpawn, command: string, args: string[], cwd: str
     };
     let child: ReturnType<ProcessSpawn>;
     try {
-      child = spawn(command, args, { cwd, env });
+      child = spawn(command, args, { cwd, env, stdio: CAPTURE_STDIO });
+      closeChildStdin(child);
     } catch (err) {
       finish(1);
       return;
