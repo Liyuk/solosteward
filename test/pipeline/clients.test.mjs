@@ -408,7 +408,11 @@ process.exit(1);
   ]);
   const searches = readLog(ghLog).filter((row) => row[0] === 'issue' && row[1] === 'list');
   assert.equal(searches.length, 2);
-  assert.ok(searches.every((row) => row.includes('--paginate')));
+  assert.ok(searches.every((row) => !row.includes('--paginate')));
+  assert.ok(searches.every((row) => {
+    const idx = row.indexOf('--limit');
+    return idx >= 0 && row[idx + 1] === '1000';
+  }));
 });
 
 test('findPullRequestForBranch tries bare branch first and falls back to owner:branch', async (t) => {

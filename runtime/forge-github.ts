@@ -246,7 +246,7 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
 
   const searchIssues = async (search: string): Promise<Array<{ number: number; body: string; state: string }>> => (
     ghJson(
-      ['issue', 'list', '--state', 'all', '--search', search, '--json', 'number,body,state', '--limit', '100', '--paginate'],
+      ['issue', 'list', '--state', 'all', '--search', search, '--json', 'number,body,state', '--limit', '1000'],
       opts,
     )
   );
