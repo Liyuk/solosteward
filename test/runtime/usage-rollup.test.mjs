@@ -3,7 +3,7 @@ import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { createLedger, loadUsageLedger, recordUsage, recordUsageRow, rollup } from '../../runtime/lib/usage-ledger.mjs';
+import { createLedger, loadUsageLedger, recordUsage, recordUsageRow, rollup } from '../../runtime/usage-ledger.ts';
 
 const ZERO = { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 0, cost: 0 };
 

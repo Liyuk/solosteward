@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readProjectId } from '../../runtime/lib/project-paths.mjs';
+import { readProjectId } from '../../runtime/project-paths.ts';
 
 const setup = async (t) => {
   const base = await mkdtemp(join(tmpdir(), 'rt-state-root-'));

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveCurrentRelease, ReleaseError } from '../../runtime/lib/release.mjs';
+import { resolveCurrentRelease, ReleaseError } from '../../runtime/release.ts';
 
 async function setup() {
   const base = await mkdtemp(join(tmpdir(), 'rt-release-'));

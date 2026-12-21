@@ -7,7 +7,7 @@ Each rule says whether the code enforces it or whether it is a convention that t
 ## Identity keys
 
 **Work item (issue).** Authoritative key: the GitHub issue number in the configured repository, used as a decimal string.
-- Enforced: the state file is `<work root>/state/<id>.json`; the id must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and must not contain `..` (`assertSafeId` in `runtime/lib/paths.mjs`).
+- Enforced: the state file is `<work root>/state/<id>.json`; the id must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and must not contain `..` (`assertSafeId` in `runtime/paths.ts`).
 - Enforced: intake admits only open issues whose author is the repository owner (`runtime/intake.ts`).
 - Convention: local ticket files are named by issue number (for example `.roundtable/tickets/46.md`).
 
@@ -17,7 +17,7 @@ Each rule says whether the code enforces it or whether it is a convention that t
 
 **Pull request and head.** A pull request is identified by its number. Merge evidence is bound to the issue, the head SHA and the tree SHA. The merge entry point refuses to merge unless the persisted gate record has the same issue, head and tree and the live pull request still has that head.
 
-**Session and role.** A role (`chief`, `developer`, `fixer`, `reviewer`, `researcher`, `crosscheck`) is a routing key, not an identity. The role maps to a harness and model only through the routing table passed with `--routing` (`runtime/lib/routing.mjs`). The front Chief session has one id per workspace, stored in `front-chief-session.json`.
+**Session and role.** A role (`chief`, `developer`, `fixer`, `reviewer`, `researcher`, `crosscheck`) is a routing key, not an identity. The role maps to a harness and model only through the routing table passed with `--routing` (`runtime/routing.ts`). The front Chief session has one id per workspace, stored in `front-chief-session.json`.
 
 **Independent review.** A Gate 1 pass requires a reviewer run as a separate OS process. A single-session review is never a pass. The first line of a review card is the verdict `Verdict: pass | Verdict: reject | Verdict: block` (case-insensitive); any other first line is treated as blocked. The legacy first line `审查结论：通过 | 打回 | 阻塞` (pass | reject | block) is still accepted as an alias for in-flight reviews, must not be written by new output, and will be removed by a later issue. This supersedes Discussion #9 constraint 2 for this first line only.
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseUsage } from '../../runtime/lib/usage-parse.mjs';
+import { parseUsage } from '../../runtime/usage-parse.ts';
 
 const jsonl = (...events) => events.map((e) => JSON.stringify(e)).join('\n');
 

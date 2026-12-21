@@ -3,8 +3,8 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isEntry } from './entry.mjs';
-import { ensureProjectRoots, IN_REPO_DIR, resolveProjectPaths } from '../runtime/lib/project-paths.mjs';
-import { installSkill } from '../runtime/lib/skill-install.mjs';
+import { ensureProjectRoots, IN_REPO_DIR, resolveProjectPaths } from '../runtime/project-paths.ts';
+import { installSkill } from '../runtime/skill-install.ts';
 
 const root = resolve(import.meta.dirname, '..');
 export const skillSource = join(root, '.agents', 'skills', 'roundtable-work');
@@ -142,8 +142,8 @@ async function main() {
   let candidates;
   if (values.routing) {
     // Loaded lazily: the runtime is only needed for candidate generation, and the installer may run without it.
-    const { applyDeny, buildCandidates, CANDIDATES_FILE, HARNESS_CONFIG, loadHarnessConfig, validateCandidates } = await import('../runtime/lib/harness.mjs');
-    const { loadRouting } = await import('../runtime/lib/routing.mjs');
+    const { applyDeny, buildCandidates, CANDIDATES_FILE, HARNESS_CONFIG, loadHarnessConfig, validateCandidates } = await import('../runtime/harness-config.ts');
+    const { loadRouting } = await import('../runtime/routing.ts');
     const config = await loadHarnessConfig(HARNESS_CONFIG);
     const routing = await loadRouting(resolve(values.routing));
     const table = { version: 1, roles: applyDeny(buildCandidates({ config, routing, now: Date.now() }), config.deny), ...(config.fallbackChain && { fallbackChain: config.fallbackChain }) };

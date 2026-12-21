@@ -31,7 +31,7 @@ import { computeD } from './rt-bench/metrics-d.mjs';
 import { computeQ } from './rt-bench/metrics-q.mjs';
 import { computeC } from './rt-bench/metrics-cost.mjs';
 import { score } from './rt-bench/score.mjs';
-import { IN_REPO_DIR } from '../runtime/lib/project-paths.mjs';
+import { IN_REPO_DIR } from '../runtime/project-paths.ts';
 
 const hours = (v) => `${v.toFixed(1)} h`;
 const percent = (v) => `${v.toFixed(1)}%`;

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 
 import { createHarness, type HarnessAdapter } from './harness.ts';
 import { checksPhase, findLanePull, listedPaths, type IssueCard, type LaneForge } from './lanes.ts';
-import { recordIntervention } from './lib/interventions.mjs';
+import { recordIntervention } from './interventions.ts';
 import { loadGlobalConfig, loadProjectConfig, resolveSupervisorRole, type RoleConfig } from './project-config.ts';
 import {
   appendDecisionEvent,

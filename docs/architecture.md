@@ -26,7 +26,7 @@ flowchart TB
     INBOX["Inbox (runtime/supervisor-inbox.ts, runtime/inbox.ts)"]:::impl
     SUP["Persistent Chief session (runtime/supervisor-session.ts, runtime/supervisor-control.ts)"]:::impl
     CHAT["solosteward chat (in-session unblocking & steering)"]:::impl
-    OUTBOX["Outbox & IM adapters (runtime/outbox.ts, runtime/lib/outbox-im.mjs)"]:::partial
+    OUTBOX["Outbox & IM adapters (runtime/outbox.ts, runtime/outbox-im.ts)"]:::partial
   end
 
   subgraph LANES["Parallel Lanes (3-4 per project, runtime/lanes.ts)"]
@@ -85,7 +85,7 @@ The v2 control plane is a single **persistent supervisor (Chief) agent session**
 - **Thin liveness wrapper**: `launchd` (`KeepAlive`, `io.solosteward.supervisor`) or `systemd` (`solosteward.service`) runs `solosteward supervise` (`runtime/supervisor.ts`). On each 5-minute tick or pending inbox event, the wrapper ensures the session is alive (`ensureAlive`), delivers the event batch (`deliver`), and executes only the directives returned by the session (`advance`, `hold`, `unblock`, `block`, `upgrade`, `restart`).
 - **Control-plane I/O boundary (`Inbox -> Supervisor <-> Lanes -> Outbox`)**:
   - **Ingress (`Inbox`)**: `runtime/supervisor-inbox.ts` and `runtime/inbox.ts` maintain append-only, idempotent JSONL journals deduplicated by event ID, buffering lane blocks, `ss:ask` replies, and external triggers across wakes.
-  - **Egress (`Outbox`)**: `runtime/outbox.ts` (backed by `runtime/outbox-queue.ts` and `runtime/lib/outbox-im.mjs`) decouples async IM/webhook notifications and status broadcasts from the hot execution path, while the 7-stage git worktree lanes (`runtime/lanes.ts`) remain directly connected to GitHub for code, CI, and PR state.
+  - **Egress (`Outbox`)**: `runtime/outbox.ts` (backed by `runtime/outbox-queue.ts` and `runtime/outbox-im.ts`) decouples async IM/webhook notifications and status broadcasts from the hot execution path, while the 7-stage git worktree lanes (`runtime/lanes.ts`) remain directly connected to GitHub for code, CI, and PR state.
 - **Context continuity**: Because the supervisor session resumes across wakes rather than running as a stateless scheduler, it retains cross-cycle context, notices repeated failure signatures, and decides when to advance lanes, self-source work, or upgrade the pin.
 - **Direct owner channel (`solosteward chat`)**: `solosteward status` shows every registered project and lane (`implement`, `local-check`, `pr`, `ci-wait`, `review`, `fix N`, `merge`). `solosteward chat` connects the owner or owner-proxy directly to the persistent supervisor session to steer priorities or resolve blocks in-session.
 
@@ -111,7 +111,7 @@ The running installation is a content-addressed commit pin under `~/.local/share
 
 Rather than immediately parking a lane on GitHub, the supervisor session first attempts **in-session unblocking** using its cross-turn context, lane logs, or `solosteward chat` (`unblock` directive clearing `ss:blocked` / `ss:ask` and restoring `ss:go`).
 
-- **Completion tiers**: Actions and merges are classified by `autonomyTier` (`runtime/lib/autonomy.mjs`) into `auto-silent` (low-risk docs/tests, settled immediately), `auto-notify` (executed by default with an action journal record and rollback recipe), and `approve-first` (safety files, closed ask categories, or irreversible actions).
+- **Completion tiers**: Actions and merges are classified by `autonomyTier` (`runtime/autonomy.ts`) into `auto-silent` (low-risk docs/tests, settled immediately), `auto-notify` (executed by default with an action journal record and rollback recipe), and `approve-first` (safety files, closed ask categories, or irreversible actions).
 - **GitHub mirror**: Irreversible choices or async owner questions are mirrored on GitHub with `ss:ask` (`Question`, `Options`, `Default`, `Timeout: 24h` via `runtime/ask.ts`), taking the default on timeout. Unresolvable failures after retries and in-session inspection are mirrored as `ss:blocked` with a `<!-- ss:note -->` comment.
 
 ## U / L / I / D optimization logic
@@ -154,24 +154,24 @@ The machine-readable module catalog (checked by `npm run check:architecture-refs
   { "id": "intake-requirements", "name": "Intake: requirements", "status": "implemented", "code": ["runtime/intake.ts", "runtime/split.ts"], "issues": [261, 263] },
   { "id": "intake-feedback", "name": "Intake: feedback plugins", "status": "partial", "code": ["runtime/intake.ts", "runtime/intake-sources.config.json"], "issues": [207, 366, 369] },
   { "id": "intake-webhook", "name": "Intake: webhook listener", "status": "implemented", "code": ["runtime/inbox-ingest.ts", "runtime/inbox.ts"], "issues": [367, 383] },
-  { "id": "intake-decision-chain", "name": "Intake: decision chain", "status": "implemented", "code": ["runtime/supervisor-control.ts", "runtime/lib/machine.mjs"], "issues": [29] },
+  { "id": "intake-decision-chain", "name": "Intake: decision chain", "status": "implemented", "code": ["runtime/supervisor-control.ts", "runtime/machine.ts"], "issues": [29] },
   { "id": "intake-intervention", "name": "Intake: human intervention", "status": "implemented", "code": ["runtime/cli.ts", "runtime/supervisor-control.ts"], "issues": [267] },
   { "id": "inbox", "name": "Event inbox and claims", "status": "implemented", "code": ["runtime/inbox.ts", "runtime/supervisor-inbox.ts"], "issues": [266, 268, 378, 384, 569] },
   { "id": "timers", "name": "Due timers", "status": "implemented", "code": ["runtime/supervisor.ts"], "issues": [269, 309, 384, 575, 577] },
   { "id": "pipeline-design", "name": "Pipeline: requirements design and goal", "status": "partial", "code": ["runtime/split.ts"], "issues": [] },
   { "id": "pipeline-plan", "name": "Pipeline: technical plan", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/plan-gate.config.json"], "issues": [382, 607] },
   { "id": "pipeline-decompose", "name": "Pipeline: decomposition", "status": "implemented", "code": ["runtime/split.ts"], "issues": [97, 331, 332] },
-  { "id": "pipeline-execute", "name": "Pipeline: execution", "status": "implemented", "code": ["runtime/lanes.ts", "runtime/harness.ts", "runtime/lib/harness.mjs", "runtime/lib/agent-adapter.mjs"], "issues": [302, 303, 311] },
+  { "id": "pipeline-execute", "name": "Pipeline: execution", "status": "implemented", "code": ["runtime/lanes.ts", "runtime/harness.ts", "runtime/harness-config.ts", "runtime/agent-adapter.ts"], "issues": [302, 303, 311] },
   { "id": "pipeline-review", "name": "Pipeline: review", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/review.config.json"], "issues": [338, 341] },
   { "id": "pipeline-e2e", "name": "Pipeline: e2e tests", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/e2e.config.json"], "issues": [602] },
   { "id": "pipeline-accept", "name": "Pipeline: acceptance", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/aftercare.config.json"], "issues": [] },
-  { "id": "merge-tiers", "name": "Completion tiers", "status": "partial", "code": ["runtime/lib/autonomy.mjs", "runtime/lanes.ts", "runtime/merge.config.json"], "issues": [273, 312, 380] },
+  { "id": "merge-tiers", "name": "Completion tiers", "status": "partial", "code": ["runtime/autonomy.ts", "runtime/lanes.ts", "runtime/merge.config.json"], "issues": [273, 312, 380] },
   { "id": "outbox", "name": "Outbox and dispatcher", "status": "implemented", "code": ["runtime/outbox.ts", "runtime/outbox-queue.ts", "runtime/supervisor-outbox.ts"], "issues": [285, 286, 385, 570, 578] },
-  { "id": "outbox-im", "name": "Outbox: IM adapters", "status": "library-only", "code": ["runtime/lib/outbox-im.mjs"], "issues": [381] },
+  { "id": "outbox-im", "name": "Outbox: IM adapters", "status": "library-only", "code": ["runtime/outbox-im.ts"], "issues": [381] },
   { "id": "approval-realtime", "name": "Approval: real-time", "status": "partial", "code": ["runtime/ask.ts", "runtime/supervisor-control.ts"], "issues": [262, 387] },
-  { "id": "approval-deferred", "name": "Approval: deferred, execute by default", "status": "partial", "code": ["runtime/completion.ts", "runtime/lib/autonomy.mjs"], "issues": [389, 390, 579] },
+  { "id": "approval-deferred", "name": "Approval: deferred, execute by default", "status": "partial", "code": ["runtime/completion.ts", "runtime/autonomy.ts"], "issues": [389, 390, 579] },
   { "id": "scheduler", "name": "Concurrent queue and dynamic scheduling", "status": "partial", "code": ["runtime/lanes.ts", "runtime/supervisor.ts"], "issues": [310, 333, 308, 309, 379] },
-  { "id": "monitoring", "name": "Monitoring and justification", "status": "partial", "code": ["runtime/heartbeat.ts", "runtime/lib/usage-ledger.mjs"], "issues": [218, 336, 337, 340] },
+  { "id": "monitoring", "name": "Monitoring and justification", "status": "partial", "code": ["runtime/heartbeat.ts", "runtime/usage-ledger.ts"], "issues": [218, 336, 337, 340] },
   { "id": "memory", "name": "Role memory", "status": "partial", "code": ["runtime/supervisor-session.ts"], "issues": [265, 386] },
   { "id": "daemon", "name": "Daemon cycle loop", "status": "implemented", "code": ["runtime/supervisor.ts", "runtime/upgrade.ts"], "issues": [377] }
 ]

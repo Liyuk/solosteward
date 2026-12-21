@@ -6,7 +6,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { configRoot, deriveProjectId, ensureProjectRoots, resolveProjectPaths, stateBase } from '../runtime/lib/project-paths.mjs';
+import { configRoot, deriveProjectId, ensureProjectRoots, resolveProjectPaths, stateBase } from '../runtime/project-paths.ts';
 
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 

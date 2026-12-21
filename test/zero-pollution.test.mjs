@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const scripts = (name) => fileURLToPath(new URL(`../scripts/${name}`, import.meta.url));
-const projectPaths = fileURLToPath(new URL('../runtime/lib/project-paths.mjs', import.meta.url));
+const projectPaths = fileURLToPath(new URL('../runtime/project-paths.ts', import.meta.url));
 const sandbox = mkdtempSync(join(tmpdir(), 'rtw-zero-env-'));
 after(() => rmSync(sandbox, { recursive: true, force: true }));
 // Private HOME, XDG and RTW dirs for every child, so no run touches the real user directories.
