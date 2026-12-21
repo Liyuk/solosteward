@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type StdioOptions } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -177,12 +177,15 @@ export function readEnvString(env: NodeJS.ProcessEnv, primary: string, fallback:
 
 export function childSpawn(parent: ProcessSpawn | undefined, env: NodeJS.ProcessEnv): ProcessSpawn {
   if (parent) return parent;
-  return (command, args, options) => spawn(command, args, {
-    ...options,
-    env: options.env ?? env,
-    // Default pipes leave stdin open; CLIs such as `pi -p` then wait for EOF until the harness timeout.
-    stdio: options.stdio ?? CAPTURE_STDIO,
-  });
+  return (command, args, options) => {
+    const stdio = (options.stdio ? (Array.isArray(options.stdio) ? [...options.stdio] : options.stdio) : CAPTURE_STDIO) as StdioOptions;
+    return spawn(command, args, {
+      ...options,
+      env: options.env ?? env,
+      // Default pipes leave stdin open; CLIs such as `pi -p` then wait for EOF until the harness timeout.
+      stdio,
+    });
+  };
 }
 
 export async function resolveWorkspace(cwd: string, flag: string | undefined): Promise<string> {

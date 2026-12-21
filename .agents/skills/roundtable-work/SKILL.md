@@ -2,7 +2,7 @@
 name: roundtable-work
 description: Roundtable Work setup and operation for a git repository. Use when the user asks to set up, check, run, or inspect roundtable for a repo, or to install this skill. Calls the `roundtable` CLI; contains no runtime code.
 metadata:
-  version: "0.2.3"
+  version: "0.3.0"
 ---
 
 # Roundtable Work

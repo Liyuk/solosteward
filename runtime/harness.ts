@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { RoleName, Settings } from './pipeline.ts';
 import { createAdapter, ROLE_RESULT_CONTRACT, roleResultSchema, validateRoleResult } from './pipeline.ts';
-import { CAPTURE_STDIO, closeChildStdin, type NativeRunner, type ProcessSpawn, type ProcessSpawnOptions, type RoleResult } from './types.ts';
+import { CAPTURE_STDIO, closeChildStdin, type AdapterNativeRunner, type ProcessSpawn, type ProcessSpawnOptions, type RoleResult } from './types.ts';
 import type { RoleConfig } from './project-config.ts';
 import { clipRedacted } from './redact.ts';
 
@@ -538,7 +538,7 @@ export function createHarness(input: {
   role: RoleConfig;
   spawn: ProcessSpawn;
   sensitivePaths?: string[];
-  native?: NativeRunner;
+  native?: AdapterNativeRunner;
   env?: NodeJS.ProcessEnv;
   commandName?: string;
 }): HarnessAdapter {
@@ -606,8 +606,9 @@ function agyAdapter(input: { role: RoleConfig; spawn: ProcessSpawn; env?: NodeJS
 }
 
 function commandAdapter(input: { role: RoleConfig; spawn: ProcessSpawn; env?: NodeJS.ProcessEnv }): HarnessAdapter {
-  const template = input.role.command;
-  if (!template) throw new Error('command harness requires a command template');
+  const rawTemplate = input.role.command;
+  if (!rawTemplate) throw new Error('command harness requires a command template');
+  const template: string = rawTemplate;
   const supportsJsonSchema = input.role.jsonSchema === true;
 
   async function execTemplate(opts: {
@@ -729,7 +730,7 @@ function commandAdapter(input: { role: RoleConfig; spawn: ProcessSpawn; env?: No
   };
 }
 
-function grokAdapter(input: { role: RoleConfig; spawn: ProcessSpawn; sensitivePaths?: string[]; native?: NativeRunner; env?: NodeJS.ProcessEnv }): HarnessAdapter {
+function grokAdapter(input: { role: RoleConfig; spawn: ProcessSpawn; sensitivePaths?: string[]; native?: AdapterNativeRunner; env?: NodeJS.ProcessEnv }): HarnessAdapter {
   const native = input.native ?? { run: async () => { throw new Error('grok role is dispatch'); } };
   return {
     name: 'grok',

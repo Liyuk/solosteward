@@ -119,7 +119,7 @@ export function buildUpgradeHooks(workspace: string, spawnFn: ProcessSpawn): Upg
 function upgradeForgeFromClients(
   forge: NonNullable<RunContext['forge']>,
 ): UpgradeForge | null {
-  const headFn = (forge as UpgradeForge).defaultBranchHead;
+  const headFn = (forge as { defaultBranchHead?: UpgradeForge['defaultBranchHead'] }).defaultBranchHead;
   const createIssue = (forge as { createIssue?: UpgradeForge['createIssue'] }).createIssue;
   if (typeof headFn !== 'function' || typeof createIssue !== 'function') return null;
   return {
