@@ -487,3 +487,143 @@ test('formatChatResult outputs applied close #<issue> for close actions', () => 
   });
   assert.match(output, /^applied close #42$/m);
 });
+
+test('executeSupervisorActions records skippedReason when maxNewGo cap is reached for create, split, and promote', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-cap-skip-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const issues = [
+      { number: 10, title: 'Parent', body: 'To split', labels: [], state: 'open' },
+      { number: 20, title: 'Ready 1', body: 'Promote me', labels: [], state: 'open' },
+      { number: 21, title: 'Ready 2', body: 'Over cap', labels: [], state: 'open' },
+    ];
+    let nextNumber = 100;
+    const createdTitles = [];
+    const promotedIssues = [];
+    const forge = {
+      ...mockForge(issues),
+      async createIssue(input) {
+        const number = nextNumber++;
+        createdTitles.push(input.title);
+        issues.push({ number, title: input.title, body: input.body, labels: input.labels, state: 'open' });
+        return { number };
+      },
+      async addLabels(issue, labels) {
+        if (labels.includes('ss:go')) promotedIssues.push(issue);
+      },
+    };
+
+    const notes = [];
+    const res = await executeSupervisorActions(
+      [
+        { type: 'promote', issue: 20 },
+        { type: 'create', title: 'New beyond cap', body: 'Body', files: ['a.ts'] },
+        { type: 'split', issue: 10, children: [{ title: 'Child beyond cap', body: 'Body', files: ['b.ts'] }] },
+        { type: 'promote', issue: 21 },
+      ],
+      {
+        home,
+        maxNewGo: 1,
+        openForge: async () => forge,
+        onNote: (line) => { notes.push(line); },
+      },
+    );
+
+    assert.deepEqual(promotedIssues, [20]);
+    assert.deepEqual(createdTitles, []);
+    assert.equal(res.skippedActions?.length, 3);
+    assert.deepEqual(res.skippedActions?.map((a) => a.type), ['create', 'split', 'promote']);
+    assert.equal(res.skippedActions?.[0].issue, undefined);
+    assert.match(res.skippedActions?.[0].reason ?? '', /create skipped: maxNewGo cap reached/);
+    assert.equal(res.skippedActions?.[1].issue, 10);
+    assert.match(res.skippedActions?.[1].reason ?? '', /split #10 skipped: maxNewGo cap reached/);
+    assert.equal(res.skippedActions?.[2].issue, 21);
+    assert.match(res.skippedActions?.[2].reason ?? '', /promote #21 skipped: maxNewGo cap reached/);
+    assert.equal(res.skippedPromotes?.length, 1);
+    assert.equal(res.skippedPromotes?.[0].issue, 21);
+    assert.match(res.skippedPromotes?.[0].reason ?? '', /promote #21 skipped: maxNewGo cap reached/);
+    assert.equal(notes.length, 3);
+    for (const note of notes) {
+      assert.match(note, /maxNewGo cap reached/);
+    }
+
+    // Without onNote, cap-limited skips are written to supervisor.log
+    const logRes = await executeSupervisorActions(
+      [
+        { type: 'create', title: 'Logged create cap', body: 'Body', files: ['c.ts'] },
+        { type: 'split', issue: 10, children: [{ title: 'Logged split cap', body: 'Body', files: ['d.ts'] }] },
+        { type: 'promote', issue: 21 },
+      ],
+      {
+        home,
+        maxNewGo: 0,
+        openForge: async () => forge,
+      },
+    );
+    assert.equal(logRes.skippedActions?.length, 3);
+    assert.equal(logRes.skippedPromotes?.length, 1);
+    const logContent = readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.match(logContent, /create skipped: maxNewGo cap reached \("Logged create cap"\)/);
+    assert.match(logContent, /split #10 skipped: maxNewGo cap reached/);
+    assert.match(logContent, /promote #21 skipped: maxNewGo cap reached/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeSupervisorActions records skippedReason when split children are truncated by remainingCap', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-split-cap-truncate-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const issues = [
+      { number: 10, title: 'Parent Epic', body: 'To split', labels: ['ss:go'], state: 'open' },
+    ];
+    let nextNumber = 100;
+    const createdTitles = [];
+    const forge = {
+      ...mockForge(issues),
+      async createIssue(input) {
+        const number = nextNumber++;
+        createdTitles.push(input.title);
+        issues.push({ number, title: input.title, body: input.body, labels: input.labels, state: 'open' });
+        return { number };
+      },
+    };
+
+    const notes = [];
+    const res = await executeSupervisorActions(
+      [
+        {
+          type: 'split',
+          issue: 10,
+          children: [
+            { title: 'Child 1', body: 'First', files: ['a.ts'] },
+            { title: 'Child 2', body: 'Second', files: ['b.ts'] },
+            { title: 'Child 3', body: 'Third', files: ['c.ts'] },
+          ],
+        },
+      ],
+      {
+        home,
+        maxNewGo: 1,
+        openForge: async () => forge,
+        onNote: (line) => { notes.push(line); },
+      },
+    );
+
+    assert.deepEqual(createdTitles, ['Child 1']);
+    assert.equal(res.skippedActions?.length, 1);
+    assert.equal(res.skippedActions?.[0].type, 'split');
+    assert.equal(res.skippedActions?.[0].issue, 10);
+    assert.match(res.skippedActions?.[0].reason ?? '', /split #10 skipped 2 child issues: maxNewGo cap reached/);
+    assert.ok(notes.some((n) => /split #10 skipped 2 child issues: maxNewGo cap reached/.test(n)));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
