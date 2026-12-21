@@ -429,3 +429,67 @@ test('applySessionDecision preserves pending inbox notice on openForge failure a
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('inbox.reply({ issue, slug }) skips message notices while explicit reply(id) still resolves messages', () => {
+  let now = 1_700_000_000_000;
+  const inbox = createInMemorySupervisorInbox({ now: () => now++ });
+  const askNotice = inbox.enqueue({ kind: 'ask', issue: 123, slug: 'acme__widget', reason: 'Need input' });
+  const msgNotice = inbox.enqueue({ kind: 'message', issue: 123, slug: 'acme__widget', reason: 'Owner IM about #123' });
+
+  const resolvedByIssue = inbox.reply({ issue: 123, slug: 'acme__widget' }, { by: 'owner', reply: 'Proceed' });
+  assert.equal(resolvedByIssue?.id, askNotice.id);
+  assert.equal(inbox.get(askNotice.id)?.status, 'resolved');
+  assert.equal(inbox.get(msgNotice.id)?.status, 'pending');
+
+  // With only a pending message remaining, issue-level reply returns null
+  assert.equal(inbox.reply({ issue: 123, slug: 'acme__widget' }, { by: 'owner', reply: 'Should not match' }), null);
+  assert.equal(inbox.get(msgNotice.id)?.status, 'pending');
+
+  // Explicit id reply still resolves message notices
+  const resolvedById = inbox.reply(msgNotice.id, { by: 'supervisor', reply: 'Ack' });
+  assert.equal(resolvedById?.id, msgNotice.id);
+  assert.equal(inbox.get(msgNotice.id)?.status, 'resolved');
+});
+
+test('inbox.hasPending ignores kind=message notices', () => {
+  let now = 1_700_000_000_000;
+  const inbox = createInMemorySupervisorInbox({ now: () => now++ });
+  inbox.enqueue({ kind: 'message', issue: 124, slug: 'acme__widget', reason: 'Inbound IM' });
+
+  assert.equal(inbox.hasPending(124, 'acme__widget'), false);
+
+  const blockNotice = inbox.enqueue({ kind: 'block', issue: 124, slug: 'acme__widget', reason: 'Blocked' });
+  assert.equal(inbox.hasPending(124, 'acme__widget'), true);
+
+  inbox.reply(blockNotice.id, { by: 'owner', reply: 'Unblock' });
+  assert.equal(inbox.hasPending(124, 'acme__widget'), false);
+
+  const askNotice = inbox.enqueue({ kind: 'ask', issue: 125, slug: 'acme__widget', reason: 'Question' });
+  assert.equal(inbox.hasPending(125, 'acme__widget'), true);
+  inbox.reply(askNotice.id, { by: 'owner', reply: 'Answer' });
+  assert.equal(inbox.hasPending(125, 'acme__widget'), false);
+});
+
+test('applyInboxResolutions skips resolved kind=message entries', async () => {
+  let now = 1_700_000_000_000;
+  const inbox = createInMemorySupervisorInbox({ now: () => now++ });
+  const msgNotice = inbox.enqueue({ kind: 'message', issue: 126, slug: 'acme__widget', reason: 'Inbound IM' });
+  inbox.reply(msgNotice.id, { by: 'supervisor', reply: 'Acked message', action: 'resume' });
+  const askNotice = inbox.enqueue({ kind: 'ask', issue: 127, slug: 'acme__widget', reason: 'Need input' });
+  inbox.reply(askNotice.id, { by: 'owner', reply: 'Go ahead', action: 'resume' });
+
+  const mock = mockForge([
+    { number: 126, title: 'Message issue', state: 'open', labels: ['ss:wip'], body: '' },
+    { number: 127, title: 'Ask issue', state: 'open', labels: ['ss:ask'], body: '' },
+  ]);
+
+  const result = await applyInboxResolutions({ inbox, forge: mock.forge, slug: 'acme__widget', now });
+  assert.deepEqual(result, { resumed: [127], blocked: [] });
+  assert.deepEqual(mock.issues[0].labels, ['ss:wip']);
+  assert.deepEqual(mock.issues[1].labels, ['ss:go']);
+  assert.deepEqual(mock.added, [{ issue: 127, labels: ['ss:go'] }]);
+  assert.equal(mock.comments.length, 1);
+  assert.equal(mock.comments[0].issue, 127);
+  assert.equal(inbox.get(msgNotice.id)?.appliedAt, undefined);
+  assert.ok(inbox.get(askNotice.id)?.appliedAt);
+});
