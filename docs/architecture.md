@@ -80,21 +80,21 @@ flowchart TB
 
 ### 1. Persistent supervisor session (`solosteward supervise`)
 
-The v2 control plane is a single **persistent supervisor (Chief) agent session** per machine (`~/.solosteward/supervisor-session.json`, managed by `runtime/supervisor-session.ts`, `runtime/supervisor-control.ts`, and `runtime/supervisor-inbox.ts`).
+The v2 control plane is a single **persistent supervisor (Chief) agent session** per machine (`~/.solosteward/supervisor-session.json`, managed by `runtime/supervisor-session.ts`, `runtime/supervisor-control.ts` — backed by `runtime/supervisor-control/` modules `wake.ts`, `actions.ts`, `decisions.ts`, `snapshot.ts`, `memory.ts`, `binding.ts`, `dependencies.ts`, and `types.ts` — and `runtime/supervisor-inbox.ts`).
 
 - **Thin liveness wrapper**: `launchd` (`KeepAlive`, `io.solosteward.supervisor`) or `systemd` (`solosteward.service`) runs `solosteward supervise` (`runtime/supervisor.ts`). On each 5-minute tick or pending inbox event, the wrapper ensures the session is alive (`ensureAlive`), delivers the event batch (`deliver`), and executes only the directives returned by the session (`advance`, `hold`, `unblock`, `block`, `upgrade`, `restart`).
 - **Control-plane I/O boundary (`Inbox -> Supervisor <-> Lanes -> Outbox`)**:
   - **Ingress (`Inbox`)**: `runtime/supervisor-inbox.ts` and `runtime/inbox.ts` maintain append-only, idempotent JSONL journals deduplicated by event ID, buffering lane blocks, `ss:ask` replies, and external triggers across wakes.
   - **Egress (`Outbox`)**: `runtime/outbox.ts` (backed by `runtime/outbox-queue.ts` and `runtime/outbox-im.ts`) decouples async IM/webhook notifications and status broadcasts from the hot execution path, while the 7-stage git worktree lanes (`runtime/lanes.ts`) remain directly connected to GitHub for code, CI, and PR state.
 - **Context continuity**: Because the supervisor session resumes across wakes rather than running as a stateless scheduler, it retains cross-cycle context, notices repeated failure signatures, and decides when to advance lanes, self-source work, or upgrade the pin.
-- **Direct owner channel (`solosteward chat`)**: `solosteward status` shows every registered project and lane (`implement`, `local-check`, `pr`, `ci-wait`, `review`, `fix N`, `merge`). `solosteward chat` connects the owner or owner-proxy directly to the persistent supervisor session to steer priorities or resolve blocks in-session.
+- **Direct owner channel (`solosteward chat`)**: `solosteward status` shows every registered project and lane (`implement`, `local-check`, `pr`, `ci-wait`, `review`, `fix N`, `merge`). `solosteward chat` connects the owner or owner-proxy directly to the persistent supervisor session to steer priorities or resolve blocks in-session. CLI subcommands are routed through `runtime/cli.ts` and `runtime/cli/` (`args.ts`, `chat.ts`, `chat-repl.ts`, `daemon.ts`, `inbox-outbox.ts`, `project.ts`, `supervisor.ts`).
 
 ### 2. Lanes pipeline
 
-On an `advance` directive, `runtime/lanes.ts` fills free lanes (default 3, clamped to 4 per project via `.solosteward.yml` — or legacy `.roundtable.yml` — and `runtime/project-config.ts`) with the oldest open issues labelled `ss:go`, skipping `ss:blocked`, `ss:ask`, `ss:requirement`, pending inbox notices, and active `ss:wip` issues (legacy `rt:*` labels and `rt/<N>` branches remain supported for read compatibility).
+On an `advance` directive, `runtime/lanes.ts` (modularized under `runtime/lanes/` into `claim.ts`, `stages-dev.ts`, `stages-pr.ts`, `reconcile.ts`, `checks.ts`, `helpers.ts`, and `types.ts`) fills free lanes (default 3, clamped to 4 per project via `.solosteward.yml` — or legacy `.roundtable.yml` — and `runtime/project-config.ts`) with the oldest open issues labelled `ss:go`, skipping `ss:blocked`, `ss:ask`, `ss:requirement`, pending inbox notices, and active `ss:wip` issues (legacy `rt:*` labels and `rt/<N>` branches remain supported for read compatibility).
 
 1. **Requirement split**: Open issues labelled both `ss:requirement` and `ss:go` are decomposed by `runtime/split.ts` into child issues naming target files, labelled `ss:go`, and linked to the parent.
-2. **Stage pipeline**: Each lane runs on worktree branch `ss/<N>` through `implement` -> `local-check` -> `pr` -> `ci-wait` -> `review` -> `fix` (up to 3 rounds on red CI, conflicts, or review reject) -> `merge` (squash merge after updating from default branch).
+2. **Stage pipeline**: Each lane runs on worktree branch `ss/<N>` through `implement` -> `local-check` -> `pr` -> `ci-wait` -> `review` -> `fix` (up to 3 rounds on red CI, conflicts, or review reject) -> `merge` (squash merge after updating from default branch), with stage implementations in `runtime/lanes/stages-dev.ts` and `runtime/lanes/stages-pr.ts` and shared pipeline/PR helpers in `runtime/pipeline.ts` and `runtime/pipeline/` (`adapter.ts`, `doctor.ts`, `env.ts`, `journal.ts`, `pr-implement.ts`, `pr-fix-review.ts`, `usage.ts`, `types.ts`).
 3. **RoleResult and isolation**: Harnesses (`agy`, `grok`, `command` in `runtime/harness.ts`) return a structured `RoleResult` (`runId`, `status`, `verdict`, `head`, `artifacts`, `evidence`, `usage`). A passing `review` must come from a different `runId` than `implement` or `fix` on that head. Usage probes (`agy usage`) gate new lane starts when 5-hour (<20%) or weekly (<15%) quota is low, and retryable failures step through `fallbackModel` and `escalationModel`.
 4. **Crash recovery**: A dead lane resumes from GitHub state (open PR or branch `ss/<N>`) on the next cycle without double-claiming. Before blocking on exhausted fixer rounds, the lane re-reads the open PR and advances to review/merge if required checks are green and the PR is mergeable.
 5. **PR sign-off**: Set `RT_PR_SIGN_OFF` to append a trimmed sign-off line after `Closes #<N>` in lane PR bodies (empty by default).
@@ -154,25 +154,25 @@ The machine-readable module catalog (checked by `npm run check:architecture-refs
   { "id": "intake-requirements", "name": "Intake: requirements", "status": "implemented", "code": ["runtime/intake.ts", "runtime/split.ts"], "issues": [261, 263] },
   { "id": "intake-feedback", "name": "Intake: feedback plugins", "status": "partial", "code": ["runtime/intake.ts", "runtime/intake-sources.config.json"], "issues": [207, 366, 369] },
   { "id": "intake-webhook", "name": "Intake: webhook listener", "status": "implemented", "code": ["runtime/inbox-ingest.ts", "runtime/inbox.ts"], "issues": [367, 383] },
-  { "id": "intake-decision-chain", "name": "Intake: decision chain", "status": "implemented", "code": ["runtime/supervisor-control.ts", "runtime/machine.ts"], "issues": [29] },
-  { "id": "intake-intervention", "name": "Intake: human intervention", "status": "implemented", "code": ["runtime/cli.ts", "runtime/supervisor-control.ts"], "issues": [267] },
+  { "id": "intake-decision-chain", "name": "Intake: decision chain", "status": "implemented", "code": ["runtime/supervisor-control.ts", "runtime/supervisor-control/decisions.ts", "runtime/supervisor-control/dependencies.ts", "runtime/machine.ts"], "issues": [29] },
+  { "id": "intake-intervention", "name": "Intake: human intervention", "status": "implemented", "code": ["runtime/cli.ts", "runtime/cli/chat.ts", "runtime/cli/chat-repl.ts", "runtime/supervisor-control.ts", "runtime/supervisor-control/actions.ts"], "issues": [267] },
   { "id": "inbox", "name": "Event inbox and claims", "status": "implemented", "code": ["runtime/inbox.ts", "runtime/supervisor-inbox.ts"], "issues": [266, 268, 378, 384, 569] },
   { "id": "timers", "name": "Due timers", "status": "implemented", "code": ["runtime/supervisor.ts"], "issues": [269, 309, 384, 575, 577] },
   { "id": "pipeline-design", "name": "Pipeline: requirements design and goal", "status": "partial", "code": ["runtime/split.ts"], "issues": [] },
-  { "id": "pipeline-plan", "name": "Pipeline: technical plan", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/plan-gate.config.json"], "issues": [382, 607] },
+  { "id": "pipeline-plan", "name": "Pipeline: technical plan", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/pipeline/doctor.ts", "runtime/plan-gate.config.json"], "issues": [382, 607] },
   { "id": "pipeline-decompose", "name": "Pipeline: decomposition", "status": "implemented", "code": ["runtime/split.ts"], "issues": [97, 331, 332] },
-  { "id": "pipeline-execute", "name": "Pipeline: execution", "status": "implemented", "code": ["runtime/lanes.ts", "runtime/harness.ts", "runtime/harness-config.ts", "runtime/agent-adapter.ts"], "issues": [302, 303, 311] },
-  { "id": "pipeline-review", "name": "Pipeline: review", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/review.config.json"], "issues": [338, 341] },
-  { "id": "pipeline-e2e", "name": "Pipeline: e2e tests", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/e2e.config.json"], "issues": [602] },
-  { "id": "pipeline-accept", "name": "Pipeline: acceptance", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/aftercare.config.json"], "issues": [] },
-  { "id": "merge-tiers", "name": "Completion tiers", "status": "partial", "code": ["runtime/autonomy.ts", "runtime/lanes.ts", "runtime/merge.config.json"], "issues": [273, 312, 380] },
+  { "id": "pipeline-execute", "name": "Pipeline: execution", "status": "implemented", "code": ["runtime/lanes.ts", "runtime/lanes/claim.ts", "runtime/lanes/stages-dev.ts", "runtime/lanes/stages-pr.ts", "runtime/lanes/reconcile.ts", "runtime/harness.ts", "runtime/harness-config.ts", "runtime/agent-adapter.ts"], "issues": [302, 303, 311] },
+  { "id": "pipeline-review", "name": "Pipeline: review", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/pipeline/pr-fix-review.ts", "runtime/pipeline/adapter.ts", "runtime/review.config.json"], "issues": [338, 341] },
+  { "id": "pipeline-e2e", "name": "Pipeline: e2e tests", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/pipeline/pr-implement.ts", "runtime/e2e.config.json"], "issues": [602] },
+  { "id": "pipeline-accept", "name": "Pipeline: acceptance", "status": "implemented", "code": ["runtime/pipeline.ts", "runtime/pipeline/journal.ts", "runtime/aftercare.config.json"], "issues": [] },
+  { "id": "merge-tiers", "name": "Completion tiers", "status": "partial", "code": ["runtime/autonomy.ts", "runtime/lanes.ts", "runtime/lanes/stages-pr.ts", "runtime/merge.config.json"], "issues": [273, 312, 380] },
   { "id": "outbox", "name": "Outbox and dispatcher", "status": "implemented", "code": ["runtime/outbox.ts", "runtime/outbox-queue.ts", "runtime/supervisor-outbox.ts"], "issues": [285, 286, 385, 570, 578] },
   { "id": "outbox-im", "name": "Outbox: IM adapters", "status": "library-only", "code": ["runtime/outbox-im.ts"], "issues": [381] },
-  { "id": "approval-realtime", "name": "Approval: real-time", "status": "partial", "code": ["runtime/ask.ts", "runtime/supervisor-control.ts"], "issues": [262, 387] },
+  { "id": "approval-realtime", "name": "Approval: real-time", "status": "partial", "code": ["runtime/ask.ts", "runtime/supervisor-control.ts", "runtime/supervisor-control/wake.ts"], "issues": [262, 387] },
   { "id": "approval-deferred", "name": "Approval: deferred, execute by default", "status": "partial", "code": ["runtime/completion.ts", "runtime/autonomy.ts"], "issues": [389, 390, 579] },
-  { "id": "scheduler", "name": "Concurrent queue and dynamic scheduling", "status": "partial", "code": ["runtime/lanes.ts", "runtime/supervisor.ts"], "issues": [310, 333, 308, 309, 379] },
+  { "id": "scheduler", "name": "Concurrent queue and dynamic scheduling", "status": "partial", "code": ["runtime/lanes.ts", "runtime/lanes/claim.ts", "runtime/supervisor.ts", "runtime/supervisor-control/snapshot.ts"], "issues": [310, 333, 308, 309, 379] },
   { "id": "monitoring", "name": "Monitoring and justification", "status": "partial", "code": ["runtime/heartbeat.ts", "runtime/usage-ledger.ts"], "issues": [218, 336, 337, 340] },
-  { "id": "memory", "name": "Role memory", "status": "partial", "code": ["runtime/supervisor-session.ts"], "issues": [265, 386] },
+  { "id": "memory", "name": "Role memory", "status": "partial", "code": ["runtime/supervisor-session.ts", "runtime/supervisor-control/memory.ts"], "issues": [265, 386] },
   { "id": "daemon", "name": "Daemon cycle loop", "status": "implemented", "code": ["runtime/supervisor.ts", "runtime/upgrade.ts"], "issues": [377] }
 ]
 ```
