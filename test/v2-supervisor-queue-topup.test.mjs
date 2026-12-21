@@ -661,3 +661,42 @@ test('formatChatResult formats skippedActions as skipped with reason instead of 
   assert.match(output, /^applied close #31$/m);
   assert.match(output, /^applied advance$/m);
 });
+
+test('executeSupervisorActions records skippedActions when remember or replace_memory is rejected and formatChatResult reports them as skipped', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-memory-skip-'));
+  try {
+    const seedNotes = Array.from({ length: 20 }, (_, i) => `Seed note ${i}: ${'a'.repeat(290)}`);
+    const actions = [
+      { type: 'replace_memory', notes: seedNotes.slice(0, 18) },
+      { type: 'remember', note: `Overflow note: ${'b'.repeat(400)}` },
+      { type: 'replace_memory', notes: [] },
+      { type: 'replace_memory', notes: [...seedNotes, `Extra note: ${'c'.repeat(300)}`] },
+    ];
+
+    const wake = await executeSupervisorActions(actions, { home });
+    assert.equal(wake.skippedActions?.length, 3);
+    assert.equal(wake.skippedActions?.[0].type, 'remember');
+    assert.match(wake.skippedActions?.[0].reason ?? '', /remember refused:.*exceeds cap/);
+    assert.equal(wake.skippedActions?.[1].type, 'replace_memory');
+    assert.match(wake.skippedActions?.[1].reason ?? '', /replace_memory refused: empty notes list/);
+    assert.equal(wake.skippedActions?.[2].type, 'replace_memory');
+    assert.match(wake.skippedActions?.[2].reason ?? '', /replace_memory refused:.*exceeds cap/);
+
+    const formatted = formatChatResult({
+      sessionId: 'sess-mem',
+      resumed: false,
+      turnCount: 1,
+      text: 'Updating memory.',
+      actions,
+      pending: [],
+      wake,
+    });
+    assert.match(formatted, /^applied replace_memory$/m);
+    assert.match(formatted, /^skipped remember: remember refused:.*exceeds cap/m);
+    assert.match(formatted, /^skipped replace_memory: replace_memory refused: empty notes list/m);
+    assert.match(formatted, /^skipped replace_memory: replace_memory refused:.*exceeds cap/m);
+    assert.doesNotMatch(formatted, /^applied remember$/m);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
