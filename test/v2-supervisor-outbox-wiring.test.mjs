@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import { openOutbox, outboxPath } from '../runtime/outbox.ts';
 import { addProject, dataRoot, emptyState, saveState } from '../runtime/registry.ts';
 import { supervise } from '../runtime/supervisor.ts';
 import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
+import { createDefaultOutboxSink, loadWebhookAdapters } from '../runtime/supervisor-outbox.ts';
 
 function fakeBinding(decide = () => 'Noted.\n```roundtable-directives\n{"actions":[{"type":"hold","reason":"ok"}]}\n```\n') {
   const calls = [];
@@ -341,6 +342,112 @@ test('cli supervise and status work cleanly with no webhook configured', async (
     assert.equal(statusErr.text(), '');
     assert.match(statusOut.text(), /acme\/app/);
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadWebhookAdapters skips invalid channel, webhookUrl, and env URLs with best-effort onNote', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-invalid-url-'));
+  try {
+    const root = dataRoot(home);
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      join(root, 'supervisor.json'),
+      JSON.stringify({
+        webhookUrl: 'ftp://invalid.example.com/default',
+        channels: {
+          slack: 'https://hooks.example.com/slack',
+          broken: 'not-a-valid-url',
+          default: 'https://hooks.example.com/default',
+        },
+      }),
+    );
+
+    const notes = [];
+    const adapters = await loadWebhookAdapters(
+      home,
+      { SOLOSTEWARD_WEBHOOK_URL: '://malformed-env-url' },
+      {
+        onNote: (line) => {
+          notes.push(line);
+        },
+      },
+    );
+
+    assert.ok(adapters.slack);
+    assert.ok(adapters.default);
+    assert.equal(adapters.broken, undefined);
+    assert.ok(notes.some((n) => n.includes('channel broken')));
+    assert.ok(notes.some((n) => n.includes('SOLOSTEWARD_WEBHOOK_URL')));
+
+    // Swallows errors thrown by onNote and skips invalid webhookUrl
+    writeFileSync(
+      join(root, 'supervisor.json'),
+      JSON.stringify({
+        webhookUrl: 'ftp://invalid.example.com/default',
+        channels: {
+          slack: 'https://hooks.example.com/slack',
+        },
+      }),
+    );
+    const adaptersWithThrowingNote = await loadWebhookAdapters(
+      home,
+      {},
+      {
+        onNote: () => {
+          throw new Error('note sink failed');
+        },
+      },
+    );
+    assert.ok(adaptersWithThrowingNote.slack);
+    assert.equal(adaptersWithThrowingNote.default, undefined);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('createDefaultOutboxSink().flush() skips invalid webhook URLs and still delivers valid channels', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-flush-invalid-url-'));
+  const slackHook = await startWebhookServer();
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          slack: `${slackHook.baseUrl}/slack`,
+          broken: 'not-a-valid-url',
+        },
+      }),
+    );
+
+    const notes = [];
+    const sink = createDefaultOutboxSink(home, {
+      env: { SOLOSTEWARD_WEBHOOK_URL: 'ftp://unsupported.example.com/hook' },
+      now: () => 1_700_000_000_000,
+      onNote: (line) => {
+        notes.push(line);
+      },
+    });
+
+    sink.enqueue({ id: 'n-slack', channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+    sink.enqueue({ id: 'n-broken', channel: 'broken', kind: 'block', payload: { issue: 2 } });
+
+    const res = await sink.flush();
+    assert.deepEqual(res.delivered, ['n-slack']);
+    assert.deepEqual(res.skipped, ['n-broken']);
+    assert.deepEqual(res.retried, []);
+    assert.deepEqual(res.deadLettered, []);
+    assert.equal(slackHook.received.length, 1);
+    assert.equal(slackHook.received[0].body.id, 'n-slack');
+    assert.ok(notes.some((n) => n.includes('channel broken')));
+    assert.ok(notes.some((n) => n.includes('SOLOSTEWARD_WEBHOOK_URL')));
+
+    const stored = openOutbox(outboxPath(home));
+    assert.equal(stored.get('n-slack')?.status, 'delivered');
+    assert.equal(stored.get('n-broken')?.status, 'pending');
+  } finally {
+    await slackHook.close();
     rmSync(home, { recursive: true, force: true });
   }
 });
