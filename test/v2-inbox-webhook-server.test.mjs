@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { main } from '../runtime/cli.ts';
 import {
+  DEFAULT_INBOUND_MAX_BYTES,
   handleInboundWebhookRequest,
   ingestInboundMessage,
   parseInboundWebhookPayload,
@@ -601,6 +602,180 @@ test('handleInboundWebhookRequest settles cleanly when req closes before end wit
     assert.equal(parsed.ok, false);
     assert.match(parsed.error, /aborted/);
     assert.equal(openSupervisorInbox(home).list().length, 0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('optionalIssueNumber rejects booleans, objects/arrays, unsafe integers, and non-integer strings, normalizes -0, and treats blank strings as undefined', () => {
+  for (const invalid of [true, false, [], [42], {}, 1e20, Number.MAX_SAFE_INTEGER + 1, '9007199254740992', '1.5', 'abc', '-1', '+1', '1e2', '0x10', -1, 1.5, NaN, Infinity]) {
+    assert.throws(
+      () => parseInboundWebhookPayload({ text: 'ok', issue: invalid }),
+      TypeError,
+      `expected TypeError for issue=${String(invalid)}`,
+    );
+  }
+
+  for (const blank of [undefined, null, '', '   \t\n  ']) {
+    const parsed = parseInboundWebhookPayload({ text: 'ok', issue: blank });
+    assert.equal(parsed.issue, undefined);
+  }
+
+  const negZero = parseInboundWebhookPayload({ text: 'ok', issue: -0 });
+  assert.equal(Object.is(negZero.issue, 0), true);
+
+  const strZero = parseInboundWebhookPayload({ text: 'ok', issue: ' 0 ' });
+  assert.equal(Object.is(strZero.issue, 0), true);
+
+  const strNum = parseInboundWebhookPayload({ text: 'ok', issue: ' 42 ' });
+  assert.equal(strNum.issue, 42);
+});
+
+test('parseInboundWebhookPayload ignores inherited properties via Object.hasOwn in firstNonEmptyString', () => {
+  const proto = { text: 'from proto', channel: 'proto-chan', sender: 'proto-sender', slug: 'proto-slug' };
+  const missingOwnText = Object.create(proto);
+  assert.throws(() => parseInboundWebhookPayload(missingOwnText), /inbound message text is required/);
+
+  const ownTextOnly = Object.assign(Object.create(proto), { text: 'own text' });
+  const parsed = parseInboundWebhookPayload(ownTextOnly);
+  assert.equal(parsed.text, 'own text');
+  assert.equal(parsed.channel, undefined);
+  assert.equal(parsed.sender, undefined);
+  assert.equal(parsed.slug, undefined);
+});
+
+test('ingestInboundMessage rejects non-object input and safely ignores non-string optional fields', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-ingest-guard-'));
+  try {
+    for (const badInput of [null, undefined, 'hello', 42, true, []]) {
+      assert.throws(() => ingestInboundMessage(home, badInput), TypeError);
+    }
+
+    const res = ingestInboundMessage(home, {
+      text: '  hello world  ',
+      channel: 123,
+      sender: { id: 1 },
+      externalId: ['ext-1'],
+      createdAt: true,
+      slug: 456,
+      supervisor: 789,
+      issue: -0,
+    });
+
+    assert.equal(res.deduplicated, false);
+    assert.equal(res.notice.channel, 'default');
+    assert.equal(res.notice.sender, undefined);
+    assert.equal(res.notice.externalId, undefined);
+    assert.equal(res.notice.slug, undefined);
+    assert.equal(Object.is(res.notice.issue, 0), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('handleInboundWebhookRequest falls through past blank auth scheme and checks uppercased method', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-req-hardening-'));
+  const sharedKey = ['secret', 'key', '123'].join('-');
+
+  function makeMockReq(method, headers, bodyText) {
+    const req = new PassThrough();
+    Object.assign(req, {
+      method,
+      url: '/',
+      headers: { 'content-type': 'application/json', ...headers },
+      complete: true,
+    });
+    if (bodyText !== undefined) {
+      queueMicrotask(() => req.end(bodyText));
+    }
+    return req;
+  }
+
+  function makeMockRes() {
+    return {
+      statusCode: 0,
+      body: '',
+      writableEnded: false,
+      destroyed: false,
+      writeHead(code) {
+        this.statusCode = code;
+        return this;
+      },
+      end(chunk) {
+        if (chunk) this.body += String(chunk);
+        this.writableEnded = true;
+      },
+    };
+  }
+
+  try {
+    // Blank auth scheme falls through to x-solosteward-secret
+    const req1 = makeMockReq(
+      'post',
+      {
+        authorization: `${AUTH_SCHEME}    `,
+        'x-solosteward-secret': sharedKey,
+      },
+      JSON.stringify({ text: 'lowercase post + blank auth fallback', externalId: 'hb-1' }),
+    );
+    const res1 = makeMockRes();
+    await handleInboundWebhookRequest(req1, res1, { home, ['secret']: sharedKey });
+    assert.equal(res1.statusCode, 200);
+    assert.equal(JSON.parse(res1.body).ok, true);
+
+    // Blank auth scheme falls through to x-roundtable-secret
+    const req2 = makeMockReq(
+      'POST',
+      {
+        authorization: `${AUTH_SCHEME}\t  `,
+        'x-roundtable-secret': sharedKey,
+      },
+      JSON.stringify({ text: 'blank auth fallback to rt', externalId: 'hb-2' }),
+    );
+    const res2 = makeMockRes();
+    await handleInboundWebhookRequest(req2, res2, { home, ['secret']: sharedKey });
+    assert.equal(res2.statusCode, 200);
+    assert.equal(JSON.parse(res2.body).ok, true);
+
+    // Blank auth scheme with no fallback headers -> 401
+    const req3 = makeMockReq('POST', { authorization: `${AUTH_SCHEME}   ` }, JSON.stringify({ text: 'no fallback' }));
+    const res3 = makeMockRes();
+    await handleInboundWebhookRequest(req3, res3, { home, ['secret']: sharedKey });
+    assert.equal(res3.statusCode, 401);
+
+    // Missing method defaults to GET -> 405
+    const req4 = makeMockReq(undefined, {}, undefined);
+    const res4 = makeMockRes();
+    await handleInboundWebhookRequest(req4, res4, { home });
+    assert.equal(res4.statusCode, 405);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('maxBytes falls back to DEFAULT_INBOUND_MAX_BYTES for non-finite or non-positive values', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-maxbytes-'));
+  try {
+    for (const badMax of [NaN, Infinity, -Infinity, 0, -100]) {
+      const server = await startInboundWebhookServer({ home, maxBytes: badMax });
+      try {
+        const okRes = await fetch(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: `ok-${String(badMax)}` }),
+        });
+        assert.equal(okRes.status, 200);
+
+        const oversizeRes = await fetch(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: 'x'.repeat(DEFAULT_INBOUND_MAX_BYTES + 100) }),
+        });
+        assert.equal(oversizeRes.status, 413);
+      } finally {
+        await server.close();
+      }
+    }
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
