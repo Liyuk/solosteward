@@ -14,7 +14,7 @@ import {
   runLaneCycle,
 } from '../runtime/lanes.ts';
 import { adoptOrphans, applyQuota, block, claimFree, release } from '../runtime/lanes/claim.ts';
-import { reconcile } from '../runtime/lanes/reconcile.ts';
+import { reconcile, tryRecoverGreenPull } from '../runtime/lanes/reconcile.ts';
 import { merge, openPr } from '../runtime/lanes/stages-pr.ts';
 import { defaultProjectConfig } from '../runtime/project-config.ts';
 import { emptyState } from '../runtime/registry.ts';
@@ -1023,4 +1023,125 @@ test('merge() logs error and still releases lane when defaultHead() throws after
   assert.equal(lane.head, null);
   assert.equal(lane.stage, 'idle');
   assert.equal(removedLabels.includes('ss:wip'), true);
+});
+
+test('runLaneCycle save() recovers after a transient deps.save() rejection without poisoning later saves', async () => {
+  const config = makeConfig();
+  const state = emptyState(1);
+  const lane = state.lanes[0];
+  lane.issue = 1387;
+  lane.title = 'Recover save chain';
+  lane.stage = 'ci-wait';
+  lane.pr = 500;
+  lane.head = 'sha-1387';
+
+  const issue = {
+    number: 1387,
+    title: 'Recover save chain',
+    body: 'Files: runtime/lanes.ts\n',
+    labels: ['ss:go', 'ss:wip'],
+    state: 'open',
+  };
+  const pr = {
+    number: 500,
+    branch: 'ss/1387',
+    headSha: 'sha-1387',
+    merged: false,
+    body: 'Closes #1387\n',
+  };
+
+  let saveAttempts = 0;
+  const logs = [];
+
+  const result = await runLaneCycle({
+    config,
+    state,
+    log(line) { logs.push(line); },
+    async save() {
+      saveAttempts += 1;
+      if (saveAttempts === 3) {
+        throw new Error('transient disk error');
+      }
+    },
+    forge: {
+      async listIssues() { return [issue]; },
+      async findPull(branch) { return branch === 'ss/1387' ? pr : null; },
+      async checks() { return [{ name: 'ci', status: 'in_progress', conclusion: null }]; },
+      async listComments() { return []; },
+    },
+    git: {},
+  });
+
+  assert.deepEqual(result, { restart: false });
+  assert.equal(saveAttempts, 4);
+  assert.equal(lane.alive, false);
+  assert.equal(lane.lastLog, 'transient disk error');
+  assert.equal(logs.includes('transient disk error'), true);
+});
+
+test('tryRecoverGreenPull() leaves lane.pr and lane.head unchanged when recovery is declined, and updates them when green and mergeable', async () => {
+  const config = makeConfig();
+  let checks = [{ name: 'ci', status: 'completed', conclusion: 'failure' }];
+  let pr = {
+    number: 99,
+    branch: 'ss/1387',
+    headSha: 'sha-pr-old',
+    merged: false,
+    body: 'Closes #1387\n',
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+  };
+
+  const rt = {
+    deps: {},
+    config,
+    forge: {
+      async findPull(branch) { return branch === 'ss/1387' ? pr : null; },
+      async checks() { return checks; },
+    },
+    git: {},
+  };
+
+  // Case 1: PR checks are red -> declined, lane.pr and lane.head stay untouched
+  const laneRed = {
+    ...emptyState(1).lanes[0],
+    issue: 1387,
+    stage: 'local-check',
+    pr: null,
+    head: 'sha-local-unpushed',
+  };
+  assert.equal(await tryRecoverGreenPull(rt, laneRed), null);
+  assert.equal(laneRed.pr, null);
+  assert.equal(laneRed.head, 'sha-local-unpushed');
+  assert.equal(laneRed.stage, 'local-check');
+
+  // Case 2: PR checks are green but PR is conflicting -> declined, lane.pr and lane.head stay untouched
+  checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }];
+  pr = { ...pr, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' };
+  const laneConflict = {
+    ...emptyState(1).lanes[0],
+    issue: 1387,
+    stage: 'fix',
+    pr: 10,
+    head: 'sha-local-unpushed',
+  };
+  assert.equal(await tryRecoverGreenPull(rt, laneConflict), null);
+  assert.equal(laneConflict.pr, 10);
+  assert.equal(laneConflict.head, 'sha-local-unpushed');
+  assert.equal(laneConflict.stage, 'fix');
+
+  // Case 3: PR checks are green and PR is mergeable -> recovered, lane.pr and lane.head updated
+  pr = { ...pr, headSha: 'sha-pr-new', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' };
+  const laneGreen = {
+    ...emptyState(1).lanes[0],
+    issue: 1387,
+    stage: 'local-check',
+    pr: null,
+    head: 'sha-local-unpushed',
+  };
+  assert.equal(await tryRecoverGreenPull(rt, laneGreen), 'continue');
+  assert.equal(laneGreen.pr, 99);
+  assert.equal(laneGreen.head, 'sha-pr-new');
+  assert.equal(laneGreen.stage, 'review');
+  assert.equal(laneGreen.lastLog, 'recovered green PR #99');
 });
