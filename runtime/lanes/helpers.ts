@@ -315,3 +315,40 @@ export function runSpawn(
     child.on('close', (code) => { clearTimeout(timer); finish(code ?? 1); });
   });
 }
+
+const DEFAULT_WORKTREE_PRUNE_INTERVAL_MS = 15 * 60 * 1000;
+const lastWorktreePruneAt = new WeakMap<LaneGit, number>();
+
+export async function cleanupLaneWorktree(rt: LaneRuntime, issue: number, branch?: string): Promise<void> {
+  if (!rt.git?.removeWorktree) return;
+  try {
+    await rt.git.removeWorktree(issue, branch);
+  } catch (err) {
+    rt.log(`lane worktree cleanup failed for #${issue}: ${oneLine(err instanceof Error ? err.message : String(err))}`);
+  }
+}
+
+export async function maybePruneStaleWorktrees(
+  git: LaneGit,
+  lanes: LaneState[],
+  nowMs: () => number,
+  log: (line: string) => void,
+  intervalMs: number = DEFAULT_WORKTREE_PRUNE_INTERVAL_MS,
+): Promise<number> {
+  if (!git.pruneWorktrees) return 0;
+  const now = nowMs();
+  const prev = lastWorktreePruneAt.get(git);
+  if (prev != null && now - prev < intervalMs) return 0;
+  lastWorktreePruneAt.set(git, now);
+  const activeIssues = new Set(
+    lanes.map((lane) => lane.issue).filter((issue): issue is number => issue != null),
+  );
+  try {
+    const removed = await git.pruneWorktrees(activeIssues);
+    if (removed > 0) log(`pruned ${removed} stale worktree${removed === 1 ? '' : 's'}`);
+    return removed;
+  } catch (err) {
+    log(`stale worktree prune failed: ${oneLine(err instanceof Error ? err.message : String(err))}`);
+    return 0;
+  }
+}

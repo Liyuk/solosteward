@@ -1,6 +1,6 @@
 /** Production git client: issue worktrees live under the project state directory. */
 import { execFile as execFileCb } from 'node:child_process';
-import { mkdir, realpath } from 'node:fs/promises';
+import { mkdir, readdir, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -81,6 +81,29 @@ async function remoteBranchExists(opts: GitGitHubOptions, branch: string): Promi
     return true;
   } catch {
     return false;
+  }
+}
+
+function isLaneBranch(branch: string, base: string): boolean {
+  return Boolean(branch) && branch !== base && /^(?:ss|rt)\/\d+$/.test(branch);
+}
+
+async function isBranchMerged(opts: GitGitHubOptions, branch: string, targetRef: string): Promise<boolean> {
+  try {
+    await git(['merge-base', '--is-ancestor', `refs/heads/${branch}`, targetRef], opts);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function worktreeBranch(opts: GitGitHubOptions, worktree: string): Promise<string | null> {
+  try {
+    const out = await git(['-C', worktree, 'symbolic-ref', '--short', 'HEAD'], opts);
+    const branch = out.trim();
+    return branch || null;
+  } catch {
+    return null;
   }
 }
 
@@ -230,6 +253,71 @@ export async function createGitClient(opts: GitGitHubOptions) {
 
     async defaultBranchName() {
       return defaultBranch(opts);
+    },
+
+    async removeWorktree(issue: number, branch?: string): Promise<void> {
+      const path = join(worktreesRoot, String(issue));
+      if (await hasWorktree(opts, path)) {
+        try {
+          await git(['worktree', 'remove', '--force', path], opts);
+        } catch {
+          // Directory may already be gone on disk; rm + prune below will clean up.
+        }
+      }
+      await rm(path, { recursive: true, force: true });
+      await git(['worktree', 'prune'], opts);
+      if (branch) {
+        const base = await defaultBranch(opts);
+        if (isLaneBranch(branch, base) && await branchExists(opts, branch)) {
+          await git(['branch', '-D', branch], opts);
+        }
+      }
+    },
+
+    async pruneWorktrees(activeIssues: Set<number>): Promise<number> {
+      let entries;
+      try {
+        entries = await readdir(worktreesRoot, { withFileTypes: true });
+      } catch {
+        return 0;
+      }
+      const base = await defaultBranch(opts);
+      const targetRef = `refs/remotes/origin/${base}`;
+      try {
+        await git(['fetch', 'origin', base], opts);
+      } catch {
+        // Offline or transient fetch failure: fall back to existing origin/<base> ref if present.
+      }
+      try {
+        await git(['rev-parse', '--verify', '--quiet', targetRef], opts);
+      } catch {
+        return 0;
+      }
+      let removed = 0;
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+        const issue = Number(entry.name);
+        if (activeIssues.has(issue)) continue;
+        const path = join(worktreesRoot, entry.name);
+        let branch = await worktreeBranch(opts, path);
+        if (!branch) {
+          for (const candidate of [`ss/${issue}`, `rt/${issue}`]) {
+            if (await branchExists(opts, candidate)) {
+              branch = candidate;
+              break;
+            }
+          }
+        }
+        if (!branch || !isLaneBranch(branch, base)) continue;
+        if (!(await isBranchMerged(opts, branch, targetRef))) continue;
+        try {
+          await this.removeWorktree(issue, branch);
+          removed += 1;
+        } catch {
+          // Best-effort sweep: continue pruning remaining orphaned worktrees.
+        }
+      }
+      return removed;
     },
   };
 }
