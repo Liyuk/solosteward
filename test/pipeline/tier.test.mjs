@@ -15,7 +15,7 @@ import {
   runCompletionMerge,
 } from '../../runtime/completion.ts';
 import { openInbox } from '../../runtime/inbox.ts';
-import { mergeTier, pathMatches } from '../../runtime/intake.ts';
+import { bodyHasField, mergeTier, pathMatches } from '../../runtime/intake.ts';
 import { issueBranchName, reviewJournalId } from '../../runtime/pipeline.ts';
 
 const E2E = 'e2e';
@@ -383,4 +383,47 @@ test('DEFAULT_SETTINGS.safetyPaths includes split runtime directories and classi
   );
   assert.equal(outcome, 'approve-first');
   assert.equal(state.squashCount, 0);
+});
+
+test('bodyHasField escapes regex metacharacters and matches literally', () => {
+  assert.equal(bodyHasField('Test.Case: foo', 'Test.Case'), true);
+  assert.equal(bodyHasField('TestXCase: foo', 'Test.Case'), false);
+  assert.equal(bodyHasField('C++: yes', 'C++'), true);
+  assert.equal(bodyHasField('CCC: yes', 'C++'), false);
+  assert.equal(bodyHasField('Area (main): core', 'Area (main):'), true);
+  assert.equal(bodyHasField('Tag[0]: value', 'Tag[0]'), true);
+  assert.equal(bodyHasField('Other: value', 'Broken('), false);
+  assert.equal(bodyHasField('Other: value', 'Broken['), false);
+  assert.equal(bodyHasField('Other: value', 'Broken\\'), false);
+});
+
+test('pathMatches normalizes backslashes, leading ./, repeated slashes, and dot segments', () => {
+  assert.equal(pathMatches('.github/workflows/**', './.github/workflows/ci.yml'), true);
+  assert.equal(pathMatches('.github/workflows/**', 'src/../.github/workflows/ci.yml'), true);
+  assert.equal(pathMatches('.github/workflows/ci.yml', 'src/../.github//workflows/./ci.yml'), true);
+  assert.equal(pathMatches('.\\docs\\**', 'docs\\guide\\index.md'), true);
+  assert.equal(pathMatches('docs//sub/../**', './docs/readme.md'), true);
+  assert.equal(pathMatches('runtime/pipeline/', 'runtime\\pipeline\\adapter.ts'), true);
+  assert.equal(pathMatches('docs/**', 'docs/../../secret'), false);
+});
+
+test('mergeTier prevents non-canonical safetyPaths bypasses and keeps traversal paths out of auto-silent', () => {
+  const settings = {
+    merge: {
+      autoPaths: ['docs/**', '../**'],
+      safetyPaths: ['.github/workflows/**', 'runtime/completion.ts'],
+    },
+  };
+
+  assert.equal(mergeTier(['./.github/workflows/ci.yml'], settings), 'approve-first');
+  assert.equal(mergeTier(['src/../.github/workflows/ci.yml'], settings), 'approve-first');
+  assert.equal(mergeTier(['runtime\\completion.ts'], settings), 'approve-first');
+  assert.equal(mergeTier(['docs/../runtime/completion.ts'], settings), 'approve-first');
+
+  assert.equal(mergeTier(['../secret'], settings), 'approve-first');
+  assert.equal(mergeTier(['docs/../../secret'], settings), 'approve-first');
+  assert.equal(mergeTier(['..'], settings), 'approve-first');
+  assert.equal(mergeTier(['/etc/passwd'], settings), 'approve-first');
+
+  assert.equal(mergeTier(['./docs//sub/../guide.md'], settings), 'auto-silent');
 });
