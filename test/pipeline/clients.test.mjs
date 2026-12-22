@@ -686,3 +686,60 @@ test('updateFromDefault aborts and returns conflict on genuine merge conflict wi
   assert.equal(res.head, headBefore);
   assert.equal(execFileSync(GIT, ['-C', wt, 'status', '--porcelain'], { encoding: 'utf8', env: isolatedEnv }).trim(), '');
 });
+
+test('listCheckRuns breaks same-timestamp started_at ties by higher id', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && args[1].includes('/check-runs')) {
+  writeFileSync(1, JSON.stringify({ check_runs: [
+    { name: 'ci', status: 'completed', conclusion: 'failure', id: 100, started_at: '2026-01-01T00:00:00Z' },
+    { name: 'ci', status: 'completed', conclusion: 'success', id: 200, started_at: '2026-01-01T00:00:00Z' },
+    { name: 'lint', status: 'completed', conclusion: 'success', id: 300, started_at: '2026-01-01T00:00:00Z' },
+    { name: 'lint', status: 'completed', conclusion: 'failure', id: 150, started_at: '2026-01-01T00:00:00Z' },
+  ] }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  const checks = await forge.listCheckRuns('headsha');
+  const ci = checks.find((c) => c.name === 'ci');
+  const lint = checks.find((c) => c.name === 'lint');
+  assert.equal(ci.runId, '200');
+  assert.equal(ci.conclusion, 'success');
+  assert.equal(lint.runId, '300');
+  assert.equal(lint.conclusion, 'success');
+});
+
+test('listOpenIssues passes --limit 200', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'issue' && args[1] === 'list') {
+  writeFileSync(1, JSON.stringify([
+    { number: 42, body: 'issue body', labels: [{ name: 'bug' }] },
+  ]));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  const issues = await forge.listOpenIssues();
+  assert.deepEqual(issues, [{ number: 42, body: 'issue body', labels: ['bug'] }]);
+  const calls = readLog(ghLog).filter((row) => row[0] === 'issue' && row[1] === 'list');
+  assert.equal(calls.length, 1);
+  const limitIdx = calls[0].indexOf('--limit');
+  assert.ok(limitIdx >= 0, `expected --limit in ${JSON.stringify(calls[0])}`);
+  assert.equal(calls[0][limitIdx + 1], '200');
+});
