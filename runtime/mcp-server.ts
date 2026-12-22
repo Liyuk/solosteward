@@ -185,6 +185,7 @@ function redactHome(text: string, home: string): string {
 }
 
 function optionalNonEmptyString(args: Record<string, unknown>, key: string): string | undefined {
+  if (!Object.hasOwn(args, key)) return undefined;
   const value = args[key];
   if (value === undefined) return undefined;
   if (typeof value !== 'string') {
@@ -195,7 +196,7 @@ function optionalNonEmptyString(args: Record<string, unknown>, key: string): str
 }
 
 function requiredNonEmptyString(args: Record<string, unknown>, key: string): string {
-  const value = args[key];
+  const value = Object.hasOwn(args, key) ? args[key] : undefined;
   if (typeof value !== 'string' || !value.trim()) {
     throw new TypeError(`${key} must be a non-empty string`);
   }
@@ -203,6 +204,7 @@ function requiredNonEmptyString(args: Record<string, unknown>, key: string): str
 }
 
 function optionalNonNegativeInt(args: Record<string, unknown>, key: string): number | undefined {
+  if (!Object.hasOwn(args, key)) return undefined;
   const value = args[key];
   if (value === undefined) return undefined;
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
@@ -553,10 +555,10 @@ export async function runMcpServer(opts: McpServerOptions): Promise<number> {
   const handleMessage = createMcpRequestHandler(opts);
   const stdin = opts.stdin;
   const stdout = opts.stdout;
-  const maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
-  if (!Number.isFinite(maxLineBytes) || maxLineBytes <= 0) {
-    throw new RangeError('maxLineBytes must be a positive finite number');
-  }
+  const maxLineBytes =
+    typeof opts.maxLineBytes === 'number' && Number.isFinite(opts.maxLineBytes) && opts.maxLineBytes > 0
+      ? opts.maxLineBytes
+      : DEFAULT_MAX_LINE_BYTES;
 
   if (opts.abortSignal?.aborted) return 0;
 

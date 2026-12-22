@@ -379,7 +379,7 @@ test('MCP tools reject unknown arguments per additionalProperties: false and gua
     assert.equal(errRes?.result?.content?.[0]?.text, 'text must be a non-empty string');
 
     // optionalNonNegativeInt rejects unsafe integers (> Number.MAX_SAFE_INTEGER).
-    for (const unsafeIssue of [Number.MAX_SAFE_INTEGER + 1, 1e20, -1, 1.5]) {
+    for (const unsafeIssue of [Number.MAX_SAFE_INTEGER + 1, 1e20, 1e25, -1, 1.5]) {
       const issueErr = await handle(JSON.stringify({
         jsonrpc: '2.0',
         id: 100,
@@ -499,6 +499,32 @@ test('runMcpServer bounds line buffer and recovers cleanly after oversized lines
     assert.deepEqual(responses[3], { jsonrpc: '2.0', id: 2, result: {} });
     assert.equal(responses[4].id, null);
     assert.equal(responses[4].error.code, JSONRPC_INVALID_REQUEST);
+  });
+});
+
+test('runMcpServer falls back to DEFAULT_MAX_LINE_BYTES on non-finite or non-positive maxLineBytes', async () => {
+  await withTempHome(async ({ home }) => {
+    for (const invalidMax of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const stdin = new PassThrough();
+      const stdout = makeStreamWriter();
+      const stderr = makeStreamWriter();
+
+      const exitPromise = runMcpServer({
+        home,
+        stdin,
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+        maxLineBytes: invalidMax,
+      });
+
+      stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`);
+      stdin.end();
+
+      const code = await exitPromise;
+      assert.equal(code, 0);
+      assert.equal(stderr.text(), '');
+      assert.deepEqual(stdout.lines(), [{ jsonrpc: '2.0', id: 1, result: {} }]);
+    }
   });
 });
 
