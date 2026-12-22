@@ -110,30 +110,60 @@ type Yaml = string | number | boolean | null | Yaml[] | { [key: string]: Yaml };
 
 type YamlLine = { indent: number; text: string };
 
+function stripInlineComment(body: string): string {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quote === '"') {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ' ' && body[i + 1] === '#') {
+      return body.slice(0, i).trim();
+    }
+  }
+  return body;
+}
+
 function tokenizeYaml(text: string): YamlLine[] {
   const lines: YamlLine[] = [];
   for (const raw of text.split(/\r?\n/)) {
     if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
     const indent = raw.length - raw.trimStart().length;
-    let body = raw.trim();
-    if (!body.startsWith('"') && !body.startsWith("'")) {
-      const cut = body.indexOf(' #');
-      if (cut >= 0) body = body.slice(0, cut).trim();
-    }
+    const body = stripInlineComment(raw.trim());
     if (body) lines.push({ indent, text: body });
   }
   return lines;
 }
 
-function parseScalar(token: string): Yaml {
-  if ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'"))) {
-    return token.slice(1, -1);
+function parseScalar(scalar: string): Yaml {
+  if (scalar.length >= 2 && scalar.startsWith('"') && scalar.endsWith('"')) {
+    try {
+      return JSON.parse(scalar) as string;
+    } catch {
+      return scalar.slice(1, -1);
+    }
   }
-  if (token === 'true') return true;
-  if (token === 'false') return false;
-  if (token === 'null' || token === '~') return null;
-  if (/^-?\d+$/.test(token)) return Number(token);
-  return token;
+  if (scalar.length >= 2 && scalar.startsWith("'") && scalar.endsWith("'")) {
+    return scalar.slice(1, -1);
+  }
+  if (scalar === '[]') return [];
+  if (scalar === 'true') return true;
+  if (scalar === 'false') return false;
+  if (scalar === 'null' || scalar === '~') return null;
+  if (/^-?\d+$/.test(scalar)) return Number(scalar);
+  return scalar;
 }
 
 function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value: Yaml; next: number } {
@@ -193,8 +223,8 @@ function asStringList(value: Yaml | undefined): string[] {
 }
 
 function applyHarnessPreset(role: RoleConfig): RoleConfig {
+  if (!Object.hasOwn(HARNESS_PRESETS, role.harness)) return role;
   const preset = HARNESS_PRESETS[role.harness];
-  if (!preset) return role;
   return {
     ...role,
     harness: 'command',
@@ -243,10 +273,16 @@ export function projectConfigFromDocument(value: Yaml): ProjectConfig {
   const escalation = asString(root.escalationModel);
   if (escalation) config.escalationModel = escalation;
   config.pinAfterMerge = root.pinAfterMerge === true;
-  if (typeof root.quotaFiveHourMin === 'number') config.quotaFiveHourMin = root.quotaFiveHourMin;
-  if (typeof root.quotaWeeklyMin === 'number') config.quotaWeeklyMin = root.quotaWeeklyMin;
-  if (typeof root.cycleMs === 'number' && root.cycleMs >= 1000) config.cycleMs = root.cycleMs;
-  if (typeof root.maxFixRounds === 'number' && root.maxFixRounds >= 1) {
+  if (typeof root.quotaFiveHourMin === 'number' && Number.isFinite(root.quotaFiveHourMin) && root.quotaFiveHourMin >= 0) {
+    config.quotaFiveHourMin = root.quotaFiveHourMin;
+  }
+  if (typeof root.quotaWeeklyMin === 'number' && Number.isFinite(root.quotaWeeklyMin) && root.quotaWeeklyMin >= 0) {
+    config.quotaWeeklyMin = root.quotaWeeklyMin;
+  }
+  if (typeof root.cycleMs === 'number' && Number.isFinite(root.cycleMs) && root.cycleMs >= 1000) {
+    config.cycleMs = root.cycleMs;
+  }
+  if (typeof root.maxFixRounds === 'number' && Number.isFinite(root.maxFixRounds) && root.maxFixRounds >= 1) {
     config.maxFixRounds = Math.floor(root.maxFixRounds);
   }
   const askTimeout = asString(root.askTimeout);
@@ -321,7 +357,15 @@ export async function loadProjectConfig(checkout: string): Promise<ProjectConfig
 }
 
 function yamlQuote(value: string): string {
-  if (/[:#\n]/.test(value) || value === '' || value.startsWith(' ')) return JSON.stringify(value);
+  if (
+    /[:#\n\r\t"\\']/.test(value) ||
+    value === '' ||
+    value === '[]' ||
+    value.startsWith(' ') ||
+    value.endsWith(' ')
+  ) {
+    return JSON.stringify(value);
+  }
   return value;
 }
 

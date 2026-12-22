@@ -8,12 +8,19 @@ import test from 'node:test';
 import { createHarness } from '../runtime/harness.ts';
 import {
   configCandidates,
+  DEFAULT_CYCLE_MS,
+  DEFAULT_FIX_ROUNDS,
+  DEFAULT_QUOTA_FIVE_HOUR,
+  DEFAULT_QUOTA_WEEKLY,
+  defaultProjectConfig,
   findConfigPath,
+  formatProjectConfig,
   globalConfigFromDocument,
   HARNESS_PRESETS,
   loadProjectConfig,
   parseConfigDocument,
   projectConfigFromDocument,
+  projectConfigFromSettings,
 } from '../runtime/project-config.ts';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -368,4 +375,120 @@ test('command harness exposes SOLOSTEWARD_* env vars alongside legacy ROUNDTABLE
   assert.equal(sessionEnv.ROUNDTABLE_SESSION_ID, 'sess-123');
   assert.equal(sessionEnv.SOLOSTEWARD_RESUME, '1');
   assert.equal(sessionEnv.ROUNDTABLE_RESUME, '1');
+});
+
+test('formatProjectConfig -> parseConfigDocument -> projectConfigFromDocument round-trips special strings and empty lists', () => {
+  const original = defaultProjectConfig();
+  original.checkCommand = 'echo "a # b" && printf \'c # d\' && echo "line1\\nline2\\\\end"';
+  original.lanes = 2;
+  original.sensitivePaths = [];
+  original.requiredChecks = [];
+  original.fallbackModel = '"quoted"';
+  original.escalationModel = "'single'\\path";
+  original.roles.implementer = {
+    harness: 'command',
+    model: 'm-1',
+    command: 'sh -c "echo \\"hi # there\\"\\nprintf \'ok\\\\done\'"',
+  };
+  original.roles.reviewer = { harness: 'command', model: 'm-2', command: 'echo review #1' };
+  original.roles.fixer = { harness: 'command', model: 'm-3', command: 'echo fix' };
+  original.roles.splitter = { ...original.roles.implementer };
+
+  const yaml = formatProjectConfig(original);
+  const parsedDoc = parseConfigDocument(yaml);
+  assert.deepEqual(parsedDoc.sensitivePaths, []);
+  assert.deepEqual(parsedDoc.requiredChecks, []);
+
+  const roundTripped = projectConfigFromDocument(parsedDoc);
+  assert.equal(roundTripped.checkCommand, original.checkCommand);
+  assert.deepEqual(roundTripped.sensitivePaths, []);
+  assert.deepEqual(roundTripped.requiredChecks, []);
+  assert.equal(roundTripped.fallbackModel, original.fallbackModel);
+  assert.equal(roundTripped.escalationModel, original.escalationModel);
+  assert.equal(roundTripped.roles.implementer.command, original.roles.implementer.command);
+  assert.equal(roundTripped.roles.reviewer.command, original.roles.reviewer.command);
+});
+
+test('parseConfigDocument strips inline comments only outside quotes and decodes JSON escapes with slice fallback', () => {
+  const doc = parseConfigDocument(`
+checkCommand: "echo \\"a # b\\" && echo \\\\" # trailing comment
+fallbackModel: 'single # kept' # outside single quotes
+escalationModel: unquoted # strip this
+askTimeout: "invalid \\x escape" # fallback to slice
+sensitivePaths: []
+requiredChecks:
+  - "ci # check" # item comment
+`);
+  assert.equal(doc.checkCommand, 'echo "a # b" && echo \\');
+  assert.equal(doc.fallbackModel, 'single # kept');
+  assert.equal(doc.escalationModel, 'unquoted');
+  assert.equal(doc.askTimeout, 'invalid \\x escape');
+  assert.deepEqual(doc.sensitivePaths, []);
+  assert.deepEqual(doc.requiredChecks, ['ci # check']);
+});
+
+test('applyHarnessPreset ignores Object.prototype keys via Object.hasOwn()', () => {
+  for (const key of ['toString', 'constructor', 'valueOf', 'hasOwnProperty']) {
+    const doc = parseConfigDocument(`
+checkCommand: npm test
+roles:
+  implementer:
+    harness: ${key}
+    model: m-test
+`);
+    const config = projectConfigFromDocument(doc);
+    assert.equal(config.roles.implementer.harness, key);
+    assert.equal(config.roles.implementer.command, undefined);
+
+    const globalCfg = globalConfigFromDocument(parseConfigDocument(`
+supervisor:
+  harness: ${key}
+  model: m-sup
+`));
+    assert.equal(globalCfg.supervisor?.harness, key);
+    assert.equal(globalCfg.supervisor?.command, undefined);
+
+    const migrated = projectConfigFromSettings({
+      roles: { implementer: { harness: key, model: 'm-test' } },
+    });
+    assert.equal(migrated.roles.implementer.harness, key);
+    assert.equal(migrated.roles.implementer.command, undefined);
+  }
+});
+
+test('projectConfigFromDocument falls back to defaults for non-finite and out-of-range numeric fields', () => {
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1]) {
+    const cfg = projectConfigFromDocument({
+      quotaFiveHourMin: bad,
+      quotaWeeklyMin: bad,
+      cycleMs: bad,
+      maxFixRounds: bad,
+    });
+    assert.equal(cfg.quotaFiveHourMin, DEFAULT_QUOTA_FIVE_HOUR);
+    assert.equal(cfg.quotaWeeklyMin, DEFAULT_QUOTA_WEEKLY);
+    assert.equal(cfg.cycleMs, DEFAULT_CYCLE_MS);
+    assert.equal(cfg.maxFixRounds, DEFAULT_FIX_ROUNDS);
+  }
+
+  const belowMin = projectConfigFromDocument({
+    quotaFiveHourMin: -0.5,
+    quotaWeeklyMin: -10,
+    cycleMs: 999,
+    maxFixRounds: 0,
+  });
+  assert.equal(belowMin.quotaFiveHourMin, DEFAULT_QUOTA_FIVE_HOUR);
+  assert.equal(belowMin.quotaWeeklyMin, DEFAULT_QUOTA_WEEKLY);
+  assert.equal(belowMin.cycleMs, DEFAULT_CYCLE_MS);
+  assert.equal(belowMin.maxFixRounds, DEFAULT_FIX_ROUNDS);
+
+  const atBoundary = projectConfigFromDocument({
+    quotaFiveHourMin: 0,
+    quotaWeeklyMin: 0,
+    cycleMs: 1000,
+    maxFixRounds: 1.9,
+  });
+  assert.equal(atBoundary.quotaFiveHourMin, 0);
+  assert.equal(atBoundary.quotaWeeklyMin, 0);
+  assert.equal(atBoundary.cycleMs, 1000);
+  assert.equal(atBoundary.maxFixRounds, 1);
 });
