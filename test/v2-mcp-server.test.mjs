@@ -377,6 +377,83 @@ test('MCP tools reject unknown arguments per additionalProperties: false and gua
     }));
     assert.equal(errRes?.result?.isError, true);
     assert.equal(errRes?.result?.content?.[0]?.text, 'text must be a non-empty string');
+
+    // optionalNonNegativeInt rejects unsafe integers (> Number.MAX_SAFE_INTEGER).
+    for (const unsafeIssue of [Number.MAX_SAFE_INTEGER + 1, 1e20, -1, 1.5]) {
+      const issueErr = await handle(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 100,
+        method: 'tools/call',
+        params: { name: 'solosteward_inbox_send', arguments: { text: 'hello', issue: unsafeIssue } },
+      }));
+      assert.equal(issueErr?.result?.isError, true);
+      assert.match(issueErr?.result?.content?.[0]?.text ?? '', /issue must be a non-negative integer/);
+    }
+
+    const safeIssueRes = await handle(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'tools/call',
+      params: { name: 'solosteward_inbox_send', arguments: { text: 'hello safe', issue: Number.MAX_SAFE_INTEGER } },
+    }));
+    assert.equal(safeIssueRes?.result?.isError, undefined);
+    const safeIssuePayload = JSON.parse(safeIssueRes?.result?.content?.[0]?.text ?? '{}');
+    assert.equal(safeIssuePayload.issue, Number.MAX_SAFE_INTEGER);
+  });
+});
+
+test('runMcpServer skips queued execution and stdout writes after abortSignal fires', async () => {
+  await withTempHome(async ({ home, repo }) => {
+    const stdin = new PassThrough();
+    const stdout = makeStreamWriter();
+    const stderr = makeStreamWriter();
+    const controller = new AbortController();
+
+    let firstStarted;
+    const firstStartedPromise = new Promise((resolve) => { firstStarted = resolve; });
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    let calls = 0;
+
+    const exitPromise = runMcpServer({
+      home,
+      cwd: repo,
+      stdin,
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      abortSignal: controller.signal,
+      supervisorBinding: {
+        model: 'stub-model',
+        worktree: repo,
+        adapter: {
+          name: 'stub',
+          async runSession() {
+            calls += 1;
+            if (calls === 1) {
+              firstStarted();
+              await firstGate;
+            }
+            return { ok: true, sessionId: `sess-${calls}`, text: 'ok', exitCode: 0 };
+          },
+        },
+      },
+    });
+
+    stdin.write(
+      `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'solosteward_chat', arguments: { message: 'first' } } })}\n` +
+      `${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'solosteward_chat', arguments: { message: 'second' } } })}\n` +
+      `${JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' })}\n`,
+    );
+
+    await firstStartedPromise;
+    controller.abort();
+    releaseFirst();
+
+    const code = await exitPromise;
+    assert.equal(code, 0);
+    assert.equal(stderr.text(), '');
+    assert.equal(calls, 1);
+    assert.deepEqual(stdout.lines(), []);
   });
 });
 
