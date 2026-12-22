@@ -10,6 +10,7 @@ import {
   loadSupervisorRolePrompt,
   parseSupervisorDirectives,
 } from '../../runtime/supervisor-control.ts';
+import { cleanMemoryNote } from '../../runtime/supervisor-directives.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const promptPath = join(root, 'runtime', 'prompts', 'supervisor-session.md');
@@ -65,4 +66,65 @@ test('static supervisor-session.md contains no "type": literal, no digit count, 
     bytes <= 1500,
     `runtime/prompts/supervisor-session.md is ${bytes} bytes (max 1500); move the rule into code or a test instead of growing the prompt`,
   );
+});
+
+test('parseSupervisorDirectives rejects unsafe integer issue numbers and array action items', () => {
+  const unsafeNum = Number.MAX_SAFE_INTEGER + 1;
+  const unsafeStr = String(Number.MAX_SAFE_INTEGER + 2);
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        ['advance'],
+        { type: 'promote', issue: unsafeNum },
+        { type: 'close', issue: unsafeStr, reason: 'duplicate' },
+        { type: 'unblock', issue: Number.MAX_SAFE_INTEGER, reply: 'ok', by: 'self' },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = parseSupervisorDirectives(fenced);
+  assert.deepEqual(parsed, [
+    { type: 'unblock', issue: Number.MAX_SAFE_INTEGER, reply: 'ok', by: 'self' },
+  ]);
+});
+
+test('parseSupervisorDirectives omits reason on hold directives when whitespace-only', () => {
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        { type: 'hold', reason: '   \n\t  ' },
+        { type: 'hold', reason: '' },
+        { type: 'hold', reason: '  waiting for CI  ' },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = parseSupervisorDirectives(fenced);
+  assert.deepEqual(parsed, [
+    { type: 'hold' },
+    { type: 'hold' },
+    { type: 'hold', reason: 'waiting for CI' },
+  ]);
+  assert.equal('reason' in parsed[0], false);
+  assert.equal('reason' in parsed[1], false);
+});
+
+test('cleanMemoryNote handles non-positive/non-finite max and avoids splitting surrogate pairs', () => {
+  assert.equal(cleanMemoryNote('hello world', 0), '');
+  assert.equal(cleanMemoryNote('hello world', -5), '');
+  assert.equal(cleanMemoryNote('hello world', 0.5), '');
+  assert.equal(cleanMemoryNote('hello world', Number.NaN), '');
+  assert.equal(cleanMemoryNote('hello world', Number.POSITIVE_INFINITY), '');
+  assert.equal(cleanMemoryNote('hello world', Number.NEGATIVE_INFINITY), '');
+
+  // 'abc😀def' has length 8; index 3 is high surrogate 0xD83D, index 4 is low surrogate 0xDE00
+  assert.equal(cleanMemoryNote('abc😀def', 4), 'abc');
+  assert.equal(cleanMemoryNote('abc😀def', 5), 'abc😀');
+  assert.equal(cleanMemoryNote('😀', 1), '');
+  // Trailing space before dropped high surrogate is also trimmed
+  assert.equal(cleanMemoryNote('abc 😀', 5), 'abc');
 });
