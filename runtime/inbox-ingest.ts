@@ -61,6 +61,7 @@ class PayloadTooLargeError extends Error {
 
 function firstNonEmptyString(record: Record<string, unknown>, keys: string[]): string | undefined {
   for (const key of keys) {
+    if (!Object.hasOwn(record, key)) continue;
     const val = record[key];
     if (typeof val === 'string' && val.trim()) return val.trim();
   }
@@ -68,12 +69,32 @@ function firstNonEmptyString(record: Record<string, unknown>, keys: string[]): s
 }
 
 function optionalIssueNumber(value: unknown): number | undefined {
-  if (value === undefined || value === null || value === '') return undefined;
-  const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isInteger(num) || num < 0) {
-    throw new TypeError('inbound message issue must be a non-negative integer');
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new TypeError('inbound message issue must be a non-negative integer');
+    }
+    return value === 0 ? 0 : value;
   }
-  return num;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return undefined;
+    if (!/^\d+$/.test(trimmed)) {
+      throw new TypeError('inbound message issue must be a non-negative integer');
+    }
+    const num = Number(trimmed);
+    if (!Number.isSafeInteger(num)) {
+      throw new TypeError('inbound message issue must be a non-negative integer');
+    }
+    return num === 0 ? 0 : num;
+  }
+  throw new TypeError('inbound message issue must be a non-negative integer');
+}
+
+function normalizeMaxBytes(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : DEFAULT_INBOUND_MAX_BYTES;
 }
 
 /**
@@ -119,17 +140,22 @@ export function ingestInboundMessage(
   input: InboundMessageInput,
   options: { now?: () => number; inbox?: SupervisorInbox; supervisor?: string } = {},
 ): IngestMessageResult {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new TypeError('inbound message input must be an object');
+  }
   const text = typeof input.text === 'string' ? input.text.trim() : '';
   if (!text) {
     throw new Error('inbound message text is required');
   }
   const issue = optionalIssueNumber(input.issue) ?? 0;
-  const channel = input.channel?.trim() || 'default';
-  const sender = input.sender?.trim() || undefined;
-  const externalId = input.externalId?.trim() || undefined;
-  const createdAt = input.createdAt?.trim() || undefined;
-  const slug = input.slug?.trim() || undefined;
-  const explicitSupervisor = input.supervisor?.trim() || options.supervisor?.trim();
+  const channel = (typeof input.channel === 'string' ? input.channel.trim() : '') || 'default';
+  const sender = (typeof input.sender === 'string' ? input.sender.trim() : '') || undefined;
+  const externalId = (typeof input.externalId === 'string' ? input.externalId.trim() : '') || undefined;
+  const createdAt = (typeof input.createdAt === 'string' ? input.createdAt.trim() : '') || undefined;
+  const slug = (typeof input.slug === 'string' ? input.slug.trim() : '') || undefined;
+  const explicitSupervisor =
+    (typeof input.supervisor === 'string' ? input.supervisor.trim() : '') ||
+    (typeof options.supervisor === 'string' ? options.supervisor.trim() : '');
   const targetSupervisor = explicitSupervisor
     ? assertSafeSupervisorName(explicitSupervisor)
     : (slug ? resolveSupervisorForSlugSync(home, slug) : undefined);
@@ -161,7 +187,8 @@ function extractRequestSecret(req: IncomingMessage): string | undefined {
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string') {
     const match = authHeader.trim().match(/^Bearer\s+(.+)$/i);
-    if (match?.[1]) return match[1].trim();
+    const extracted = match?.[1]?.trim();
+    if (extracted) return extracted;
   }
   for (const headerName of ['x-solosteward-secret', 'x-roundtable-secret'] as const) {
     const secretHeader = req.headers[headerName];
@@ -266,7 +293,7 @@ export async function handleInboundWebhookRequest(
     return;
   }
 
-  if (req.method !== 'POST') {
+  if (method !== 'POST') {
     sendJson(res, 405, { ok: false, error: 'method not allowed' }, { allow: 'POST' });
     return;
   }
@@ -276,7 +303,7 @@ export async function handleInboundWebhookRequest(
     return;
   }
 
-  const maxBytes = options.maxBytes ?? DEFAULT_INBOUND_MAX_BYTES;
+  const maxBytes = normalizeMaxBytes(options.maxBytes);
   let rawBody: Buffer;
   try {
     rawBody = await readRequestBody(req, maxBytes);
@@ -332,7 +359,7 @@ export async function startInboundWebhookServer(
 ): Promise<InboundWebhookServer> {
   const host = options.host ?? '127.0.0.1';
   const port = options.port ?? 0;
-  const maxBytes = options.maxBytes ?? DEFAULT_INBOUND_MAX_BYTES;
+  const maxBytes = normalizeMaxBytes(options.maxBytes);
 
   const server = createServer((req, res) => {
     void handleInboundWebhookRequest(req, res, {
