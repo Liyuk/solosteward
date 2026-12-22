@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { openInterventions, recordIntervention } from '../../runtime/interventions.ts';
 import { runLaneCycle } from '../../runtime/lanes.ts';
 import { defaultProjectConfig } from '../../runtime/project-config.ts';
 import { addProject, emptyState, projectDir } from '../../runtime/registry.ts';
@@ -180,5 +181,86 @@ test('supervisor block and unblock append pause/resume rows readable by rt-bench
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(checkout, { recursive: true, force: true });
+  }
+});
+
+test('recordIntervention redacts bare path prefixes and empty secret assignments', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-sanitize-'));
+  try {
+    const cases = [
+      { key: 'k1', reason: 'checked /Users/ and ~/ for files', expected: 'checked [path] and [path] for files' },
+      { key: 'k2', reason: 'look in /home/ or /root/', expected: 'look in [path] or [path]' },
+      { key: 'k3', reason: 'missing token= and password= and secret=', expected: 'missing [redacted] and [redacted] and [redacted]' },
+    ];
+
+    for (const c of cases) {
+      const res = recordIntervention({
+        stateDir,
+        category: 'decision',
+        ref: '#12',
+        reason: c.reason,
+        source: 'owner',
+        at: '2026-12-11T23:00:00.000Z',
+        key: c.key,
+      });
+      assert.ok(res && res.added, `expected row for ${c.key} to be persisted`);
+    }
+
+    const { entries, skipped } = openInterventions(stateDir, { stateDir }).entries();
+    assert.deepEqual(skipped, []);
+    assert.deepEqual(entries.map((e) => e.reason), cases.map((c) => c.expected));
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('openInterventions skips non-object JSONL rows cleanly', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-corrupt-'));
+  try {
+    const file = join(stateDir, 'interventions.jsonl');
+    const validRow = JSON.stringify({
+      v: 1,
+      id: 'iv:existing',
+      at: '2026-12-11T23:00:00.000Z',
+      category: 'decision',
+      ref: '#99',
+      reason: 'valid entry',
+      internalized: 'partial',
+      source: 'owner',
+    });
+    writeFileSync(
+      file,
+      [
+        validRow,
+        'null',
+        '123',
+        '"text"',
+        '[1,2,3]',
+        '{bad json',
+        '',
+      ].join('\n'),
+    );
+
+    const ledger = openInterventions(stateDir, { stateDir });
+    const { entries, skipped } = ledger.entries();
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].id, 'iv:existing');
+    assert.deepEqual(skipped, [2, 3, 4, 5, 6]);
+
+    assert.deepEqual(ledger.view(), { '#99': 'partial' });
+    const appended = ledger.append(
+      {
+        at: '2026-12-11T23:05:00.000Z',
+        category: 'decision',
+        ref: '#100',
+        reason: 'new entry',
+        internalized: 'yes',
+        source: 'self',
+      },
+      { key: 'new-1' },
+    );
+    assert.equal(appended.added, true);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
   }
 });
