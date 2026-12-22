@@ -139,7 +139,26 @@ export async function buildT1Base(destDir, prCommit) {
   git(destDir, ['config', 'user.email', 'ablation@roundtable.local']);
   git(destDir, ['config', 'user.name', 'Prose Ablation']);
   if (remainingPatch.trim()) {
-    git(destDir, ['apply', '-R'], remainingPatch);
+    try {
+      git(destDir, ['apply', '-R'], remainingPatch);
+    } catch (applyErr) {
+      if (!hasCommit(REPO_ROOT, prCommit) || !hasCommit(REPO_ROOT, `${prCommit}^`)) {
+        throw applyErr;
+      }
+      const modifiedFiles = [...remainingPatch.matchAll(/^diff --git a\/.+ b\/(.+)\n/gm)].map((m) => m[1]);
+      const mergeTmp = await mkdtemp(join(tmpdir(), 'rt-ablation-merge-'));
+      try {
+        for (const rel of modifiedFiles) {
+          const baseFile = join(mergeTmp, 'base');
+          const theirsFile = join(mergeTmp, 'theirs');
+          await writeFile(baseFile, git(REPO_ROOT, ['show', `${prCommit}:${rel}`]), 'utf8');
+          await writeFile(theirsFile, git(REPO_ROOT, ['show', `${prCommit}^:${rel}`]), 'utf8');
+          git(destDir, ['merge-file', '--theirs', join(destDir, rel), baseFile, theirsFile]);
+        }
+      } finally {
+        await rm(mergeTmp, { recursive: true, force: true });
+      }
+    }
   }
   git(destDir, ['add', '-A']);
   git(destDir, ['commit', '-m', 'base: snapshot with PR #963 reverted']);

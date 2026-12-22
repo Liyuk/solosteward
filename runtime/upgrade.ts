@@ -3,6 +3,7 @@ import { access, mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, 
 import { constants, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 import { openInbox, type InboxHandle } from './inbox.ts';
 import { runJournalStep, type Settings } from './pipeline.ts';
@@ -64,14 +65,27 @@ export async function readActiveSha(releasesRoot: string): Promise<string | null
   }
 }
 
+async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = join(dir, `.${basename(filePath)}.tmp-${process.pid}-${randomUUID()}`);
+  try {
+    await writeFile(tmpPath, content, 'utf8');
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await rm(tmpPath, { force: true });
+    } catch { /* ignore cleanup error */ }
+    throw err;
+  }
+}
+
 export async function writeActiveSha(releasesRoot: string, sha: string): Promise<void> {
-  await mkdir(releasesRoot, { recursive: true });
-  await writeFile(join(releasesRoot, 'active'), `${sha}\n`, 'utf8');
+  await writeFileAtomic(join(releasesRoot, 'active'), `${sha}\n`);
 }
 
 export async function writePreviousSha(releasesRoot: string, sha: string): Promise<void> {
-  await mkdir(releasesRoot, { recursive: true });
-  await writeFile(join(releasesRoot, 'previous'), `${sha}\n`, 'utf8');
+  await writeFileAtomic(join(releasesRoot, 'previous'), `${sha}\n`);
 }
 
 export async function readPreviousSha(releasesRoot: string): Promise<string | null> {
@@ -112,15 +126,14 @@ export async function resolveRunningPin(entryPath: string): Promise<string | nul
 export async function swapCurrentSymlink(releasesRoot: string, sha: string): Promise<void> {
   await mkdir(releasesRoot, { recursive: true });
   const linkPath = join(releasesRoot, CURRENT_LINK);
-  const tmp = join(releasesRoot, `.current.tmp-${process.pid}`);
+  const tmp = join(releasesRoot, `.current.tmp-${process.pid}-${randomUUID()}`);
   try {
-    await rm(tmp, { force: true });
-  } catch { /* absent temp link */ }
-  await symlink(sha, tmp);
-  try {
+    await symlink(sha, tmp);
     await rename(tmp, linkPath);
   } catch (err) {
-    await rm(tmp, { force: true });
+    try {
+      await rm(tmp, { force: true });
+    } catch { /* ignore cleanup error */ }
     throw err;
   }
 }
@@ -211,9 +224,9 @@ async function pruneOldReleasesBestEffort(releasesRoot: string): Promise<void> {
 
 export async function activateInstalledPin(releasesRoot: string, sha: string): Promise<void> {
   const prior = await readActiveSha(releasesRoot);
+  await swapCurrentSymlink(releasesRoot, sha);
   if (prior && prior !== sha) await writePreviousSha(releasesRoot, prior);
   await writeActiveSha(releasesRoot, sha);
-  await swapCurrentSymlink(releasesRoot, sha);
   await pruneOldReleasesBestEffort(releasesRoot);
 }
 
@@ -411,9 +424,9 @@ export async function runUpgradeOneShot(deps: UpgradeRunDeps): Promise<'upgraded
       await deps.hooks.installCandidate(head, destDir);
       await deps.hooks.runDoctor(candidateEntry, deps.workspace);
       await deps.hooks.runSmoke(candidateEntry);
+      await swapCurrentSymlink(deps.releasesRoot, head);
       await writePreviousSha(deps.releasesRoot, deps.pinnedSha);
       await writeActiveSha(deps.releasesRoot, head);
-      await swapCurrentSymlink(deps.releasesRoot, head);
       await pruneOldReleasesBestEffort(deps.releasesRoot);
       outcome = 'upgraded';
     } catch (err) {
@@ -450,8 +463,8 @@ export async function runPinRollback(deps: RollbackDeps): Promise<boolean> {
   if (inbox.applied(journalId)) return false;
 
   await runJournalStep(inbox, { id: journalId, kind: 'upgrade_rollback', body: { previous, failedSha: deps.failedSha } }, async () => {
-    await writeActiveSha(deps.releasesRoot, previous);
     await swapCurrentSymlink(deps.releasesRoot, previous);
+    await writeActiveSha(deps.releasesRoot, previous);
     if (deps.forge) {
       await deps.forge.createIssue({
         title: 'SoloSteward pin rolled back after restart budget',
@@ -481,7 +494,7 @@ export async function recordSupervisedStart(workspace: string, now = Date.now())
   } catch { /* first start */ }
   const kept = prior.filter((at) => now - at < START_LIMIT_HOUR_MS);
   kept.push(now);
-  await writeFile(path, kept.map((at) => `${at}\n`).join(''));
+  await writeFileAtomic(path, kept.map((at) => `${at}\n`).join(''));
   return kept.length;
 }
 
