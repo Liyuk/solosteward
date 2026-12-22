@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `rt-bench` ([scripts/rt-bench.mjs](scripts/rt-bench.mjs)) autonomy benchmark scoring **U** (Unsupervised), **L** (Self-loop), **I** (Self-iteration), **D** (Self-decision), **Q** (Quality / rework-revert), and **C** (Cost / tokens) ledgers (see [docs/autonomy-benchmark.md](docs/autonomy-benchmark.md)).
   - `prose-ablation` ([scripts/prose-ablation/run.mjs](scripts/prose-ablation/run.mjs)) controlled prompt-ablation harness with blinded judge packets.
 - **Stage 2 Usability & Open-Source Formalization**:
-  - `claude` and `codex` command harness presets with example configs in [docs/examples/roundtable-claude.yml](docs/examples/roundtable-claude.yml) and [docs/examples/roundtable-codex.yml](docs/examples/roundtable-codex.yml) (`#1112`).
+  - `claude` and `codex` command harness presets with example configs in [docs/examples/solosteward-claude.yml](docs/examples/solosteward-claude.yml) and [docs/examples/solosteward-codex.yml](docs/examples/solosteward-codex.yml) (`#1112`).
   - `roundtable systemd-unit` CLI command and unit templates under `deploy/systemd/` for Linux 7x24 hosting (`#1113`).
   - Open-source community and governance documentation: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) (`#1114`).
 

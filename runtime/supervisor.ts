@@ -229,7 +229,7 @@ export type SuperviseDeps = {
   onNote?: (line: string) => void | Promise<void>;
   /** Test hook: the session's advance directive runs this instead of a lane cycle. */
   advanceProject?: (project: ProjectRecord) => Promise<{ restart: boolean }>;
-  /** Explicit supervisor harness. Production reads ~/.roundtable/supervisor.json. */
+  /** Explicit supervisor harness. Production reads ~/.solosteward/supervisor.json. */
   supervisorBinding?: SupervisorBinding;
   openForge?: (project: ProjectRecord) => Promise<LaneForge>;
   outbox?: OutboxSink;

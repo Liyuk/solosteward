@@ -250,11 +250,11 @@ roles:
   assert.match(piSpawn.calls[0].args.join(' '), /\/tmp\/wt-pi/);
 });
 
-test('docs/examples/roundtable-{claude,codex,pi}.yml parse cleanly without agy', () => {
+test('docs/examples/solosteward-{claude,codex,pi}.yml parse cleanly without agy', () => {
   for (const [file, presetKey] of [
-    ['docs/examples/roundtable-claude.yml', 'claude'],
-    ['docs/examples/roundtable-codex.yml', 'codex'],
-    ['docs/examples/roundtable-pi.yml', 'pi'],
+    ['docs/examples/solosteward-claude.yml', 'claude'],
+    ['docs/examples/solosteward-codex.yml', 'codex'],
+    ['docs/examples/solosteward-pi.yml', 'pi'],
   ]) {
     const raw = readFileSync(join(repoRoot, file), 'utf8');
     assert.doesNotMatch(raw, /\bagy\b/i, `${file} must not reference agy`);

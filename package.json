@@ -8,7 +8,6 @@
   },
   "files": [
     "bin/solosteward.ts",
-    "bin/roundtable.ts",
     "runtime/",
     "LICENSE",
     "README.md"
@@ -38,8 +37,7 @@
   },
   "bin": {
     "solosteward": "bin/solosteward.ts",
-    "steward": "bin/solosteward.ts",
-    "roundtable": "bin/roundtable.ts"
+    "steward": "bin/solosteward.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

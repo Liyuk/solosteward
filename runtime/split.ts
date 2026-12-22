@@ -1,4 +1,4 @@
-/** One superagent call turns an rt:requirement + rt:go issue into child issues. */
+/** One superagent call turns an ss:requirement + ss:go issue into child issues. */
 import { runWithPolicy, type FallbackCandidate, type HarnessAdapter } from './harness.ts';
 import { issueHasLabel } from './intake.ts';
 import { listedPaths, type IssueCard, type LaneForge } from './lanes.ts';

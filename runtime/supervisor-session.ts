@@ -1,4 +1,4 @@
-/** Persistent supervisor session runner backed by ~/.roundtable/supervisor-session.json. */
+/** Persistent supervisor session runner backed by ~/.solosteward/supervisor-session.json. */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { appendFile, mkdir, readFile } from 'node:fs/promises';

@@ -257,8 +257,8 @@ test('spawnChildEnv removes GitHub, hosting token, and credential helper variabl
   }
 });
 
-test('issue branch names use rt/<issue> without a suffix', () => {
-  assert.equal(issueBranchName(832), 'rt/832');
+test('issue branch names use ss/<issue> without a suffix', () => {
+  assert.equal(issueBranchName(832), 'ss/832');
 });
 
 test('one implementer cycle opens one pull request', async (t) => {

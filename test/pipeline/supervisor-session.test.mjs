@@ -375,9 +375,9 @@ test('project and global configs support optional supervisor role configuration'
     // Missing global config returns empty object.
     assert.deepEqual(await loadGlobalConfig(home), {});
 
-    // Global config under ~/.roundtable/config.yml with roles.supervisor.
-    mkdirSync(join(home, '.roundtable'), { recursive: true });
-    writeFileSync(join(home, '.roundtable', 'config.yml'), [
+    // Global config under ~/.solosteward/config.yml with roles.supervisor.
+    mkdirSync(join(home, '.solosteward'), { recursive: true });
+    writeFileSync(join(home, '.solosteward', 'config.yml'), [
       'roles:',
       '  supervisor:',
       '    harness: agy',

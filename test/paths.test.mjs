@@ -41,11 +41,11 @@ test('configRoot: RTW_CONFIG_DIR > XDG_CONFIG_HOME/rtd > home/.config/rtd; empty
   assert.equal(configRoot({}, home), resolve('/h/.config/rtd'));
 });
 
-test('stateBase: RTW_STATE_DIR > XDG_STATE_HOME/roundtable > home/.local/state/roundtable', () => {
+test('stateBase: RTW_STATE_DIR > XDG_STATE_HOME/solosteward > home/.local/state/solosteward', () => {
   const home = resolve('/h');
   assert.equal(stateBase({ RTW_STATE_DIR: '/s', XDG_STATE_HOME: '/x' }, home), resolve('/s'));
-  assert.equal(stateBase({ XDG_STATE_HOME: '/x' }, home), resolve('/x/roundtable'));
-  assert.equal(stateBase({ RTW_STATE_DIR: '' }, home), resolve('/h/.local/state/roundtable'));
+  assert.equal(stateBase({ XDG_STATE_HOME: '/x' }, home), resolve('/x/solosteward'));
+  assert.equal(stateBase({ RTW_STATE_DIR: '' }, home), resolve('/h/.local/state/solosteward'));
 });
 
 test('deriveProjectId follows the issue algorithm byte for byte', () => {

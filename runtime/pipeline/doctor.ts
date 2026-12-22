@@ -7,18 +7,23 @@ const DEFAULT_SILENT_PATHS = ['docs/**'];
 export const DEFAULT_IMPLEMENTER_ATTEMPTS = 3;
 
 export async function loadSettings(workspace: string): Promise<Settings> {
-  const file = join(workspace, '.roundtable', 'settings.json');
+  const primary = join(workspace, '.solosteward', 'settings.json');
+  const legacy = join(workspace, '.roundtable', 'settings.json');
   let raw: string;
   try {
-    raw = await readFile(file, 'utf8');
+    raw = await readFile(primary, 'utf8');
   } catch {
-    refuse('missing .roundtable/settings.json');
+    try {
+      raw = await readFile(legacy, 'utf8');
+    } catch {
+      refuse('missing .solosteward/settings.json');
+    }
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    refuse('invalid .roundtable/settings.json');
+    refuse('invalid .solosteward/settings.json');
   }
   return normalizeSettings(parsed as Settings);
 }
