@@ -32,13 +32,15 @@ export function heartbeatStatePath(workspace: string): string {
 }
 
 export async function countStartsLastHour(workspace: string, nowMs = Date.now()): Promise<number> {
+  if (!Number.isFinite(nowMs)) return 0;
   try {
     const text = await readFile(supervisedStartsPath(workspace), 'utf8');
     return text
       .split(/\r?\n/)
+      .map((line) => line.trim())
       .filter(Boolean)
       .map((line) => Number(line))
-      .filter((at) => !Number.isNaN(at) && nowMs - at < START_LIMIT_HOUR_MS)
+      .filter((at) => Number.isFinite(at) && at <= nowMs && nowMs - at < START_LIMIT_HOUR_MS)
       .length;
   } catch {
     return 0;
@@ -48,12 +50,16 @@ export async function countStartsLastHour(workspace: string, nowMs = Date.now())
 async function readHeartbeatTimestamp(workspace: string): Promise<number | null> {
   try {
     const raw = await readFile(heartbeatStatePath(workspace), 'utf8');
-    const parsed = JSON.parse(raw) as { timestamp?: unknown };
-    if (typeof parsed.timestamp === 'number' && Number.isFinite(parsed.timestamp)) {
-      return parsed.timestamp;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return null;
     }
-    if (typeof parsed.timestamp === 'string') {
-      const ms = Date.parse(parsed.timestamp);
+    const timestamp = (parsed as { timestamp?: unknown }).timestamp;
+    if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
+      return timestamp;
+    }
+    if (typeof timestamp === 'string') {
+      const ms = Date.parse(timestamp);
       return Number.isNaN(ms) ? null : ms;
     }
     return null;
@@ -107,9 +113,13 @@ export async function maybeWriteHeartbeat(
   const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(ctx.workspace);
 
   const nowMs = cycle.at.getTime();
+  if (!Number.isFinite(nowMs)) {
+    (ctx.stderr ?? process.stderr).write('solosteward: heartbeat edit failed: invalid cycle timestamp\n');
+    return;
+  }
   if (!firstCycle) {
     const lastMs = await readHeartbeatTimestamp(ctx.workspace);
-    if (lastMs !== null && nowMs - lastMs < HEARTBEAT_THROTTLE_MS) return;
+    if (lastMs !== null && lastMs <= nowMs && nowMs - lastMs < HEARTBEAT_THROTTLE_MS) return;
   }
 
   const pin = (ctx.entryPath ? await readActiveSha(releasesRootForEntry(ctx.entryPath)) : null) ?? 'none';
