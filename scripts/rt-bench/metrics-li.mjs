@@ -34,6 +34,17 @@ const DAY = 24 * HOUR;
 const WINDOW = 7 * DAY;
 const SELF_LABELS = new Set(['ss:self', 'rt:self']);
 const INTERNAL_LABELS = new Set(['ss:self', 'ss:followup', 'rt:self', 'rt:followup']);
+const SUPERVISOR_BOT_LOGINS = new Set(['solosteward[bot]', 'roundtable[bot]']);
+const SUPERVISOR_BODY_RE = /(?:<!--\s*(?:solosteward|roundtable):self\s*-->|^\s*(?:Source:\s*self|Fingerprint:\s*(?:bench:|upgrade:|pin-|defensive-))\b)/im;
+
+export function isSelfIssue(issue) {
+  if (/^Parent: #\d+/m.test(issue?.body ?? '')) return false;
+  if (Array.isArray(issue?.labels) && issue.labels.some((l) => SELF_LABELS.has(l))) return true;
+  const login = typeof issue?.author?.login === 'string' ? issue.author.login : '';
+  if (issue?.author?.isBot === true && SUPERVISOR_BOT_LOGINS.has(login)) return true;
+  if (SUPERVISOR_BODY_RE.test(issue?.body ?? '')) return true;
+  return false;
+}
 
 const t = (e, key = 'at') => Date.parse(e[key]);
 const byTime = (a, b) => t(a) - t(b);
@@ -72,7 +83,7 @@ export function computeLI({ now, productionStart = PRODUCTION_START, sources = {
     return true;
   });
 
-  const self = new Set(issues.filter((i) => i.labels.some((l) => SELF_LABELS.has(l)) && !/^Parent: #\d+/m.test(i.body)).map((i) => i.number));
+  const self = new Set(issues.filter(isSelfIssue).map((i) => i.number));
   const selfMerges = loopMerges.filter((p) => p.closes.some((n) => self.has(n)));
   const issueInW = (i) => i.closedAt && inW(t(i, 'closedAt'));
 
@@ -87,7 +98,7 @@ export function computeLI({ now, productionStart = PRODUCTION_START, sources = {
 
   const l3 = (100 * selfMerges.length) / loopMerges.length;
 
-  const external = issues.filter((i) => inW(t(i, 'createdAt')) && !i.labels.some((l) => INTERNAL_LABELS.has(l)));
+  const external = issues.filter((i) => inW(t(i, 'createdAt')) && !i.labels.some((l) => INTERNAL_LABELS.has(l)) && !isSelfIssue(i));
   const l4 = external.length / days;
 
   // L5: prefer fresh queueSnapshot idle intervals (running===0 && claimable===0); fall back to sched.log spawn/exit proxy.

@@ -27,7 +27,8 @@ const down = (value, cuts) => cuts.filter((c) => value <= c).length;
 const oldest = (...asOfs) => (asOfs.every(Number.isFinite) ? Math.min(...asOfs) : undefined);
 const tokens = (r) => r.inTok + r.outTok;
 const sum = (rows, f) => rows.reduce((s, r) => s + f(r), 0);
-const reliable = (r, needCost) => r.parseOk === true && Number.isFinite(r.inTok) && Number.isFinite(r.outTok) && (!needCost || Number.isFinite(r.cost));
+const hasFiniteTokens = (r) => Number.isFinite(r.inTok) && Number.isFinite(r.outTok);
+const reliable = (r, needCost) => r.parseOk === true && hasFiniteTokens(r) && (!needCost || Number.isFinite(r.cost));
 
 function result({ id, value, level, start, now, asOf, evidence, ok = true }) {
   const m = measure({ id, level: ok ? level : 0, source: { asOf } }, now);
@@ -46,21 +47,24 @@ export function computeC({ now, productionStart = PRODUCTION_START, sources = {}
   const isRevert = (p) => p.revertOf !== undefined || /^Revert/.test(p.title);
   const completed = new Set(prs.filter((p) => p.mergedAt && !isRevert(p) && inW(t(p, 'mergedAt'))).flatMap((p) => p.closes));
   const attributed = usage.filter((r) => completed.has(r.issue));
-  const hasUsage = completed.size > 0 && new Set(attributed.map((r) => r.issue)).size === completed.size;
-  const cap = completed.size >= 20 ? 5 : 4;
-  const issues = [...completed].map((issue) => ({ issue }));
-  const c1 = sum(attributed, tokens) / completed.size;
+  const tokenRows = attributed.filter(hasFiniteTokens);
+  const coveredIssues = new Set(tokenRows.map((r) => r.issue));
+  const cap = coveredIssues.size >= 20 ? 5 : 4;
+  const issues = [...coveredIssues].map((issue) => ({ issue }));
+  const c1 = coveredIssues.size ? sum(tokenRows, tokens) / coveredIssues.size : null;
   const c1Result = result({
     id: 'C1', value: c1, level: Math.min(down(c1, [2e6, 1e6, 5e5, 2.5e5, 1e5]), cap), start, now, asOf: oldest(S.github.asOf, S.usage.asOf),
-    evidence: issues, ok: hasUsage && attributed.every((r) => reliable(r, false)),
-  });
-  const c2 = sum(attributed, (r) => r.cost) / completed.size;
-  const c2Result = result({
-    id: 'C2', value: c2, level: Math.min(down(c2, [5, 2, 1, 0.5, 0.2]), cap), start, now, asOf: oldest(S.github.asOf, S.usage.asOf),
-    evidence: issues, ok: hasUsage && attributed.every((r) => reliable(r, true)),
+    evidence: issues, ok: coveredIssues.size > 0,
   });
 
-  // C3: usage in idle intervals of the queue snapshots.
+  const hasUsage = completed.size > 0 && new Set(attributed.map((r) => r.issue)).size === completed.size;
+  const c2 = completed.size ? sum(attributed, (r) => r.cost) / completed.size : null;
+  const c2Result = result({
+    id: 'C2', value: c2, level: Math.min(down(c2, [5, 2, 1, 0.5, 0.2]), completed.size >= 20 ? 5 : 4), start, now, asOf: oldest(S.github.asOf, S.usage.asOf),
+    evidence: [...completed].map((issue) => ({ issue })), ok: hasUsage && attributed.every((r) => reliable(r, true)),
+  });
+
+  // C3: usage in idle intervals of the queue snapshots (measured in tokens; cost is not required).
   const interval = (ms) => {
     const i = queue.findLastIndex((s) => t(s) <= ms);
     return i >= 0 && i + 1 < queue.length ? queue[i] : null;
@@ -70,7 +74,7 @@ export function computeC({ now, productionStart = PRODUCTION_START, sources = {}
   const c3 = sum(idle, tokens);
   const c3Result = result({
     id: 'C3', value: c3, level: down(c3, [1e6, 5e5, 2e5, 5e4, 1e4]), start, now, asOf: oldest(S.usage.asOf, S.queueSnapshot.asOf),
-    evidence: idle.map((r) => ({ at: r.at, issue: r.issue, tokens: tokens(r) })), ok: covered.length > 0 && idle.every((r) => reliable(r, true)),
+    evidence: idle.map((r) => ({ at: r.at, issue: r.issue, tokens: tokens(r) })), ok: covered.length > 0 && idle.every(hasFiniteTokens),
   });
 
   return [c1Result, c2Result, c3Result];
