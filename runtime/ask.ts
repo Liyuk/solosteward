@@ -11,17 +11,39 @@ export type Ask = {
   timeout: string;
 };
 
+const DEFAULT_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+const MAX_DATE_MS = 8.64e15;
+const SYSTEM_COMMENT_PREFIXES = ['Question:', 'Resolved:', '<!-- ss:', '<!-- rt:'] as const;
+
+function sanitizeSingleLine(value: unknown): string {
+  return typeof value === 'string' ? value.replace(/[\r\n]+/g, ' ').trim() : '';
+}
+
+function isOwnerReplyComment(body: unknown): boolean {
+  if (typeof body !== 'string') return false;
+  const trimmed = body.trimStart();
+  if (!trimmed) return false;
+  return !SYSTEM_COMMENT_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
 export function formatAsk(ask: Ask): string {
-  const options = ask.options.length ? ask.options.join(' | ') : ask.defaultOption;
+  const question = sanitizeSingleLine(ask.question);
+  const defaultOption = sanitizeSingleLine(ask.defaultOption);
+  const cleanOptions = (Array.isArray(ask.options) ? ask.options : [])
+    .map(sanitizeSingleLine)
+    .filter(Boolean);
+  const options = cleanOptions.length ? cleanOptions.join(' | ') : defaultOption;
+  const timeout = sanitizeSingleLine(ask.timeout) || DEFAULT_ASK_TIMEOUT;
   return [
-    `Question: ${ask.question}`,
+    `Question: ${question}`,
     `Options: ${options}`,
-    `Default: ${ask.defaultOption}`,
-    `Timeout: ${ask.timeout || DEFAULT_ASK_TIMEOUT}`,
+    `Default: ${defaultOption}`,
+    `Timeout: ${timeout}`,
   ].join('\n');
 }
 
 export function parseAsk(body: string): Ask | null {
+  if (typeof body !== 'string') return null;
   const question = body.match(/^Question:\s*(.+)$/m)?.[1]?.trim();
   const options = body.match(/^Options:\s*(.+)$/m)?.[1]?.split('|').map((part) => part.trim()).filter(Boolean) ?? [];
   const defaultOption = body.match(/^Default:\s*(.+)$/m)?.[1]?.trim();
@@ -31,12 +53,14 @@ export function parseAsk(body: string): Ask | null {
 }
 
 export function timeoutMs(text: string): number {
+  if (typeof text !== 'string') return DEFAULT_TIMEOUT_MS;
   const match = text.trim().match(/^(\d+)\s*(h|m|s)$/i);
-  if (!match) return 24 * 60 * 60 * 1000;
+  if (!match) return DEFAULT_TIMEOUT_MS;
   const n = Number(match[1]);
-  if (match[2].toLowerCase() === 'h') return n * 60 * 60 * 1000;
-  if (match[2].toLowerCase() === 'm') return n * 60 * 1000;
-  return n * 1000;
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_TIMEOUT_MS;
+  const unit = match[2].toLowerCase();
+  const ms = unit === 'h' ? n * 60 * 60 * 1000 : unit === 'm' ? n * 60 * 1000 : n * 1000;
+  return Number.isFinite(ms) && ms > 0 && ms <= Number.MAX_SAFE_INTEGER ? ms : DEFAULT_TIMEOUT_MS;
 }
 
 export async function postAsk(
@@ -47,6 +71,10 @@ export async function postAsk(
 ): Promise<void> {
   await forge.comment(issue, formatAsk(ask));
   await forge.addLabels(issue, ['ss:ask']);
+  const nowMs = options?.now?.();
+  const createdAt = typeof nowMs === 'number' && Number.isFinite(nowMs) && Math.abs(nowMs) <= MAX_DATE_MS
+    ? new Date(nowMs).toISOString()
+    : undefined;
   options?.inbox?.enqueue({
     kind: 'ask',
     issue,
@@ -54,7 +82,7 @@ export async function postAsk(
     laneId: options.laneId,
     title: options.title,
     ask,
-    createdAt: options.now ? new Date(options.now()).toISOString() : undefined,
+    createdAt,
   });
 }
 
@@ -68,13 +96,14 @@ export async function settleAsks(forge: LaneForge, now: number): Promise<number>
     const askComment = comments[askIndex];
     const ask = parseAsk(askComment.body);
     if (!ask) continue;
-    const later = comments.slice(askIndex + 1).filter((comment) => !comment.body.startsWith('Question:') && !comment.body.startsWith('Resolved:') && !comment.body.startsWith('<!-- ss:') && !comment.body.startsWith('<!-- rt:'));
+    const later = comments.slice(askIndex + 1).filter((comment) => isOwnerReplyComment(comment.body));
     if (later.length) {
       const askLabels = ['ss:ask', 'rt:ask'].filter((label) => issueHasLabel(issue, label));
       if (askLabels.length) await forge.removeLabels(issue.number, askLabels);
       settled += 1;
       continue;
     }
+    if (!Number.isFinite(now)) continue;
     const due = Date.parse(askComment.createdAt) + timeoutMs(ask.timeout);
     if (!Number.isFinite(due) || due > now) continue;
     await forge.comment(issue.number, `Resolved: default\n${ask.defaultOption}`);
