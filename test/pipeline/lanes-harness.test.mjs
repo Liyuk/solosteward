@@ -1501,3 +1501,75 @@ test('postAsk does not enqueue to inbox when forge.comment or forge.addLabels re
   assert.equal(enqueued[0].issue, 52);
   assert.equal(enqueued[0].kind, 'ask');
 });
+
+test('parseHarnessStdout scans all embedded JSON objects inside envelope response text for RoleResult', () => {
+  const roleResult = {
+    runId: 'embedded-rr',
+    status: 'ok',
+    verdict: 'pass',
+    head: 'def456',
+    artifacts: ['runtime/harness.ts'],
+    evidence: ['tests passed'],
+    usage: { input: 3, output: 4, parseOk: true },
+  };
+  const withBracesAndNonRoleJson = JSON.stringify({
+    status: 'SUCCESS',
+    response: [
+      'Checked foo({bar}) and saw {"step":"init"} before finishing.',
+      JSON.stringify(roleResult),
+    ].join('\n'),
+  });
+  const parsed = parseHarnessStdout(withBracesAndNonRoleJson, '');
+  assert.equal(parsed.result.status, 'ok');
+  assert.equal(parsed.result.verdict, 'pass');
+  assert.equal(parsed.result.head, 'def456');
+  assert.deepEqual(parsed.result.artifacts, ['runtime/harness.ts']);
+  assert.deepEqual(parsed.result.evidence, ['tests passed']);
+});
+
+test('parseSessionStdout scans past leading brace logs and non-envelope JSON to find the session envelope', () => {
+  const stdout = [
+    '[debug] init foo({bar})',
+    '{"event":"startup","ok":true}',
+    JSON.stringify({
+      status: 'SUCCESS',
+      session_id: 'sess-after-logs',
+      response: 'Session reply text',
+      usage: { input_tokens: 8, output_tokens: 5, total_tokens: 13 },
+    }),
+  ].join('\n');
+  const parsed = parseSessionStdout(stdout, '', 'fallback-id', 0);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.sessionId, 'sess-after-logs');
+  assert.equal(parsed.text, 'Session reply text');
+  assert.equal(parsed.tokens.input, 8);
+  assert.equal(parsed.tokens.output, 5);
+});
+
+test('parseHarnessStdout prefers a later object with a valid RoleResult over an earlier non-RoleResult envelope', () => {
+  const roleResult = {
+    runId: 'later-rr',
+    status: 'ok',
+    verdict: null,
+    head: 'abc789',
+    artifacts: [],
+    evidence: ['done'],
+    usage: { input: 5, output: 6, parseOk: true },
+  };
+  const stdout = [
+    JSON.stringify({ type: 'assistant', text: 'Working on the task...' }),
+    JSON.stringify({ status: 'SUCCESS', structured_output: roleResult }),
+  ].join('\n');
+  const parsed = parseHarnessStdout(stdout, '');
+  assert.equal(parsed.result.status, 'ok');
+  assert.equal(parsed.result.head, 'abc789');
+  assert.deepEqual(parsed.result.evidence, ['done']);
+
+  const errorOnlyStdout = [
+    JSON.stringify({ note: 'non-envelope' }),
+    JSON.stringify({ status: 'ERROR', error: 'harness failed' }),
+  ].join('\n');
+  const errored = parseHarnessStdout(errorOnlyStdout, '');
+  assert.equal(errored.result.status, 'error');
+  assert.deepEqual(errored.result.evidence, ['harness failed']);
+});
