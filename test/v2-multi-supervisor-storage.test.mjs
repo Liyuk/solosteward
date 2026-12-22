@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -18,21 +18,31 @@ import {
   bindProjectSupervisor,
   clearSupervisorSession,
   dataRoot,
+  emptyState,
   findProject,
   groupProjectsBySupervisor,
   hasSupervisor,
   listSupervisors,
+  loadRegistry,
+  loadState,
   loadSupervisorSession,
+  pendingPinPath,
+  projectDir,
   projectsForSupervisor,
+  readPendingPin,
+  registryPath,
   resolveProjectSupervisor,
   resolveSupervisorForSlug,
   resolveSupervisorForSlugSync,
+  saveRegistry,
+  saveState,
   saveSupervisorSession,
   supervisorConfigPath,
   supervisorDir,
   supervisorSessionDir,
   supervisorSessionPath,
   unbindProjectSupervisor,
+  writePendingPin,
 } from '../runtime/registry.ts';
 import {
   clearSupervisorInboxCursor,
@@ -407,5 +417,99 @@ test('loadWebhookAdapters and createDefaultOutboxSink support per-supervisor out
     assert.deepEqual(calls.map((c) => c.url), ['https://alpha.example/telegram']);
     assert.equal(existsSync(outboxPath(home, 'alpha')), true);
     assert.equal(existsSync(outboxPath(home)), false);
+  });
+});
+
+function collectTmpFiles(dir) {
+  if (!existsSync(dir)) return [];
+  const hits = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      hits.push(...collectTmpFiles(full));
+    } else if (entry.name.endsWith('.tmp')) {
+      hits.push(full);
+    }
+  }
+  return hits;
+}
+
+test('saveRegistry, saveState, writePendingPin, and saveSupervisorSession persist round-trip without leftover .tmp files', async () => {
+  await withTmpHome(async (home) => {
+    const registry = {
+      projects: [
+        {
+          slug: 'org__demo',
+          owner: 'org',
+          repo: 'demo',
+          checkout: '/tmp/org-demo',
+          addedAt: '2026-12-10T00:00:00.000Z',
+          supervisor: 'alpha',
+        },
+      ],
+      supervisors: [{ name: 'alpha', addedAt: '2026-12-10T00:00:00.000Z' }],
+    };
+    await saveRegistry(home, registry);
+    assert.deepEqual(await loadRegistry(home), registry);
+
+    const state = emptyState(2);
+    state.lanes[0].issue = 1394;
+    state.lanes[0].title = 'Atomic writes';
+    state.lanes[0].stage = 'implement';
+    await saveState(home, 'org__demo', state);
+    assert.deepEqual(await loadState(home, 'org__demo', { lanes: 2 }), state);
+
+    const pin = { sha: 'deadbeef', slug: 'org__demo', issue: 1394 };
+    await writePendingPin(home, pin);
+    assert.deepEqual(await readPendingPin(home), pin);
+    await writePendingPin(home, null);
+    assert.equal(await readPendingPin(home), null);
+    assert.equal(readFileSync(pendingPinPath(home), 'utf8'), '{}\n');
+
+    const session = {
+      sessionId: 'sess-atomic-1',
+      lastTurnAt: '2026-12-10T01:00:00.000Z',
+      status: 'idle',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      turnCount: 2,
+    };
+    await saveSupervisorSession(home, session, 'alpha');
+    assert.deepEqual(await loadSupervisorSession(home, 'alpha'), session);
+
+    assert.deepEqual(collectTmpFiles(dataRoot(home)), []);
+  });
+});
+
+test('atomic registry, state, pending-pin, and supervisor-session writes clean up .tmp files on rename failure', async () => {
+  await withTmpHome(async (home) => {
+    const slug = 'org__demo';
+
+    mkdirSync(registryPath(home), { recursive: true });
+    await assert.rejects(() => saveRegistry(home, { projects: [] }));
+    assert.deepEqual(collectTmpFiles(dataRoot(home)), []);
+
+    mkdirSync(join(projectDir(home, slug), 'state.json'), { recursive: true });
+    await assert.rejects(() => saveState(home, slug, emptyState()));
+    assert.deepEqual(collectTmpFiles(projectDir(home, slug)), []);
+
+    mkdirSync(pendingPinPath(home), { recursive: true });
+    await assert.rejects(() => writePendingPin(home, { sha: 'abc123', slug, issue: 1 }));
+    assert.deepEqual(collectTmpFiles(dataRoot(home)), []);
+
+    mkdirSync(supervisorSessionPath(home, 'alpha'), { recursive: true });
+    await assert.rejects(() =>
+      saveSupervisorSession(
+        home,
+        {
+          sessionId: 'sess-fail',
+          lastTurnAt: null,
+          status: 'idle',
+          createdAt: '2026-12-10T00:00:00.000Z',
+          turnCount: 0,
+        },
+        'alpha',
+      ),
+    );
+    assert.deepEqual(collectTmpFiles(supervisorDir(home, 'alpha')), []);
   });
 });
