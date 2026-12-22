@@ -251,7 +251,7 @@ test('openInterventions skips non-object JSONL rows cleanly', () => {
     assert.equal(entries[0].id, 'iv:existing');
     assert.deepEqual(skipped, [2, 3, 4, 5, 6]);
 
-    assert.deepEqual(ledger.view(), { '#99': 'partial' });
+    assert.deepEqual(ledger.view(), Object.assign(Object.create(null), { '#99': 'partial' }));
     const appended = ledger.append(
       {
         at: '2026-12-11T23:05:00.000Z',
@@ -264,6 +264,106 @@ test('openInterventions skips non-object JSONL rows cleanly', () => {
       { key: 'new-1' },
     );
     assert.equal(appended.added, true);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('openInterventions validates loaded JSONL fields, handles CRLF blank lines, and returns null-prototype view()', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-validate-'));
+  try {
+    const file = join(stateDir, 'interventions.jsonl');
+    const base = {
+      v: 1,
+      id: 'iv:valid1',
+      at: '2026-12-11T23:00:00.000Z',
+      category: 'decision',
+      ref: '#10',
+      reason: 'valid entry',
+      internalized: 'partial',
+      source: 'owner',
+    };
+    const validWithOptionals = {
+      ...base,
+      id: 'iv:valid2',
+      at: '2026-12-11T23:05:00.000Z',
+      internalized: 'yes',
+      kind: 'resume',
+      followUp: 'check status',
+    };
+    const invalidRows = [
+      { ...base, v: 2 },
+      { ...base, id: '' },
+      { ...base, at: '2026-99-99T99:99:99Z' },
+      { ...base, at: '2026-02-30T00:00:00Z' },
+      { ...base, category: 'unknown' },
+      { ...base, ref: 'bad-ref' },
+      { ...base, reason: 'line1\nline2' },
+      { ...base, internalized: 'maybe' },
+      { ...base, source: 'bot' },
+      { ...base, kind: 'stop' },
+      { ...base, followUp: 42 },
+      (() => { const { reason: _r, ...rest } = base; return rest; })(),
+    ];
+
+    const lines = [
+      JSON.stringify(base),
+      '',
+      ...invalidRows.map((r) => JSON.stringify(r)),
+      JSON.stringify(validWithOptionals),
+      '',
+    ];
+    writeFileSync(file, lines.join('\r\n'));
+
+    const ledger = openInterventions(stateDir, { stateDir });
+    const { entries, skipped } = ledger.entries();
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries.map((e) => e.id), ['iv:valid1', 'iv:valid2']);
+    assert.deepEqual(skipped, [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+
+    const view = ledger.view();
+    assert.equal(Object.getPrototypeOf(view), null);
+    assert.equal(view['#10'], 'yes');
+    assert.equal('toString' in view, false);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('openInterventions.append rejects non-object entries and invalid calendar timestamps', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-torecord-'));
+  try {
+    const ledger = openInterventions(stateDir, { stateDir });
+    const validEntry = {
+      at: '2024-02-29T00:00:00Z',
+      category: 'decision',
+      ref: '#50',
+      reason: 'leap day check',
+      internalized: 'no',
+      source: 'owner',
+    };
+
+    for (const badEntry of [null, undefined, 'string', 123, []]) {
+      assert.throws(
+        () => ledger.append(badEntry, { key: 'k-bad-entry' }),
+        { name: 'TypeError', message: /entry must be a non-null object/ },
+      );
+    }
+
+    for (const badAt of [
+      '2026-99-99T99:99:99Z',
+      '2026-02-30T00:00:00Z',
+      '2025-02-29T00:00:00Z',
+      '2026-01-01T24:00:00Z',
+    ]) {
+      assert.throws(
+        () => ledger.append({ ...validEntry, at: badAt }, { key: `k-${badAt}` }),
+        { name: 'TypeError', message: /at must be an ISO UTC timestamp/ },
+      );
+    }
+
+    const res = ledger.append(validEntry, { key: 'k-leap' });
+    assert.equal(res.added, true);
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
