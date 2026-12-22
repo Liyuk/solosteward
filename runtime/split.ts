@@ -10,34 +10,51 @@ import type { RoleResult } from './types.ts';
 export type ChildSpec = { title: string; body: string; files: string[]; acceptance?: string };
 
 export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; ask: Ask | null } {
-  const raw = result.evidence.find((line) => line.trim().startsWith('{')) ?? result.evidence[0] ?? '';
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { children: [], ask: null };
+  let parsed: Record<string, unknown> | null = null;
+  for (const line of result.evidence) {
+    try {
+      const candidate: unknown = JSON.parse(line);
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+        break;
+      }
+    } catch {
+      // keep scanning evidence for a valid JSON object
+    }
   }
-  if (!parsed || typeof parsed !== 'object') return { children: [], ask: null };
+  if (!parsed) return { children: [], ask: null };
   const rec = parsed as { children?: unknown; ask?: unknown };
   const children: ChildSpec[] = [];
   if (Array.isArray(rec.children)) {
     for (const row of rec.children) {
-      if (!row || typeof row !== 'object') continue;
-      const item = row as { title?: unknown; body?: unknown; files?: unknown };
+      if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+      const item = row as { title?: unknown; body?: unknown; files?: unknown; acceptance?: unknown };
       const title = typeof item.title === 'string' ? item.title.trim() : '';
       const body = typeof item.body === 'string' ? item.body.trim() : '';
-      const files = Array.isArray(item.files) ? item.files.filter((file): file is string => typeof file === 'string' && file.length > 0) : [];
+      const files = Array.isArray(item.files)
+        ? item.files
+            .filter((file): file is string => typeof file === 'string')
+            .map((file) => file.trim())
+            .filter((file) => file.length > 0)
+        : [];
+      const acceptance = typeof item.acceptance === 'string' ? item.acceptance.trim() : '';
       if (!title) continue;
-      children.push({ title, body, files: files.slice(0, 5) });
+      children.push(acceptance ? { title, body, files: files.slice(0, 5), acceptance } : { title, body, files: files.slice(0, 5) });
     }
   }
   let ask: Ask | null = null;
-  if (rec.ask && typeof rec.ask === 'object') {
+  if (rec.ask && typeof rec.ask === 'object' && !Array.isArray(rec.ask)) {
     const row = rec.ask as { question?: unknown; options?: unknown; default?: unknown; timeout?: unknown };
-    const question = typeof row.question === 'string' ? row.question : '';
-    const defaultOption = typeof row.default === 'string' ? row.default : '';
-    const timeout = typeof row.timeout === 'string' ? row.timeout : '24h';
-    const options = Array.isArray(row.options) ? row.options.filter((option): option is string => typeof option === 'string') : [];
+    const question = typeof row.question === 'string' ? row.question.trim() : '';
+    const defaultOption = typeof row.default === 'string' ? row.default.trim() : '';
+    const trimmedTimeout = typeof row.timeout === 'string' ? row.timeout.trim() : '';
+    const timeout = trimmedTimeout || '24h';
+    const options = Array.isArray(row.options)
+      ? row.options
+          .filter((option): option is string => typeof option === 'string')
+          .map((option) => option.trim())
+          .filter((option) => option.length > 0)
+      : [];
     if (question && defaultOption) ask = { question, options, defaultOption, timeout };
   }
   return { children, ask };
