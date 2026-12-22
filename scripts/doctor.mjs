@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { exists, harnessDirs, skillSource, skillVersion } from './install.mjs';
@@ -7,8 +8,10 @@ import { isEntry } from './entry.mjs';
 import { askConsent, checkSkills, loadManifest, MANIFEST } from './skill-deps.mjs';
 import { CANDIDATES_FILE, HARNESS_CONFIG, HARNESSES, loadHarnessConfig, validateCandidates } from '../runtime/harness-config.ts';
 import { checkConfigFiles } from '../runtime/init-config.ts';
+import { loadRegistry, projectDir, supervisorConfigPath } from '../runtime/registry.ts';
 import { loadRouting } from '../runtime/routing.ts';
 import { IN_REPO_DIR } from '../runtime/project-paths.ts';
+import { checkMacosTccWarnings } from '../runtime/service-units.ts';
 
 export function classifyProbeResult(run, timeoutMs = 5000) {
   // A timed-out probe can still surface status 0 in sandboxes that report
@@ -22,6 +25,34 @@ export function classifyProbeResult(run, timeoutMs = 5000) {
     available: false,
     reason: run.signal ? `killed by ${run.signal}` : `exited with code ${run.status}`,
   };
+}
+
+export async function collectMacosTccWarnings({
+  home = process.env.HOME || homedir(),
+  platform = process.platform,
+  target,
+  plistPath,
+} = {}) {
+  if (platform !== 'darwin') return [];
+  const paths = [];
+  if (target) {
+    paths.push({ label: 'target checkout', path: resolve(target) });
+  }
+  const registry = await loadRegistry(home);
+  for (const project of registry.projects) {
+    paths.push({ label: `repo checkout (${project.slug})`, path: project.checkout });
+    paths.push({ label: `supervisor worktree (${project.slug})`, path: join(projectDir(home, project.slug), 'worktrees') });
+  }
+  const supervisorNames = [undefined, ...(registry.supervisors ?? []).map((s) => s.name)];
+  for (const name of supervisorNames) {
+    try {
+      const cfg = JSON.parse(await readFile(supervisorConfigPath(home, name), 'utf8'));
+      if (typeof cfg?.worktree === 'string' && cfg.worktree.trim()) {
+        paths.push({ label: `supervisor worktree (${name ?? 'default'})`, path: cfg.worktree.trim() });
+      }
+    } catch { /* no supervisor.json or unreadable */ }
+  }
+  return checkMacosTccWarnings({ home, platform, paths, plistPath });
 }
 
 async function runDoctor() {
@@ -106,6 +137,7 @@ const report = {
     runtimeDir: values['runtime-dir'] && resolve(values['runtime-dir']),
     autonomyHost: values['autonomy-host'] && resolve(values['autonomy-host']),
   }),
+  warnings: await collectMacosTccWarnings({ target: values.target }),
 };
 if (values.target) {
   report.installation = await inspect(resolve(values.target), values.routing ? await loadRouting(resolve(values.routing)) : null);
@@ -136,6 +168,7 @@ else {
     console.log(deps.fallbackUsed ? 'Required skills missing or unverified: fallback will be used; the loop keeps running.' : 'Required skills verified at pin.');
   }
   for (const f of report.configFiles) console.log(`  config ${f.file}: ${f.ok ? 'valid' : `INVALID — ${f.message}`}`);
+  for (const w of report.warnings) console.log(`  ${w}`);
   console.log('Background wake-up and persistent delegation: not verified.');
   console.log('Model authentication: not checked. This does not install or start a team.');
 }

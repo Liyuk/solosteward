@@ -24,6 +24,10 @@ import { handleAdd, handleInit, handleInstall, handleStatus } from './cli/projec
 import { handleSupervise, handleSupervisor } from './cli/supervisor.ts';
 
 export {
+  checkMacosTccWarnings,
+  collapseHomebrewNodePath,
+  findTccProtectedFolder,
+  isHomebrewCellarNodePath,
   LAUNCHD_SUPERVISOR,
   loadRollbackUnitTemplate,
   loadUnitTemplate,
@@ -31,6 +35,7 @@ export {
   renderGlobalSystemdUnit,
   renderLaunchdPlist,
   renderSystemdUnit,
+  TCC_DIAGNOSTIC_COMMAND,
   type GlobalServiceUnitInput,
   type LaunchdPlistInput,
   type UnitInput,

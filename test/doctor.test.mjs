@@ -5,7 +5,7 @@ import { cpSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyProbeResult } from '../scripts/doctor.mjs';
+import { classifyProbeResult, collectMacosTccWarnings } from '../scripts/doctor.mjs';
 import { HARNESSES } from '../runtime/harness-config.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -115,6 +115,51 @@ test('doctor reports a broken settings table with a specific failure and no path
   assert.doesNotMatch(d.stdout, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   const text = spawnSync(process.execPath, [cli, '--runtime-dir', runtimeDir], { encoding: 'utf8' });
   assert.match(text.stdout, /^ {2}config runtime\/harness\.config\.json: INVALID/m);
+});
+
+test('collectMacosTccWarnings warns on TCC-protected paths and Cellar plist on darwin', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'rtw-doctor-tcc-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const ssDir = join(home, '.solosteward');
+  mkdirSync(ssDir, { recursive: true });
+  writeFileSync(
+    join(ssDir, 'registry.json'),
+    JSON.stringify({
+      projects: [
+        {
+          slug: 'octocat__demo',
+          owner: 'octocat',
+          repo: 'demo',
+          checkout: join(home, 'Downloads', 'demo'),
+          addedAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+    }),
+  );
+  mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true });
+  writeFileSync(
+    join(home, 'Library', 'LaunchAgents', 'io.solosteward.supervisor.plist'),
+    '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/usr/local/Cellar/node@24/24.20.0/bin/node</string><string>/opt/pins/current/bin/solosteward.ts</string></array></dict></plist>\n',
+  );
+
+  const warnings = await collectMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    target: join(home, 'Documents', 'target-repo'),
+  });
+  assert.equal(warnings.length, 3);
+  assert.ok(warnings.some((w) => w.includes('~/Documents')));
+  assert.ok(warnings.some((w) => w.includes('~/Downloads')));
+  assert.ok(warnings.some((w) => w.includes('Cellar')));
+  assert.ok(warnings.every((w) => w.includes("log show --predicate 'subsystem == \"com.apple.TCC\"' --last 10m")));
+
+  const linuxWarnings = await collectMacosTccWarnings({
+    home,
+    platform: 'linux',
+    target: join(home, 'Documents', 'target-repo'),
+  });
+  assert.deepEqual(linuxWarnings, []);
 });
 
 test('doctor reports a broken workspace intake table', (t) => {

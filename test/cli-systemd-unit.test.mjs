@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
+  checkMacosTccWarnings,
+  collapseHomebrewNodePath,
+  findTccProtectedFolder,
   loadRollbackUnitTemplate,
   loadUnitTemplate,
   main,
@@ -183,4 +186,100 @@ test('renderGlobalLaunchdPlist and renderLaunchdPlist reject empty paths and inv
     assert.throws(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: bad, nodePath: '/usr/bin/node' }));
     assert.throws(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: '/opt/pins', nodePath: bad }));
   }
+});
+
+test('collapseHomebrewNodePath collapses Cellar paths to opt or bin symlinks and preserves non-Cellar paths', () => {
+  assert.equal(
+    collapseHomebrewNodePath(
+      '/opt/homebrew/Cellar/node@24/24.20.0/bin/node',
+      (p) => p === '/opt/homebrew/opt/node@24/bin/node' || p === '/opt/homebrew/bin/node',
+    ),
+    '/opt/homebrew/opt/node@24/bin/node',
+  );
+  assert.equal(
+    collapseHomebrewNodePath(
+      '/opt/homebrew/Cellar/node@24/24.20.0/bin/node',
+      (p) => p === '/opt/homebrew/bin/node',
+    ),
+    '/opt/homebrew/bin/node',
+  );
+  assert.equal(
+    collapseHomebrewNodePath(
+      '/usr/local/Cellar/node/24.1.0/bin/node',
+      (p) => p === '/usr/local/opt/node/bin/node',
+    ),
+    '/usr/local/opt/node/bin/node',
+  );
+  assert.equal(
+    collapseHomebrewNodePath('/opt/homebrew/Cellar/node@24/24.20.0/bin/node', () => false),
+    '/opt/homebrew/opt/node@24/bin/node',
+  );
+  assert.equal(collapseHomebrewNodePath('/usr/bin/node'), '/usr/bin/node');
+  assert.equal(collapseHomebrewNodePath('/Users/me/.nvm/versions/node/v24.0.0/bin/node'), '/Users/me/.nvm/versions/node/v24.0.0/bin/node');
+});
+
+test('renderGlobalLaunchdPlist collapses Cellar node paths, emits WorkingDirectory, and targets bin/solosteward.ts', async (t) => {
+  const plist = renderGlobalLaunchdPlist({
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: '/opt/homebrew/Cellar/node@24/24.20.0/bin/node',
+    workingDirectory: '/Users/test/.solosteward',
+  });
+  assert.doesNotMatch(plist, /\/Cellar\//);
+  assert.match(plist, /<string>\/opt\/homebrew\/opt\/node@24\/bin\/node<\/string>|<string>\/opt\/homebrew\/bin\/node<\/string>/);
+  assert.match(plist, /<string>\/opt\/pins\/current\/bin\/solosteward\.ts<\/string>/);
+  assert.doesNotMatch(plist, /bin\/roundtable\.ts/);
+  assert.match(plist, /<key>WorkingDirectory<\/key>\s*<string>\/Users\/test\/\.solosteward<\/string>/);
+
+  const home = mkdtempSync(join(tmpdir(), 'ss-plist-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  let out = '';
+  const code = await main(['launchd-plist', '--global', '--log-dir', join(home, 'logs')], {
+    home,
+    env: { ...process.env, SOLOSTEWARD_HOME: '', ROUNDTABLE_HOME: '', XDG_DATA_HOME: '' },
+    stdout: { write: (s) => { out += s; } },
+  });
+  assert.equal(code, 0);
+  assert.match(out, new RegExp(`<key>WorkingDirectory</key>\\s*<string>${join(home, '.solosteward').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</string>`));
+  assert.doesNotMatch(out, /\/Cellar\//);
+});
+
+test('findTccProtectedFolder and checkMacosTccWarnings detect TCC folders and Cellar plist paths on darwin', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ss-tcc-unit-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  assert.equal(findTccProtectedFolder(join(home, 'Documents', 'repo'), home), '~/Documents');
+  assert.equal(findTccProtectedFolder(join(home, 'Desktop', 'repo'), home), '~/Desktop');
+  assert.equal(findTccProtectedFolder(join(home, 'Downloads', 'repo'), home), '~/Downloads');
+  assert.equal(findTccProtectedFolder(join(home, 'Documents2', 'repo'), home), null);
+  assert.equal(findTccProtectedFolder(join(home, 'src', 'repo'), home), null);
+
+  const launchAgents = join(home, 'Library', 'LaunchAgents');
+  mkdirSync(launchAgents, { recursive: true });
+  const plistPath = join(launchAgents, 'io.solosteward.supervisor.plist');
+  writeFileSync(
+    plistPath,
+    '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/opt/homebrew/Cellar/node@24/24.20.0/bin/node</string><string>/opt/pins/current/bin/solosteward.ts</string></array></dict></plist>\n',
+  );
+
+  const warnings = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: [
+      { label: 'repo checkout', path: join(home, 'Desktop', 'proj') },
+      { label: 'supervisor worktree', path: join(home, 'src', 'wt') },
+    ],
+  });
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /~\/Desktop/);
+  assert.match(warnings[0], /log show --predicate 'subsystem == "com\.apple\.TCC"' --last 10m/);
+  assert.match(warnings[1], /Cellar/);
+  assert.match(warnings[1], /log show --predicate 'subsystem == "com\.apple\.TCC"' --last 10m/);
+
+  const linuxWarnings = await checkMacosTccWarnings({
+    home,
+    platform: 'linux',
+    paths: [{ label: 'repo checkout', path: join(home, 'Desktop', 'proj') }],
+  });
+  assert.deepEqual(linuxWarnings, []);
 });
