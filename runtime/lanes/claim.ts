@@ -2,6 +2,7 @@ import { createHarness, quotaDecision } from '../harness.ts';
 import { recordIntervention } from '../interventions.ts';
 import { oneLine } from '../redact.ts';
 import { appendSchedLogEvent, resolveSupervisorForSlug, type LaneState, type ProjectState } from '../registry.ts';
+import { selectLaneProfile } from '../routing.ts';
 import { openSupervisorInbox, type SupervisorInbox } from '../supervisor-inbox.ts';
 import { blockedNote, hasLabel, hasStateLabel } from './helpers.ts';
 import type { IssueCard, LaneCycleDeps, LaneForge } from './types.ts';
@@ -12,6 +13,7 @@ export function assign(lane: LaneState, issue: IssueCard, now: string): void {
   lane.stage = 'implement';
   lane.fixRound = 0;
   lane.failedRounds = 0;
+  lane.profile = selectLaneProfile({ labels: issue.labels, failedRounds: 0 });
   lane.startedAt = now;
   lane.lastLog = `claimed #${issue.number}`;
   lane.alive = false;
@@ -47,6 +49,7 @@ function resetLane(lane: LaneState): void {
   delete lane.lastFailure;
   delete lane.failureSigs;
   delete lane.lastLocalCheck;
+  delete lane.profile;
 }
 
 export async function release(forge: LaneForge, lane: LaneState): Promise<void> {

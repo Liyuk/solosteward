@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 
 import { DEFAULT_LANES, type ProjectConfig } from './project-config.ts';
 import type { UsageProbe } from './harness.ts';
+import type { LaneProfile } from './routing.ts';
 import {
   formatDecisionRow,
   formatOutcomeRow,
@@ -164,6 +165,7 @@ export type LaneState = {
   stage: string;
   fixRound: number;
   failedRounds: number;
+  profile?: LaneProfile;
   startedAt: string | null;
   lastLog: string;
   alive: boolean;

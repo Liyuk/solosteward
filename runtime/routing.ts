@@ -1,4 +1,61 @@
 import { readFile } from 'node:fs/promises';
+import type { LaneRoleName, ProjectConfig, RoleConfig } from './project-config.ts';
+
+export const LANE_PROFILES = ['standard', 'deep'] as const;
+export type LaneProfile = (typeof LANE_PROFILES)[number];
+export const COMPLEX_LABEL = 'ss:complex';
+export const ESCALATION_FAILED_ROUNDS = 2;
+
+export function selectLaneProfile(input: {
+  labels?: readonly string[];
+  failedRounds?: number;
+  currentProfile?: LaneProfile;
+}): LaneProfile {
+  if (input.labels?.some((label) => label === COMPLEX_LABEL || label === 'rt:complex')) {
+    return 'deep';
+  }
+  if ((input.failedRounds ?? 0) >= ESCALATION_FAILED_ROUNDS) {
+    return 'deep';
+  }
+  if (input.currentProfile === 'deep') {
+    return 'deep';
+  }
+  return 'standard';
+}
+
+export function resolveProfileRole(
+  config: ProjectConfig,
+  role: LaneRoleName,
+  profile: LaneProfile = 'standard',
+): RoleConfig {
+  const base = config.roles[role];
+  const profileCfg = config.profiles?.[profile];
+  if (!profileCfg) return { ...base };
+
+  const topOverride: Partial<RoleConfig> | undefined =
+    role === 'implementer' || role === 'fixer'
+      ? {
+          ...(profileCfg.harness ? { harness: profileCfg.harness } : {}),
+          ...(profileCfg.model ? { model: profileCfg.model } : {}),
+          ...(profileCfg.effort ? { effort: profileCfg.effort } : {}),
+          ...(profileCfg.command ? { command: profileCfg.command } : {}),
+          ...(profileCfg.jsonSchema !== undefined ? { jsonSchema: profileCfg.jsonSchema } : {}),
+        }
+      : undefined;
+
+  const roleOverride = profileCfg.roles?.[role];
+  const merged: RoleConfig = {
+    harness: roleOverride?.harness || topOverride?.harness || base.harness,
+    model: roleOverride?.model || topOverride?.model || base.model,
+  };
+  const effort = roleOverride?.effort ?? topOverride?.effort ?? base.effort;
+  if (effort) merged.effort = effort;
+  const command = roleOverride?.command ?? topOverride?.command ?? base.command;
+  if (command) merged.command = command;
+  const jsonSchema = roleOverride?.jsonSchema ?? topOverride?.jsonSchema ?? base.jsonSchema;
+  if (jsonSchema) merged.jsonSchema = jsonSchema;
+  return merged;
+}
 
 export const ROLES = ['chief', 'researcher', 'developer', 'fixer', 'reviewer', 'verifier', 'security'] as const;
 export const TIERS = ['economy', 'standard', 'strong'] as const;

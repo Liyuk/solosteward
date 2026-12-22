@@ -12,6 +12,7 @@ import { stripHtmlComments } from '../intake.ts';
 import type { LaneRoleName, ProjectConfig } from '../project-config.ts';
 import { oneLine } from '../redact.ts';
 import { appendProjectLog, projectDir, type LaneState } from '../registry.ts';
+import { resolveProfileRole, selectLaneProfile } from '../routing.ts';
 import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn } from '../types.ts';
 import type { IssueCard, LaneForge, LaneGit, LaneRuntime, PullCard } from './types.ts';
 
@@ -211,16 +212,28 @@ export async function runLaneHarness(
   role: LaneRoleName,
   request: HarnessRequest,
 ): Promise<{ outcome: HarnessOutcome; model: string }> {
+  const profile = selectLaneProfile({
+    failedRounds: lane.failedRounds,
+    currentProfile: lane.profile,
+  });
+  lane.profile = profile;
+  const roleConfig = resolveProfileRole(rt.config, role, profile);
   const fallbackChain = buildFallbackCandidates({
     config: rt.config,
     spawn: rt.deps.spawn,
     env: rt.deps.env,
     makeHarness: rt.deps.createHarness,
   });
-  let model = rt.effectiveModel(role, lane.failedRounds);
-  const outcome = await runWithPolicy(rt.harnessFor(role), request, {
+  let model = rt.effectiveModel(role, lane.failedRounds, profile);
+  const hasProfileModelOverride = Boolean(roleConfig.model && roleConfig.model !== rt.config.roles[role].model);
+  const effectiveRequest: HarnessRequest = {
+    ...request,
+    model: roleConfig.model || request.model,
+    effort: roleConfig.effort ?? request.effort,
+  };
+  const outcome = await runWithPolicy(rt.harnessFor(role, profile), effectiveRequest, {
     fallbackModel: rt.config.fallbackModel,
-    escalationModel: rt.config.escalationModel,
+    escalationModel: hasProfileModelOverride ? undefined : rt.config.escalationModel,
     failedRounds: lane.failedRounds,
     fallbackChain,
     onSwitch: async (sw) => {

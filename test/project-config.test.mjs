@@ -537,3 +537,43 @@ test('projectConfigFromDocument falls back to defaults for non-finite and out-of
   assert.equal(atBoundary.cycleMs, 1000);
   assert.equal(atBoundary.maxFixRounds, 1);
 });
+
+test('projectConfigFromDocument parses and round-trips standard/deep profiles', () => {
+  const doc = parseConfigDocument(`
+checkCommand: npm test
+roles:
+  implementer:
+    harness: pi
+    model: claude-sonnet-4-6
+    effort: medium
+  reviewer:
+    harness: claude
+    model: claude-opus-4-6
+  fixer:
+    harness: pi
+    model: claude-sonnet-4-6
+profiles:
+  standard:
+    roles:
+      implementer:
+        effort: low
+  deep:
+    model: claude-opus-4-6
+    effort: high
+    roles:
+      implementer:
+        harness: claude
+        command: custom-swarm --worktree "{worktree}" --prompt "{promptFile}"
+`);
+  const parsed = projectConfigFromDocument(doc);
+  assert.deepEqual(parsed.profiles?.standard?.roles?.implementer, { effort: 'low' });
+  assert.equal(parsed.profiles?.deep?.model, 'claude-opus-4-6');
+  assert.equal(parsed.profiles?.deep?.effort, 'high');
+  assert.deepEqual(parsed.profiles?.deep?.roles?.implementer, {
+    harness: 'command',
+    command: 'custom-swarm --worktree "{worktree}" --prompt "{promptFile}"',
+  });
+
+  const roundTripped = projectConfigFromDocument(parseConfigDocument(formatProjectConfig(parsed)));
+  assert.deepEqual(roundTripped.profiles, parsed.profiles);
+});
