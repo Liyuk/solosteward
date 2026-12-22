@@ -36,7 +36,7 @@ function parseChannelConfig(raw: unknown): { url: string; headers?: Record<strin
   if (!url) return null;
   let headers: Record<string, string> | undefined;
   if (row.headers && typeof row.headers === 'object' && !Array.isArray(row.headers)) {
-    headers = {};
+    headers = Object.create(null) as Record<string, string>;
     for (const [k, v] of Object.entries(row.headers as Record<string, unknown>)) {
       if (typeof v === 'string') headers[k] = v;
     }
@@ -140,7 +140,7 @@ export async function loadWebhookAdapters(
     onNote?: (line: string) => void | Promise<void>;
   } = {},
 ): Promise<OutboxAdapterMap> {
-  const adapters: OutboxAdapterMap = {};
+  const adapters = Object.create(null) as OutboxAdapterMap;
   const baseRow = await readSupervisorConfigObject(supervisorConfigPath(home, DEFAULT_SUPERVISOR));
   if (baseRow) {
     await applyConfigLayer(baseRow, adapters, options);
@@ -193,10 +193,13 @@ export function createDefaultOutboxSink(
         supervisor: options.supervisor,
         onNote: options.onNote,
       });
-      const resolvedAdapters: OutboxAdapterMap = { ...adapters };
-      if (adapters.default) {
+      const resolvedAdapters = Object.assign(
+        Object.create(null) as OutboxAdapterMap,
+        adapters,
+      );
+      if (Object.hasOwn(adapters, 'default') && adapters.default) {
         for (const entry of outbox.pending()) {
-          if (!resolvedAdapters[entry.channel]) {
+          if (!Object.hasOwn(resolvedAdapters, entry.channel)) {
             resolvedAdapters[entry.channel] = adapters.default;
           }
         }
