@@ -13,20 +13,26 @@ const jsonEvents = (output: unknown): unknown[] => String(output).split('\n').fl
   try { return [JSON.parse(line)]; } catch { return []; }
 });
 
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const finiteNonNegative = (v: unknown): number =>
+  (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+
 const sumUsage = (
-  usages: Record<string, number | undefined>[],
+  usages: Record<string, unknown>[],
   fields: { input: string; cached: string; output: string },
 ): ParsedUsage => usages.reduce<ParsedUsage>((sum, u) => ({
-  inputTokens: sum.inputTokens + (u[fields.input] ?? 0),
-  cachedInputTokens: sum.cachedInputTokens + (u[fields.cached] ?? 0),
-  outputTokens: sum.outputTokens + (u[fields.output] ?? 0),
+  inputTokens: sum.inputTokens + finiteNonNegative(u[fields.input]),
+  cachedInputTokens: sum.cachedInputTokens + finiteNonNegative(u[fields.cached]),
+  outputTokens: sum.outputTokens + finiteNonNegative(u[fields.output]),
 }), { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
 
 // codex exec --json: `{"type":"turn.completed","usage":{"input_tokens","cached_input_tokens","output_tokens"}}`
 function parseCodex(output: unknown): ParsedUsage | null {
   const usages = jsonEvents(output)
-    .filter((e): e is { type: string; usage: Record<string, number | undefined> } =>
-      Boolean(e && typeof e === 'object' && (e as { type?: unknown }).type === 'turn.completed' && (e as { usage?: unknown }).usage))
+    .filter((e): e is { type: string; usage: Record<string, unknown> } =>
+      isPlainObject(e) && e.type === 'turn.completed' && isPlainObject(e.usage))
     .map((e) => e.usage);
   return usages.length ? sumUsage(usages, { input: 'input_tokens', cached: 'cached_input_tokens', output: 'output_tokens' }) : null;
 }
@@ -34,13 +40,12 @@ function parseCodex(output: unknown): ParsedUsage | null {
 // pi --mode json: `{"type":"message_end","message":{"role":"assistant","usage":{"input","output","cacheRead"}}}`
 function parsePi(output: unknown): ParsedUsage | null {
   const usages = jsonEvents(output)
-    .filter((e): e is { type: string; message: { role: string; usage: Record<string, number | undefined> } } =>
-      Boolean(
-        e && typeof e === 'object'
-        && (e as { type?: unknown }).type === 'message_end'
-        && (e as { message?: { role?: unknown; usage?: unknown } }).message?.role === 'assistant'
-        && (e as { message?: { usage?: unknown } }).message?.usage,
-      ))
+    .filter((e): e is { type: string; message: { role: string; usage: Record<string, unknown> } } =>
+      isPlainObject(e)
+      && e.type === 'message_end'
+      && isPlainObject(e.message)
+      && e.message.role === 'assistant'
+      && isPlainObject(e.message.usage))
     .map((e) => e.message.usage);
   return usages.length ? sumUsage(usages, { input: 'input', cached: 'cacheRead', output: 'output' }) : null;
 }

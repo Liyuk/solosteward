@@ -34,3 +34,59 @@ test('pi: plain text output without usage returns null', () => {
 test('unknown harness returns null', () => {
   assert.equal(parseUsage('host-agent', jsonl({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } })), null);
 });
+
+test('codex: non-object or array usage payloads are ignored', () => {
+  const malformedOnly = jsonl(
+    { type: 'turn.completed', usage: true },
+    { type: 'turn.completed', usage: 'none' },
+    { type: 'turn.completed', usage: 1 },
+    { type: 'turn.completed', usage: null },
+    { type: 'turn.completed', usage: [] },
+    { type: 'turn.completed', usage: [10, 20, 30] },
+  );
+  assert.equal(parseUsage('codex', malformedOnly), null);
+
+  const mixed = jsonl(
+    { type: 'turn.completed', usage: 'bad' },
+    { type: 'turn.completed', usage: [] },
+    { type: 'turn.completed', usage: { input_tokens: 40, cached_input_tokens: 10, output_tokens: 5 } },
+  );
+  assert.deepEqual(parseUsage('codex', mixed), { inputTokens: 40, cachedInputTokens: 10, outputTokens: 5 });
+});
+
+test('pi: non-object or array usage payloads are ignored', () => {
+  const malformedOnly = jsonl(
+    { type: 'message_end', message: { role: 'assistant', usage: true } },
+    { type: 'message_end', message: { role: 'assistant', usage: 'none' } },
+    { type: 'message_end', message: { role: 'assistant', usage: 1 } },
+    { type: 'message_end', message: { role: 'assistant', usage: null } },
+    { type: 'message_end', message: { role: 'assistant', usage: [] } },
+    { type: 'message_end', message: { role: 'assistant', usage: [1, 2, 3] } },
+  );
+  assert.equal(parseUsage('pi', malformedOnly), null);
+
+  const mixed = jsonl(
+    { type: 'message_end', message: { role: 'assistant', usage: true } },
+    { type: 'message_end', message: { role: 'assistant', usage: [5] } },
+    { type: 'message_end', message: { role: 'assistant', usage: { input: 25, cacheRead: 5, output: 3 } } },
+  );
+  assert.deepEqual(parseUsage('pi', mixed), { inputTokens: 25, cachedInputTokens: 5, outputTokens: 3 });
+});
+
+test('codex: non-numeric, negative, and null token fields are treated as 0', () => {
+  const output = jsonl(
+    { type: 'turn.completed', usage: { input_tokens: '100', cached_input_tokens: -5, output_tokens: true } },
+    { type: 'turn.completed', usage: { input_tokens: null, cached_input_tokens: {}, output_tokens: [1] } },
+    { type: 'turn.completed', usage: { input_tokens: 50, cached_input_tokens: 12, output_tokens: 8 } },
+  );
+  assert.deepEqual(parseUsage('codex', output), { inputTokens: 50, cachedInputTokens: 12, outputTokens: 8 });
+});
+
+test('pi: non-numeric, negative, and null token fields are treated as 0', () => {
+  const output = jsonl(
+    { type: 'message_end', message: { role: 'assistant', usage: { input: '100', cacheRead: -10, output: false } } },
+    { type: 'message_end', message: { role: 'assistant', usage: { input: null, output: 4 } } },
+    { type: 'message_end', message: { role: 'assistant', usage: { input: 30, cacheRead: 7, output: 2 } } },
+  );
+  assert.deepEqual(parseUsage('pi', output), { inputTokens: 30, cachedInputTokens: 7, outputTokens: 6 });
+});
