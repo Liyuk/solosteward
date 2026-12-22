@@ -71,14 +71,108 @@ export async function describeFailedChecks(
 export const MAX_REVIEW_DIFF_BYTES = 100 * 1024;
 
 function isDeletedFileBlock(block: string): boolean {
-  return /^deleted file mode /m.test(block) || /^\+\+\+ \/dev\/null$/m.test(block);
+  for (const line of block.split('\n')) {
+    if (line.startsWith('@@ ')) break;
+    if (line.startsWith('deleted file mode ') || line === '+++ /dev/null') return true;
+  }
+  return false;
 }
 
 function summarizeDeletedFileBlock(block: string): string {
   const lines = block.split('\n');
   const header = lines[0] ?? '';
-  const deletedLines = lines.filter((line) => line.startsWith('-') && !line.startsWith('--- ')).length;
+  let inHunk = false;
+  let deletedLines = 0;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.startsWith('@@ ')) {
+      inHunk = true;
+      continue;
+    }
+    if (inHunk && line.startsWith('-')) {
+      deletedLines += 1;
+    }
+  }
   return `${header}\n[deleted file hunk collapsed (${deletedLines} deleted lines); inspect in worktree via \`git diff\`]\n`;
+}
+
+function unquoteGitPath(escaped: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < escaped.length; i += 1) {
+    const ch = escaped[i];
+    if (ch !== '\\' || i + 1 >= escaped.length) {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+      continue;
+    }
+    const next = escaped[i + 1];
+    if (next >= '0' && next <= '7') {
+      const oct = escaped.slice(i + 1, i + 4);
+      if (/^[0-7]{3}$/.test(oct)) {
+        bytes.push(parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+    }
+    const simple: Record<string, number> = {
+      a: 0x07,
+      b: 0x08,
+      t: 0x09,
+      n: 0x0a,
+      v: 0x0b,
+      f: 0x0c,
+      r: 0x0d,
+      '"': 0x22,
+      '\\': 0x5c,
+    };
+    if (next in simple) {
+      bytes.push(simple[next]);
+      i += 1;
+    } else {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function readQuotedToken(text: string, start: number): { value: string; end: number } | null {
+  if (text[start] !== '"') return null;
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (text[i] === '"') {
+      return { value: unquoteGitPath(text.slice(start + 1, i)), end: i + 1 };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function extractDiffStatFile(headerLine: string | undefined): string {
+  if (!headerLine?.startsWith('diff --git ')) return 'unknown';
+  const rest = headerLine.slice('diff --git '.length);
+  if (rest.startsWith('"')) {
+    const first = readQuotedToken(rest, 0);
+    if (!first || rest[first.end] !== ' ') return 'unknown';
+    const secondStart = first.end + 1;
+    if (rest[secondStart] === '"') {
+      const second = readQuotedToken(rest, secondStart);
+      if (!second || second.end !== rest.length) return 'unknown';
+      return second.value.startsWith('b/') ? second.value.slice(2) : 'unknown';
+    }
+    return rest.slice(secondStart).startsWith('b/') ? rest.slice(secondStart + 2) : 'unknown';
+  }
+  const quoteIdx = rest.indexOf(' "b/');
+  if (quoteIdx !== -1 && rest.startsWith('a/')) {
+    const second = readQuotedToken(rest, quoteIdx + 1);
+    if (second && second.end === rest.length) {
+      return second.value.startsWith('b/') ? second.value.slice(2) : 'unknown';
+    }
+  }
+  const unquoted = rest.match(/^a\/(.+?) b\/(.+)$/);
+  return unquoted ? unquoted[2] : 'unknown';
 }
 
 export function summarizeDiffStat(diff: string): string {
@@ -90,19 +184,25 @@ export function summarizeDiffStat(diff: string): string {
   let totalDels = 0;
   for (const block of blocks) {
     const lines = block.split('\n');
-    const headerMatch = lines[0]?.match(/^diff --git a\/(.+?) b\/(.+)$/);
-    const file = headerMatch ? headerMatch[2] : 'unknown';
+    const file = extractDiffStatFile(lines[0]);
     let adds = 0;
     let dels = 0;
     let binary = false;
+    let inHunk = false;
     for (let i = 1; i < lines.length; i += 1) {
       const line = lines[i];
-      if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
-        binary = true;
+      if (line.startsWith('@@ ')) {
+        inHunk = true;
         continue;
       }
-      if (line.startsWith('+') && !line.startsWith('+++ ')) adds += 1;
-      else if (line.startsWith('-') && !line.startsWith('--- ')) dels += 1;
+      if (!inHunk) {
+        if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+          binary = true;
+        }
+        continue;
+      }
+      if (line.startsWith('+')) adds += 1;
+      else if (line.startsWith('-')) dels += 1;
     }
     totalAdds += adds;
     totalDels += dels;
@@ -160,6 +260,13 @@ export function boundReviewDiff(diff: string, maxBytes = MAX_REVIEW_DIFF_BYTES):
       lo = mid;
     } else {
       hi = mid - 1;
+    }
+  }
+  if (lo > 0 && lo < processed.length) {
+    const prev = processed.charCodeAt(lo - 1);
+    const next = processed.charCodeAt(lo);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      lo -= 1;
     }
   }
   let head = processed.slice(0, lo);
