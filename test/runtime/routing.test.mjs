@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  ROLES, RoutingError, activeWindow, createModelRouter, escalationAttemptBudget, formatRoutingFacts, loadRouting, resolveRole, routingFacts, validateRouting,
+  ROLES, RoutingError, activeWindow, createModelRouter, escalationAttemptBudget, formatRoutingFacts, loadRouting, resolveProfileRole, resolveRole, routingFacts, selectLaneProfile, validateRouting,
 } from '../../runtime/routing.ts';
 
 
@@ -217,4 +217,123 @@ test('loadRouting reads and validates a JSON table', async () => {
     await writeFile(file, JSON.stringify(table()));
     assert.equal((await loadRouting(file)).windows[0].id, '2026-11');
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('activeWindow throws RoutingError (not RangeError) on invalid timestamps', () => {
+  const validated = validateRouting(table());
+  for (const invalid of [Number.NaN, 'not-a-date', new Date('invalid')]) {
+    assert.throws(() => activeWindow(validated, invalid), (error) => (
+      error instanceof RoutingError
+      && error.code === 'ROUTING_INVALID'
+      && !(error instanceof RangeError)
+    ));
+  }
+});
+
+test('selectLaneProfile ignores non-finite failedRounds', () => {
+  for (const failedRounds of [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
+    assert.equal(selectLaneProfile({ failedRounds }), 'standard');
+  }
+  assert.equal(selectLaneProfile({ failedRounds: 2 }), 'deep');
+});
+
+test('resolveProfileRole falls back past whitespace-only harness/model/effort/command overrides and trims values', () => {
+  const baseConfig = {
+    roles: {
+      implementer: { harness: 'base-harness', model: 'base-model', effort: 'low', command: 'base-cmd' },
+      reviewer: { harness: 'rev-harness', model: 'rev-model' },
+      fixer: { harness: 'fix-harness', model: 'fix-model' },
+      splitter: { harness: 'split-harness', model: 'split-model' },
+    },
+    profiles: {
+      deep: {
+        harness: '  top-harness  ',
+        model: '   ',
+        effort: '  high  ',
+        command: '\t\n',
+        roles: {
+          implementer: {
+            harness: '   ',
+            model: '  role-model  ',
+            effort: '   ',
+            command: '   ',
+          },
+        },
+      },
+    },
+  };
+  assert.deepEqual(resolveProfileRole(baseConfig, 'implementer', 'deep'), {
+    harness: 'top-harness',
+    model: 'role-model',
+    effort: 'high',
+    command: 'base-cmd',
+  });
+
+  const allBlankOverrides = {
+    ...baseConfig,
+    profiles: {
+      deep: {
+        harness: '   ',
+        model: '   ',
+        effort: '   ',
+        command: '   ',
+        roles: {
+          implementer: {
+            harness: ' ',
+            model: ' ',
+            effort: ' ',
+            command: ' ',
+          },
+        },
+      },
+    },
+  };
+  assert.deepEqual(resolveProfileRole(allBlankOverrides, 'implementer', 'deep'), {
+    harness: 'base-harness',
+    model: 'base-model',
+    effort: 'low',
+    command: 'base-cmd',
+  });
+});
+
+test('validateRouting uses Object.hasOwn for required roles and rejects duplicate trimmed window IDs', () => {
+  const protoConfig = table();
+  const baseRoles = protoConfig.windows[0].roles;
+  const proto = { fixer: baseRoles.fixer };
+  const inheritedRoles = Object.create(proto);
+  for (const [k, v] of Object.entries(baseRoles)) {
+    if (k !== 'fixer') inheritedRoles[k] = v;
+  }
+  protoConfig.windows[0].roles = inheritedRoles;
+  assert.throws(() => validateRouting(protoConfig), (error) => (
+    error instanceof RoutingError && error.message.includes('fixer')
+  ));
+
+  const dupTrimmed = {
+    version: 1,
+    windows: [
+      { id: '2026-11', from: '2026-11-01T00:00:00.000Z', to: '2026-12-01T00:00:00.000Z', roles: roles() },
+      { id: ' 2026-11 ', from: '2026-12-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z', roles: roles() },
+    ],
+  };
+  assert.throws(() => validateRouting(dupTrimmed), (error) => (
+    error instanceof RoutingError && error.message.includes('duplicated')
+  ));
+});
+
+test('createModelRouter trims route env values consistently with RT_ALLOWED_MODELS while rejecting blank values', () => {
+  const route = createModelRouter({
+    RT_MODEL: '  vendor/standard-7  ',
+    RT_REVIEWER_MODEL: ' vendor/reviewer-7 ',
+    RT_DECIDER_MODEL: ' vendor/escalation-7\t',
+    RT_CROSSCHECK_MODEL: '\nvendor/audit-7 ',
+    RT_ALLOWED_MODELS: ' vendor/standard-7 , vendor/reviewer-7 , vendor/escalation-7 , vendor/audit-7 ',
+  });
+  assert.equal(route('chief'), 'vendor/standard-7');
+  assert.equal(route('review'), 'vendor/reviewer-7');
+  assert.equal(route('escalation'), 'vendor/escalation-7');
+  assert.equal(route('cross-check'), 'vendor/audit-7');
+
+  assert.throws(() => createModelRouter({ ...env, RT_DECIDER_MODEL: '   ' }), /RT_DECIDER_MODEL/);
+  assert.throws(() => createModelRouter({ ...env, RT_CROSSCHECK_MODEL: '\t\n' }), /RT_CROSSCHECK_MODEL/);
 });
