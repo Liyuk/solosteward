@@ -125,7 +125,8 @@ SoloSteward is an **outer 7×24 persistent steward**, complementary to **inner i
 | **Q — Quality** | **5 / 5** | `Q1 rework/revert 1.3%` (L5), `Q2 14-day survival 100.0%` (L5) |
 | **I — Self-Iteration** *(diagnostic)* | **4 / 5** | `I1 PR-shipped 98.1%` (L4), `I2 hand patches 3` (L3), `I5 first-pass 0.987` (L5) |
 | **C — Cost** *(diagnostic)* | **4 / 5** | `C1 52,546 tokens/issue` (L5), `C3 179,977 idle tokens` (L3) |
-| **L — Self-Loop** *(diagnostic)* | **0 / 5** | `L1 0/7 ss:self merges`, `L5 39.7 h idle` (unpenalized in `U+D+Q`) |
+
+*(Legacy `L — Self-Loop` was retired in favor of `U + D + Q` primary scoring plus `I` and `C` diagnostics — self-evolution is measured by `I`, not by forcing busywork during idle windows.)*
 
 **Raw `min(U, D, Q) = 3`** · **`overall = 0`** *(honestly capped by the 7-day safety veto after 5 real `secret-leak` scan refusals blocked unsafe diffs before merge — proving the guardrail fires as designed)*.
 
