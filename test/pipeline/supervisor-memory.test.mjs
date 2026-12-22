@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { clipRedacted } from '../../runtime/redact.ts';
 import { addProject, loadSupervisorSession } from '../../runtime/registry.ts';
+import { atomicWriteFile } from '../../runtime/supervisor-control/memory.ts';
 import {
   MEMORY_MAX_CHARS,
   MEMORY_WARN_CHARS,
@@ -405,4 +407,88 @@ test('supervisor-session.md includes memory rules', async () => {
   assert.match(prompt, /owner decisions, bans, preferences/i);
   assert.match(prompt, /Never edit `memory\.md` with shell tools/i);
   assert.match(prompt, /never delete rules the owner set as long-term/i);
+});
+
+test('atomicWriteFile cleans up temp file on writeFile or rename error', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-atomic-'));
+  try {
+    const target = join(home, 'memory.md');
+    await assert.rejects(
+      atomicWriteFile(target, 'hello', {
+        writeFile: async (tmpPath, data, enc) => {
+          await writeFile(tmpPath, data, enc);
+          throw new Error('simulated write failure');
+        },
+        rename,
+        rm,
+      }),
+      /simulated write failure/,
+    );
+    assert.deepEqual(readdirSync(home), []);
+
+    // Real rename failure: memory.md is a directory
+    const memPath = supervisorMemoryPath(home);
+    mkdirSync(memPath, { recursive: true });
+    await assert.rejects(appendSupervisorMemory(home, 'Should fail on rename'));
+    const leftovers = readdirSync(dirname(memPath)).filter((name) => name.includes('.tmp-'));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('replaceSupervisorMemory ignores bullet-only and date-only entries without wiping non-empty memory', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-blank-'));
+  try {
+    const day = new Date(2026, 11, 11, 12, 0, 0).getTime();
+    await appendSupervisorMemory(home, 'Keep this rule', day);
+    const before = readFileSync(supervisorMemoryPath(home), 'utf8');
+
+    const refused = await replaceSupervisorMemory(
+      home,
+      ['-', '---', '[2026-12-10]', '- [2026-12-10]', '   '],
+      day,
+    );
+    assert.equal(refused.ok, false);
+    assert.match(refused.reason, /empty notes list/);
+    assert.equal(readFileSync(supervisorMemoryPath(home), 'utf8'), before);
+    assert.equal(existsSync(supervisorMemoryBackupPath(home)), false);
+
+    const accepted = await replaceSupervisorMemory(
+      home,
+      ['-', '- [2026-12-10]', 'Valid surviving note', '[2026-12-09]'],
+      day,
+    );
+    assert.deepEqual(accepted, { ok: true });
+    const after = readFileSync(supervisorMemoryPath(home), 'utf8');
+    assert.equal(after, '# Supervisor Memory\n\n- [2026-12-11] Valid surviving note\n');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('replaceSupervisorMemory deduplicates notes ignoring [YYYY-MM-DD] date prefixes and preserves first date', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-dedup-'));
+  try {
+    const day2 = new Date(2026, 11, 11, 12, 0, 0).getTime();
+    const res = await replaceSupervisorMemory(
+      home,
+      [
+        '[2026-12-08] Shared rule',
+        '- [2026-12-10] Shared rule',
+        'Shared rule',
+        'Undated first',
+        '[2026-12-05] Undated first',
+      ],
+      day2,
+    );
+    assert.deepEqual(res, { ok: true });
+    const stored = readFileSync(supervisorMemoryPath(home), 'utf8');
+    assert.equal(
+      stored,
+      '# Supervisor Memory\n\n- [2026-12-08] Shared rule\n- [2026-12-11] Undated first\n',
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
