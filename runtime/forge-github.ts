@@ -104,7 +104,9 @@ function issueMatchesParent(body: string, requirement: number): boolean {
 }
 
 function newerCheckRun(a: RawCheckRun, b: RawCheckRun): boolean {
-  if (a.started_at && b.started_at) return a.started_at > b.started_at;
+  if (a.started_at && b.started_at && a.started_at !== b.started_at) {
+    return a.started_at > b.started_at;
+  }
   return a.id > b.id;
 }
 
@@ -270,7 +272,10 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
 
   return {
     async listOpenIssues() {
-      const rows = await ghJson<GhIssue[]>(['issue', 'list', '--state', 'open', '--json', 'number,body,labels'], opts);
+      const rows = await ghJson<GhIssue[]>(
+        ['issue', 'list', '--state', 'open', '--json', 'number,body,labels', '--limit', '200'],
+        opts,
+      );
       return rows.map(mapIssue);
     },
 
