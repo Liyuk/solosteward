@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -13,7 +13,9 @@ import {
 import {
   applyInboxResolutions,
   createInMemorySupervisorInbox,
+  loadSupervisorInboxCursor,
   openSupervisorInbox,
+  parseJournalLine,
   resolveClosedIssueNotices,
   saveSupervisorInboxCursor,
   supervisorInboxCursorPath,
@@ -605,5 +607,263 @@ test('saveSupervisorInboxCursor removes temp file and rejects when rename fails'
     assert.deepEqual(entries, ['inbox-cursor.json']);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('parseJournalLine rejects non-object records and malformed enqueue/resolve/applied payloads with TypeError', () => {
+  const parse = (value) => parseJournalLine(Buffer.from(JSON.stringify(value), 'utf8'));
+
+  for (const bad of [null, [], 'hello', 42, true]) {
+    assert.throws(() => parse(bad), TypeError);
+  }
+  assert.throws(() => parse({ type: 'unknown' }), TypeError);
+
+  const validEntry = {
+    id: 'ask:acme__widget:1:1',
+    kind: 'ask',
+    status: 'pending',
+    issue: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  // Malformed enqueue records
+  for (const badEntry of [
+    null,
+    [],
+    'not-an-object',
+    { ...validEntry, id: '' },
+    { ...validEntry, id: '   ' },
+    { ...validEntry, id: 123 },
+    { ...validEntry, kind: 'other' },
+    { ...validEntry, status: 'applied' },
+    { ...validEntry, issue: 1.5 },
+    { ...validEntry, issue: '1' },
+    { ...validEntry, issue: 1e25 },
+    { ...validEntry, createdAt: '' },
+    { ...validEntry, createdAt: 123 },
+    { ...validEntry, ask: null },
+    { ...validEntry, ask: [] },
+    { ...validEntry, ask: { question: 'Q', options: 'yes' } },
+    { ...validEntry, ask: { question: 'Q', options: ['yes', 2] } },
+    { ...validEntry, resolution: null },
+    { ...validEntry, resolution: { by: 'owner', reply: 'ok', action: 'invalid', resolvedAt: '2026-01-01T00:00:00.000Z' } },
+  ]) {
+    assert.throws(() => parse({ type: 'enqueue', entry: badEntry }), TypeError);
+  }
+
+  // Valid enqueue with ask and resolution
+  assert.doesNotThrow(() => parse({
+    type: 'enqueue',
+    entry: {
+      ...validEntry,
+      ask: { question: 'Q?', options: ['a', 'b'], defaultOption: 'a', timeout: '1h' },
+      resolution: { by: '', reply: '', action: 'resume', resolvedAt: '2026-01-01T00:01:00.000Z' },
+    },
+  }));
+
+  // Malformed resolve records
+  for (const badResolve of [
+    { type: 'resolve', id: '', resolution: { by: 'owner', reply: 'ok', action: 'resume', resolvedAt: '2026-01-01T00:00:00.000Z' } },
+    { type: 'resolve', id: 123, resolution: { by: 'owner', reply: 'ok', action: 'resume', resolvedAt: '2026-01-01T00:00:00.000Z' } },
+    { type: 'resolve', id: 'id:1', resolution: null },
+    { type: 'resolve', id: 'id:1', resolution: { by: 1, reply: 'ok', action: 'resume', resolvedAt: '2026-01-01T00:00:00.000Z' } },
+    { type: 'resolve', id: 'id:1', resolution: { by: 'owner', reply: 1, action: 'resume', resolvedAt: '2026-01-01T00:00:00.000Z' } },
+    { type: 'resolve', id: 'id:1', resolution: { by: 'owner', reply: 'ok', action: 'other', resolvedAt: '2026-01-01T00:00:00.000Z' } },
+    { type: 'resolve', id: 'id:1', resolution: { by: 'owner', reply: 'ok', action: 'block', resolvedAt: '   ' } },
+  ]) {
+    assert.throws(() => parse(badResolve), TypeError);
+  }
+
+  // Malformed applied records
+  for (const badApplied of [
+    { type: 'applied', id: '', appliedAt: '2026-01-01T00:00:00.000Z' },
+    { type: 'applied', id: 'id:1', appliedAt: '' },
+    { type: 'applied', id: 'id:1', appliedAt: '   ' },
+    { type: 'applied', id: 'id:1', appliedAt: 123 },
+  ]) {
+    assert.throws(() => parse(badApplied), TypeError);
+  }
+
+  // openSupervisorInbox rejects corrupt journal lines on reload
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-parse-'));
+  try {
+    const file = supervisorInboxPath(home);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify({ type: 'enqueue', entry: { ...validEntry, ask: { options: [1] } } })}\n`);
+    assert.throws(() => openSupervisorInbox(home), TypeError);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('openSupervisorInbox preserves first-write-wins on duplicate enqueue and ignores non-safe/non-positive seq tails', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-replay-'));
+  try {
+    const file = supervisorInboxPath(home);
+    mkdirSync(dirname(file), { recursive: true });
+    const lines = [
+      {
+        type: 'enqueue',
+        entry: {
+          id: 'ask:acme__widget:10:5',
+          kind: 'ask',
+          status: 'pending',
+          issue: 10,
+          slug: 'acme__widget',
+          reason: 'Original reason',
+          createdAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+      {
+        type: 'resolve',
+        id: 'ask:acme__widget:10:5',
+        resolution: {
+          by: 'owner',
+          reply: 'Go ahead',
+          action: 'resume',
+          resolvedAt: '2026-01-01T00:01:00.000Z',
+        },
+      },
+      {
+        type: 'applied',
+        id: 'ask:acme__widget:10:5',
+        appliedAt: '2026-01-01T00:02:00.000Z',
+      },
+      // Duplicate enqueue for same id should not overwrite resolved/applied entry or duplicate in order
+      {
+        type: 'enqueue',
+        entry: {
+          id: 'ask:acme__widget:10:5',
+          kind: 'ask',
+          status: 'pending',
+          issue: 10,
+          slug: 'acme__widget',
+          reason: 'Overwritten reason',
+          createdAt: '2026-01-01T00:03:00.000Z',
+        },
+      },
+      // Non-safe / non-positive / non-numeric seq tails should not corrupt seq
+      {
+        type: 'enqueue',
+        entry: {
+          id: 'message:acme__widget:11:1e25',
+          kind: 'message',
+          status: 'pending',
+          issue: 11,
+          slug: 'acme__widget',
+          createdAt: '2026-01-01T00:04:00.000Z',
+        },
+      },
+      {
+        type: 'enqueue',
+        entry: {
+          id: 'message:acme__widget:12:-9',
+          kind: 'message',
+          status: 'pending',
+          issue: 12,
+          slug: 'acme__widget',
+          createdAt: '2026-01-01T00:05:00.000Z',
+        },
+      },
+      {
+        type: 'enqueue',
+        entry: {
+          id: 'message:acme__widget:13:0',
+          kind: 'message',
+          status: 'pending',
+          issue: 13,
+          slug: 'acme__widget',
+          createdAt: '2026-01-01T00:06:00.000Z',
+        },
+      },
+    ];
+    writeFileSync(file, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+
+    const inbox = openSupervisorInbox(home);
+    assert.equal(inbox.list().length, 4);
+    const first = inbox.get('ask:acme__widget:10:5');
+    assert.equal(first?.status, 'resolved');
+    assert.equal(first?.reason, 'Original reason');
+    assert.equal(first?.appliedAt, '2026-01-01T00:02:00.000Z');
+    assert.equal(first?.resolution?.reply, 'Go ahead');
+
+    const next = inbox.enqueue({ kind: 'block', issue: 14, slug: 'acme__widget', reason: 'Next seq' });
+    assert.equal(next.id, 'block:acme__widget:14:6');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadSupervisorInboxCursor rejects blank updatedAt and invalid lastId types', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-cursor-validate-'));
+  try {
+    const cursorPath = supervisorInboxCursorPath(home);
+    mkdirSync(dirname(cursorPath), { recursive: true });
+
+    for (const badCursor of [
+      { updatedAt: '' },
+      { updatedAt: '   \t\n  ' },
+      { updatedAt: 12345 },
+      { updatedAt: '2026-01-01T00:00:00.000Z', lastId: 123 },
+      { updatedAt: '2026-01-01T00:00:00.000Z', lastId: true },
+      { updatedAt: '2026-01-01T00:00:00.000Z', lastId: {} },
+      { updatedAt: '2026-01-01T00:00:00.000Z', lastId: [] },
+    ]) {
+      writeFileSync(cursorPath, `${JSON.stringify(badCursor)}\n`);
+      assert.equal(await loadSupervisorInboxCursor(home), null);
+    }
+
+    for (const goodCursor of [
+      { updatedAt: '2026-01-01T00:00:00.000Z' },
+      { updatedAt: '2026-01-01T00:00:00.000Z', lastId: null },
+      { updatedAt: '2026-01-01T00:00:00.000Z', lastId: 'ask:acme__widget:1:1' },
+    ]) {
+      writeFileSync(cursorPath, `${JSON.stringify(goodCursor)}\n`);
+      const loaded = await loadSupervisorInboxCursor(home);
+      assert.ok(loaded);
+      assert.equal(loaded.updatedAt, goodCursor.updatedAt);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('non-finite now and nowMs values fall back to Date.now() instead of throwing RangeError', async () => {
+  for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const inbox = createInMemorySupervisorInbox({ now: () => badNow });
+    const notice = inbox.enqueue({ kind: 'ask', issue: 90, slug: 'acme__widget', reason: 'Non-finite now' });
+    assert.ok(!Number.isNaN(Date.parse(notice.createdAt)));
+
+    const resolved = inbox.reply(notice.id, { by: 'owner', reply: 'Proceed', action: 'resume' });
+    assert.ok(resolved?.resolution?.resolvedAt);
+    assert.ok(!Number.isNaN(Date.parse(resolved.resolution.resolvedAt)));
+
+    assert.equal(inbox.markApplied(notice.id), true);
+    const applied = inbox.get(notice.id);
+    assert.ok(applied?.appliedAt);
+    assert.ok(!Number.isNaN(Date.parse(applied.appliedAt)));
+
+    const closedTarget = inbox.enqueue({ kind: 'block', issue: 91, slug: 'acme__widget', reason: 'Closed' });
+    const closedResolved = resolveClosedIssueNotices({
+      inbox,
+      openIssues: new Set(),
+      slug: 'acme__widget',
+      now: badNow,
+    });
+    assert.equal(closedResolved.length, 1);
+    assert.equal(closedResolved[0].id, closedTarget.id);
+    assert.ok(!Number.isNaN(Date.parse(closedResolved[0].appliedAt)));
+
+    const applyTarget = inbox.enqueue({ kind: 'ask', issue: 92, slug: 'acme__widget', reason: 'Apply' });
+    inbox.reply(applyTarget.id, { by: 'owner', reply: 'Go', action: 'resume' });
+    const mock = mockForge([{ number: 92, title: 'Open', state: 'open', labels: ['ss:ask'], body: '' }]);
+    const appliedRes = await applyInboxResolutions({
+      inbox,
+      forge: mock.forge,
+      slug: 'acme__widget',
+      now: badNow,
+    });
+    assert.deepEqual(appliedRes, { resumed: [92], blocked: [] });
+    assert.ok(!Number.isNaN(Date.parse(inbox.get(applyTarget.id).appliedAt)));
   }
 });

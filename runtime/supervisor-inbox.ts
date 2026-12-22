@@ -106,7 +106,8 @@ export async function loadSupervisorInboxCursor(
     const parsed = JSON.parse(await readFile(supervisorInboxCursorPath(home, supervisor), 'utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const row = parsed as Record<string, unknown>;
-    if (typeof row.updatedAt !== 'string') return null;
+    if (typeof row.updatedAt !== 'string' || row.updatedAt.trim().length === 0) return null;
+    if (row.lastId !== undefined && row.lastId !== null && typeof row.lastId !== 'string') return null;
     return { ...row, updatedAt: row.updatedAt } as SupervisorInboxCursor;
   } catch {
     return null;
@@ -147,12 +148,94 @@ function slugMatches(entrySlug: string | undefined, filterSlug: string | undefin
   return entrySlug === filterSlug;
 }
 
-function parseJournalLine(slice: Buffer): JournalLine {
-  const line = JSON.parse(slice.toString('utf8')) as JournalLine;
-  if (line.type !== 'enqueue' && line.type !== 'resolve' && line.type !== 'applied') {
-    throw new TypeError(`unknown supervisor inbox record: ${(line as { type?: string }).type}`);
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isValidKind(value: unknown): value is InboxEntryKind {
+  return value === 'block' || value === 'ask' || value === 'message';
+}
+
+function isValidStatus(value: unknown): value is InboxEntryStatus {
+  return value === 'pending' || value === 'resolved';
+}
+
+function isValidResolution(value: unknown): value is SupervisorInboxResolution {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.by !== 'string') return false;
+  if (typeof value.reply !== 'string') return false;
+  if (value.action !== 'resume' && value.action !== 'block') return false;
+  if (!isNonEmptyString(value.resolvedAt)) return false;
+  return true;
+}
+
+function formatIsoTimestamp(value: number | undefined): string {
+  const ms = typeof value === 'number' && Number.isFinite(value) ? value : Date.now();
+  return new Date(ms).toISOString();
+}
+
+export function parseJournalLine(slice: Buffer): JournalLine {
+  const raw: unknown = JSON.parse(slice.toString('utf8'));
+  if (!isPlainObject(raw)) {
+    throw new TypeError('supervisor inbox record must be a plain object');
   }
-  return line;
+  if (raw.type === 'enqueue') {
+    const entry = raw.entry;
+    if (!isPlainObject(entry)) {
+      throw new TypeError('supervisor inbox enqueue record must have a plain-object entry');
+    }
+    if (!isNonEmptyString(entry.id)) {
+      throw new TypeError('supervisor inbox enqueue entry.id must be a non-empty string');
+    }
+    if (!isValidKind(entry.kind)) {
+      throw new TypeError(`supervisor inbox enqueue entry.kind is invalid: ${String(entry.kind)}`);
+    }
+    if (!isValidStatus(entry.status)) {
+      throw new TypeError(`supervisor inbox enqueue entry.status is invalid: ${String(entry.status)}`);
+    }
+    if (typeof entry.issue !== 'number' || !Number.isSafeInteger(entry.issue)) {
+      throw new TypeError('supervisor inbox enqueue entry.issue must be a safe integer');
+    }
+    if (!isNonEmptyString(entry.createdAt)) {
+      throw new TypeError('supervisor inbox enqueue entry.createdAt must be a non-empty string');
+    }
+    if (entry.ask !== undefined) {
+      if (
+        !isPlainObject(entry.ask)
+        || !Array.isArray(entry.ask.options)
+        || !entry.ask.options.every((opt) => typeof opt === 'string')
+      ) {
+        throw new TypeError('supervisor inbox enqueue entry.ask must be a plain object with string[] options');
+      }
+    }
+    if (entry.resolution !== undefined && !isValidResolution(entry.resolution)) {
+      throw new TypeError('supervisor inbox enqueue entry.resolution is invalid');
+    }
+    return { type: 'enqueue', entry: entry as SupervisorNotice };
+  }
+  if (raw.type === 'resolve') {
+    if (!isNonEmptyString(raw.id)) {
+      throw new TypeError('supervisor inbox resolve id must be a non-empty string');
+    }
+    if (!isValidResolution(raw.resolution)) {
+      throw new TypeError('supervisor inbox resolve resolution is invalid');
+    }
+    return { type: 'resolve', id: raw.id, resolution: raw.resolution };
+  }
+  if (raw.type === 'applied') {
+    if (!isNonEmptyString(raw.id)) {
+      throw new TypeError('supervisor inbox applied id must be a non-empty string');
+    }
+    if (!isNonEmptyString(raw.appliedAt)) {
+      throw new TypeError('supervisor inbox applied appliedAt must be a non-empty string');
+    }
+    return { type: 'applied', id: raw.id, appliedAt: raw.appliedAt };
+  }
+  throw new TypeError(`unknown supervisor inbox record: ${String(raw.type)}`);
 }
 
 function createStore(file: string | null, initial: JournalLine[], nowMs: () => number): SupervisorInbox {
@@ -162,10 +245,14 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
 
   const applyRecord = (line: JournalLine) => {
     if (line.type === 'enqueue') {
-      if (!entries.has(line.entry.id)) order.push(line.entry.id);
-      entries.set(line.entry.id, cloneNotice(line.entry));
+      if (!entries.has(line.entry.id)) {
+        order.push(line.entry.id);
+        entries.set(line.entry.id, cloneNotice(line.entry));
+      }
       const tail = Number(line.entry.id.split(':').pop());
-      seq = Math.max(seq, Number.isInteger(tail) ? tail : seq);
+      if (Number.isSafeInteger(tail) && tail > 0) {
+        seq = Math.max(seq, tail);
+      }
       return;
     }
     const existing = entries.get(line.id);
@@ -242,18 +329,19 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
           }
         }
       }
+      const issue = typeof input.issue === 'number' && Number.isSafeInteger(input.issue) ? input.issue : 0;
       if (input.kind !== 'message') {
-        const existing = list({ status: 'pending', kind: input.kind, issue: input.issue, slug: input.slug })[0];
+        const existing = list({ status: 'pending', kind: input.kind, issue, slug: input.slug })[0];
         if (existing) return existing;
       }
-      const at = input.createdAt ?? new Date(nowMs()).toISOString();
+      const at = input.createdAt ?? formatIsoTimestamp(nowMs());
       const nextSeq = seq + 1;
-      const id = `${input.kind}:${input.slug ?? 'default'}:${input.issue}:${nextSeq}`;
+      const id = `${input.kind}:${input.slug ?? 'default'}:${issue}:${nextSeq}`;
       const entry: SupervisorNotice = {
         id,
         kind: input.kind,
         status: 'pending',
-        issue: input.issue,
+        issue,
         ...(input.slug ? { slug: input.slug } : {}),
         ...(input.laneId ? { laneId: input.laneId } : {}),
         ...(input.title ? { title: input.title } : {}),
@@ -290,7 +378,7 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
         by: input.by?.trim() || 'owner',
         reply: input.reply,
         action,
-        resolvedAt: input.resolvedAt ?? new Date(nowMs()).toISOString(),
+        resolvedAt: input.resolvedAt ?? formatIsoTimestamp(nowMs()),
       };
       appendRecord({ type: 'resolve', id: hit.id, resolution });
       return cloneNotice(entries.get(hit.id)!);
@@ -298,7 +386,7 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
     markApplied(id, appliedAt) {
       const hit = entries.get(id);
       if (!hit || hit.appliedAt) return false;
-      appendRecord({ type: 'applied', id, appliedAt: appliedAt ?? new Date(nowMs()).toISOString() });
+      appendRecord({ type: 'applied', id, appliedAt: appliedAt ?? formatIsoTimestamp(nowMs()) });
       return true;
     },
   };
@@ -345,7 +433,7 @@ export function resolveClosedIssueNotices(input: {
     status: 'pending',
     ...(input.issue != null ? { issue: input.issue } : {}),
   });
-  const at = new Date(input.now ?? Date.now()).toISOString();
+  const at = formatIsoTimestamp(input.now);
   const by = input.by?.trim() || 'system';
   const reply = input.reply ?? 'Issue closed';
   const resolved: SupervisorNotice[] = [];
@@ -397,7 +485,7 @@ export async function applyInboxResolutions(input: {
 
   const mirrorLabels = input.mirrorLabels ?? true;
   const issues = await input.forge.listIssues();
-  const appliedAt = new Date(input.now ?? Date.now()).toISOString();
+  const appliedAt = formatIsoTimestamp(input.now);
 
   for (const entry of pendingApply) {
     const issue = issues.find((row) => row.number === entry.issue);
