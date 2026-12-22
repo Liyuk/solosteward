@@ -51,6 +51,9 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 
 const finiteNumber = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
+const nonEmptyString = (v: unknown, fallback: string): string =>
+  typeof v === 'string' && v.length > 0 ? v : fallback;
+
 // Event rows (e.g. a fallback switch) are kept for audit and never counted as calls.
 const callRows = (rows: UsageRow[]): UsageRow[] => rows.filter((r) => isPlainObject(r) && r.event === undefined);
 
@@ -65,8 +68,8 @@ const totalsOf = (rows: UsageRow[]): UsageTotals => rows.reduce((sum, r) => ({
 // Session-level fields default on read, so legacy rows (no new fields) roll up as 'unknown'/0 and stored rows stay verbatim.
 const withDefaults = (r: UsageRow) => ({
   ...r,
-  harness: r.harness ?? 'unknown',
-  mode: r.mode ?? 'unknown',
+  harness: nonEmptyString(r.harness, 'unknown'),
+  mode: nonEmptyString(r.mode, 'unknown'),
   cacheReadTokens: finiteNumber(r.cacheReadTokens),
   cacheWriteTokens: finiteNumber(r.cacheWriteTokens),
 });
@@ -117,9 +120,7 @@ export async function loadUsageLedger(workRoot: string, issue: string | number):
     throw err;
   }
   const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed)) {
-    throw new Error(`Invalid usage ledger for issue ${String(issue)}: expected a JSON array`);
-  }
+  if (!Array.isArray(parsed)) return createLedger();
   return { rows: parsed.filter((entry): entry is UsageRow => isPlainObject(entry)) };
 }
 
