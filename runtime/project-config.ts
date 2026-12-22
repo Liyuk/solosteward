@@ -446,7 +446,10 @@ export function configCandidates(checkout: string): string[] {
 }
 
 export function globalConfigCandidates(home: string): string[] {
-  return GLOBAL_CONFIG_FILES.map((name) => join(home, '.roundtable', name));
+  return [
+    ...GLOBAL_CONFIG_FILES.map((name) => join(home, '.solosteward', name)),
+    ...GLOBAL_CONFIG_FILES.map((name) => join(home, '.roundtable', name)),
+  ];
 }
 
 async function exists(path: string): Promise<boolean> {

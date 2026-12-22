@@ -1,4 +1,4 @@
-// Builders and validators for `roundtable init` and the doctor config checks. Each builder merges the requested specs into the
+// Builders and validators for `solosteward init` and the doctor config checks. Each builder merges the requested specs into the
 // current file content, validates the merged result with the runtime's own validator, and returns the value to write.
 // Written values are settings and environment variable names only, never secret values.
 import { existsSync } from 'node:fs';

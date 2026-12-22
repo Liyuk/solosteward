@@ -219,7 +219,7 @@ export function releaseClaimsForIssue(
   }
 }
 
-/** Owner removed rt:blocked after an implementer cap. Append one reset generation. */
+/** Owner removed ss:blocked after an implementer cap. Append one reset generation. */
 export function noteOwnerImplementerReset(
   inbox: { rows(): readonly InboxRow[]; append(row: InboxRow): boolean },
   issueNumber: number,

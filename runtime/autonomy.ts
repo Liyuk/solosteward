@@ -67,7 +67,7 @@ export async function loadAutonomy({
   return mergeAutonomy(defaults as AutonomyConfig, await readHost(hostPath));
 }
 
-/** The tighten-only merge itself, shared with `roundtable init` so written overrides follow the same rules. */
+/** The tighten-only merge itself, shared with `solosteward init` so written overrides follow the same rules. */
 export function mergeAutonomy(
   defaults: AutonomyConfig,
   host: Record<string, unknown>,

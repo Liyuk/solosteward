@@ -10,7 +10,7 @@ export const REVIEW_BLOCK_COMMENT = 'SoloSteward: the reviewer failed repeatedly
 export const FIXER_BLOCK_COMMENT = 'SoloSteward: fixer rounds for red checks are exhausted. This issue is ss:blocked until owner intervention.';
 
 export function issueBranchName(issueNumber: number): string {
-  return `rt/${issueNumber}`;
+  return `ss/${issueNumber}`;
 }
 
 export async function runJournalStep(

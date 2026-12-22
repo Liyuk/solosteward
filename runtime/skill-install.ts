@@ -126,7 +126,7 @@ export async function installSkill({
 /** Removes exactly the files the install manifest lists, then the empty directories the install created. */
 export async function uninstallSkill({ skillRoot }: { skillRoot: string }): Promise<{ written: string[]; removed: string[] }> {
   const manifest = await readManifest(skillRoot);
-  if (!manifest) throw new Error(`no roundtable skill install manifest in ${skillRoot}`);
+  if (!manifest) throw new Error(`no solosteward skill install manifest in ${skillRoot}`);
   const root = resolve(skillRoot);
   const files = manifest.files.map((file) => resolveConfinedPath(root, file));
   const dirs = manifest.dirs.map((dir) => resolveConfinedPath(root, dir));
