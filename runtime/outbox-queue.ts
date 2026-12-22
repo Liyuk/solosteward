@@ -115,6 +115,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isOutboxStatus(value: unknown): value is OutboxStatus {
+  return value === 'pending' || value === 'delivered' || value === 'dead_letter';
+}
+
 function parseJournalLine(slice: Buffer): JournalLine {
   const parsed: unknown = JSON.parse(slice.toString('utf8'));
   if (!isPlainObject(parsed)) {
@@ -122,17 +134,78 @@ function parseJournalLine(slice: Buffer): JournalLine {
   }
   const type = parsed.type;
   if (type === 'enqueue') {
-    if (!isPlainObject(parsed.entry)) {
+    const entry = parsed.entry;
+    if (!isPlainObject(entry)) {
       throw new TypeError('outbox enqueue record entry must be a plain object');
     }
-    if (typeof parsed.entry.id !== 'string' || parsed.entry.id.length === 0) {
+    if (!isNonEmptyString(entry.id)) {
       throw new TypeError('outbox enqueue record entry.id must be a non-empty string');
+    }
+    if (!isNonEmptyString(entry.channel)) {
+      throw new TypeError('outbox enqueue record entry.channel must be a non-empty string');
+    }
+    if (!isNonEmptyString(entry.kind)) {
+      throw new TypeError('outbox enqueue record entry.kind must be a non-empty string');
+    }
+    if (!isNonEmptyString(entry.createdAt)) {
+      throw new TypeError('outbox enqueue record entry.createdAt must be a non-empty string');
+    }
+    if (!isPlainObject(entry.payload)) {
+      throw new TypeError('outbox enqueue record entry.payload must be a plain object');
+    }
+    if (!isOutboxStatus(entry.status)) {
+      throw new TypeError('outbox enqueue record entry.status must be a valid status');
+    }
+    if (!isNonNegativeInt(entry.attempts)) {
+      throw new TypeError('outbox enqueue record entry.attempts must be a non-negative integer');
     }
     return parsed as JournalLine;
   }
-  if (type === 'delivered' || type === 'retry' || type === 'dead_letter') {
-    if (typeof parsed.id !== 'string' || parsed.id.length === 0) {
-      throw new TypeError(`outbox ${type} record id must be a non-empty string`);
+  if (type === 'delivered') {
+    if (!isNonEmptyString(parsed.id)) {
+      throw new TypeError('outbox delivered record id must be a non-empty string');
+    }
+    if (!isNonNegativeInt(parsed.attempts)) {
+      throw new TypeError('outbox delivered record attempts must be a non-negative integer');
+    }
+    if (!isNonEmptyString(parsed.at)) {
+      throw new TypeError('outbox delivered record at must be a non-empty string');
+    }
+    if (parsed.externalId !== undefined && typeof parsed.externalId !== 'string') {
+      throw new TypeError('outbox delivered record externalId must be a string');
+    }
+    return parsed as JournalLine;
+  }
+  if (type === 'retry') {
+    if (!isNonEmptyString(parsed.id)) {
+      throw new TypeError('outbox retry record id must be a non-empty string');
+    }
+    if (!isNonNegativeInt(parsed.attempts)) {
+      throw new TypeError('outbox retry record attempts must be a non-negative integer');
+    }
+    if (!isNonEmptyString(parsed.at)) {
+      throw new TypeError('outbox retry record at must be a non-empty string');
+    }
+    if (!isNonEmptyString(parsed.nextAttemptAt)) {
+      throw new TypeError('outbox retry record nextAttemptAt must be a non-empty string');
+    }
+    if (typeof parsed.error !== 'string') {
+      throw new TypeError('outbox retry record error must be a string');
+    }
+    return parsed as JournalLine;
+  }
+  if (type === 'dead_letter') {
+    if (!isNonEmptyString(parsed.id)) {
+      throw new TypeError('outbox dead_letter record id must be a non-empty string');
+    }
+    if (!isNonNegativeInt(parsed.attempts)) {
+      throw new TypeError('outbox dead_letter record attempts must be a non-negative integer');
+    }
+    if (!isNonEmptyString(parsed.at)) {
+      throw new TypeError('outbox dead_letter record at must be a non-empty string');
+    }
+    if (typeof parsed.error !== 'string') {
+      throw new TypeError('outbox dead_letter record error must be a string');
     }
     return parsed as JournalLine;
   }
@@ -148,6 +221,9 @@ function lookupAdapter(
 }
 
 function validateEnqueueInput(input: EnqueueOutboxInput): void {
+  if (!isPlainObject(input)) {
+    throw new TypeError('enqueue input must be a plain object');
+  }
   if (typeof input.id !== 'string' || input.id.length === 0) {
     throw new TypeError('id must be a non-empty string');
   }
@@ -169,9 +245,12 @@ function resolveNow(nowOpt: number | (() => number) | undefined, fallback: () =>
 }
 
 function computeBackoffMs(attempts: number, baseMs: number, maxMs: number): number {
-  if (baseMs <= 0) return 0;
-  const exp = Math.max(0, attempts - 1);
-  return Math.min(maxMs, baseMs * 2 ** exp);
+  if (!Number.isFinite(baseMs) || baseMs <= 0) return 0;
+  if (!Number.isFinite(maxMs) || maxMs <= 0) return 0;
+  const exp = Number.isFinite(attempts) ? Math.max(0, attempts - 1) : 0;
+  const raw = baseMs * 2 ** exp;
+  if (!Number.isFinite(raw)) return maxMs;
+  return Math.min(maxMs, raw);
 }
 
 function createOutboxStore(file: string | null, initial: JournalLine[], opts: OutboxOptions): Outbox {
@@ -265,7 +344,12 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
     let sendResult: OutboxSendResult;
 
     try {
-      sendResult = await adapter.send(cloneEntry(entry));
+      const rawResult: unknown = await adapter.send(cloneEntry(entry));
+      if (!isPlainObject(rawResult)) {
+        sendResult = { ok: false, error: 'invalid adapter response' };
+      } else {
+        sendResult = rawResult as OutboxSendResult;
+      }
     } catch (err) {
       sendResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -278,13 +362,13 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
         id: entry.id,
         attempts: nextAttempts,
         at: attemptAt,
-        ...(sendResult.externalId !== undefined ? { externalId: sendResult.externalId } : {}),
+        ...(typeof sendResult.externalId === 'string' ? { externalId: sendResult.externalId } : {}),
       });
       result.delivered.push(entry.id);
       return;
     }
 
-    const error = sendResult.error || 'delivery failed';
+    const error = typeof sendResult.error === 'string' && sendResult.error ? sendResult.error : 'delivery failed';
     if (nextAttempts >= maxAttempts) {
       appendRecord({
         type: 'dead_letter',
@@ -457,7 +541,11 @@ export function createWebhookAdapter(url: string, opts: WebhookAdapterOptions = 
       };
 
       const signal =
-        timeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        Number.isFinite(timeoutMs) &&
+        timeoutMs > 0 &&
+        timeoutMs <= 0xffff_ffff &&
+        typeof AbortSignal !== 'undefined' &&
+        typeof AbortSignal.timeout === 'function'
           ? AbortSignal.timeout(timeoutMs)
           : undefined;
 
