@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 
 import { openInbox } from '../../runtime/inbox.ts';
@@ -532,4 +534,146 @@ test('launchd supervise rolls back to previous pin on sixth start within an hour
   assert.equal(await readActiveSha(layout.releases), 'old0002');
   assert.equal(readlinkSync(join(layout.releases, CURRENT_LINK)), 'old0002');
   await assert.rejects(access(supervisedStartsPath(startsAt)), /ENOENT/);
+});
+
+test('extractPinFromGitArchive handles early tar exit (EPIPE) without crashing and removes destDir', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-pin-epipe-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const destDir = join(root, 'releases', 'candidate');
+
+  const spawnFn = (command, args) => {
+    if (command === 'git' && args.includes('cat-file')) {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      queueMicrotask(() => child.emit('close', 0, null));
+      return child;
+    }
+    if (command === 'tar') {
+      const child = new EventEmitter();
+      child.stdin = new Writable({
+        write(_chunk, _enc, cb) {
+          cb();
+        },
+      });
+      child.kill = () => {};
+      queueMicrotask(() => {
+        const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+        child.stdin.emit('error', epipe);
+        child.emit('close', 1, null);
+      });
+      return child;
+    }
+    if (command === 'git' && args.includes('archive')) {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.kill = () => {};
+      setImmediate(() => {
+        child.stdout.write(Buffer.from('archive-chunk'));
+        child.stdout.end();
+        child.emit('close', 0, null);
+      });
+      return child;
+    }
+    throw new Error(`unexpected spawn ${command}`);
+  };
+
+  await assert.rejects(
+    extractPinFromGitArchive(root, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', destDir, spawnFn),
+    /install: tar exit 1/,
+  );
+  await assert.rejects(access(destDir), /ENOENT/);
+});
+
+test('extractPinFromGitArchive cleans up sibling child, tar.stdin, and destDir on spawn error', async (t) => {
+  for (const failingChild of ['git', 'tar']) {
+    const root = mkdtempSync(join(tmpdir(), `rt-pin-spawn-${failingChild}-`));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const destDir = join(root, 'releases', 'candidate');
+
+    let tarKilled = false;
+    let gitKilled = false;
+    let tarStdinEnded = false;
+    let tarStdinDestroyed = false;
+
+    const spawnFn = (command, args) => {
+      if (command === 'git' && args.includes('cat-file')) {
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {};
+        queueMicrotask(() => child.emit('close', 0, null));
+        return child;
+      }
+      if (command === 'tar') {
+        const child = new EventEmitter();
+        const stdin = new Writable({
+          write(_chunk, _enc, cb) {
+            cb();
+          },
+        });
+        const origEnd = stdin.end.bind(stdin);
+        stdin.end = (...endArgs) => {
+          tarStdinEnded = true;
+          return origEnd(...endArgs);
+        };
+        const origDestroy = stdin.destroy.bind(stdin);
+        stdin.destroy = (...destroyArgs) => {
+          tarStdinDestroyed = true;
+          return origDestroy(...destroyArgs);
+        };
+        child.stdin = stdin;
+        child.kill = () => { tarKilled = true; };
+        if (failingChild === 'tar') {
+          setImmediate(() => child.emit('error', Object.assign(new Error('spawn tar ENOENT'), { code: 'ENOENT' })));
+        }
+        return child;
+      }
+      if (command === 'git' && args.includes('archive')) {
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.kill = () => { gitKilled = true; };
+        if (failingChild === 'git') {
+          setImmediate(() => child.emit('error', Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' })));
+        }
+        return child;
+      }
+      throw new Error(`unexpected spawn ${command}`);
+    };
+
+    await assert.rejects(
+      extractPinFromGitArchive(root, 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', destDir, spawnFn),
+      new RegExp(`spawn ${failingChild} ENOENT`),
+    );
+
+    assert.equal(tarStdinEnded, true);
+    assert.equal(tarStdinDestroyed, true);
+    if (failingChild === 'git') {
+      assert.equal(tarKilled, true);
+      assert.equal(gitKilled, false);
+    } else {
+      assert.equal(gitKilled, true);
+      assert.equal(tarKilled, false);
+    }
+    await assert.rejects(access(destDir), /ENOENT/);
+  }
+});
+
+test('runPinRollback returns false when previous === failedSha', async (t) => {
+  const layout = pinTree(t, { currentSha: 'same1111', previousSha: 'same1111' });
+  const state = { issues: [] };
+  const inbox = openInbox(layout.workspace);
+
+  const rolled = await runPinRollback({
+    workspace: layout.workspace,
+    releasesRoot: layout.releases,
+    failedSha: 'same1111',
+    forge: forgeStub({ ...state, head: 'ignored' }),
+    inbox,
+  });
+
+  assert.equal(rolled, false);
+  assert.equal(state.issues.length, 0);
+  assert.equal(inbox.rows().some((row) => row.kind === 'upgrade_rollback'), false);
 });

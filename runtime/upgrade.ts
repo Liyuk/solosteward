@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path';
 
 import { openInbox, type InboxHandle } from './inbox.ts';
 import { runJournalStep, type Settings } from './pipeline.ts';
-import type { ProcessSpawn } from './types.ts';
+import type { ProcessSpawn, SpawnHandle } from './types.ts';
 import { existsSync } from 'node:fs';
 
 export const PACKAGE_BIN = 'bin/solosteward.ts';
@@ -266,6 +266,22 @@ async function ensureGitObject(
   }
 }
 
+function isBenignPipeError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED';
+}
+
+function teardownWritable(stream: SpawnHandle['stdin']): void {
+  if (!stream) return;
+  const writable = stream as { end?: () => void; destroy?: () => void };
+  try {
+    writable.end?.();
+  } catch { /* ignore teardown error */ }
+  try {
+    writable.destroy?.();
+  } catch { /* ignore teardown error */ }
+}
+
 export async function extractPinFromGitArchive(
   repoRoot: string,
   sha: string,
@@ -280,20 +296,49 @@ export async function extractPinFromGitArchive(
     const gitBase = ['-C', repoRoot];
     const tar = spawnFn('tar', ['-x', '-C', destDir], { stdio: ['pipe', 'inherit', 'inherit'] });
     const git = spawnFn('git', [...gitBase, 'archive', sha], { stdio: ['ignore', 'pipe', 'inherit'] });
-    if (git.stdout && tar.stdin) {
-      (git.stdout as NodeJS.ReadableStream).pipe(tar.stdin as NodeJS.WritableStream);
-    }
     const codes = await new Promise<{ git: number; tar: number }>((resolveCodes, reject) => {
       let gitCode: number | null = null;
       let tarCode: number | null = null;
+      let settled = false;
+
+      const fail = (err: unknown, ...childrenToKill: SpawnHandle[]) => {
+        if (settled) return;
+        settled = true;
+        teardownWritable(tar.stdin);
+        for (const child of childrenToKill) {
+          try {
+            child.kill();
+          } catch { /* child may not be running */ }
+        }
+        reject(err);
+      };
+
       const finish = () => {
-        if (gitCode === null || tarCode === null) return;
+        if (settled || gitCode === null || tarCode === null) return;
+        settled = true;
         resolveCodes({ git: gitCode, tar: tarCode });
       };
-      git.on('error', reject);
-      tar.on('error', reject);
+
+      const onStreamError = (err: Error) => {
+        if (isBenignPipeError(err)) return;
+        fail(err, git, tar);
+      };
+
+      if (git.stdout && typeof (git.stdout as NodeJS.ReadableStream).on === 'function') {
+        (git.stdout as NodeJS.ReadableStream).on('error', onStreamError);
+      }
+      if (tar.stdin && typeof (tar.stdin as NodeJS.WritableStream).on === 'function') {
+        (tar.stdin as NodeJS.WritableStream).on('error', onStreamError);
+      }
+
+      git.on('error', (err) => fail(err, tar));
+      tar.on('error', (err) => fail(err, git));
       git.on('close', (c) => { gitCode = c ?? 1; finish(); });
       tar.on('close', (c) => { tarCode = c ?? 1; finish(); });
+
+      if (git.stdout && tar.stdin) {
+        (git.stdout as NodeJS.ReadableStream).pipe(tar.stdin as NodeJS.WritableStream);
+      }
     });
     if (codes.git !== 0) throw new Error(`install: git archive exit ${codes.git}`);
     if (codes.tar !== 0) throw new Error(`install: tar exit ${codes.tar}`);
@@ -398,7 +443,7 @@ export type RollbackDeps = {
 
 export async function runPinRollback(deps: RollbackDeps): Promise<boolean> {
   const previous = await readPreviousSha(deps.releasesRoot);
-  if (!previous) return false;
+  if (!previous || previous === deps.failedSha) return false;
 
   const inbox = deps.inbox ?? openInbox(deps.workspace);
   const journalId = rollbackJournalId(previous, deps.failedSha);
