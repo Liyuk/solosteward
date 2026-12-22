@@ -477,3 +477,63 @@ test('concurrent flush() delivers each pending entry once, skips in-flight dupli
   assert.equal(outbox.get('c-1')?.status, 'delivered');
   assert.equal(outbox.get('c-2')?.status, 'delivered');
 });
+
+test('openOutbox rejects non-object JSONL rows and malformed enqueue/transition records with TypeError', async () => {
+  await withTmpDir(async (dir) => {
+    const file = join(dir, 'malformed.jsonl');
+    const badRows = [
+      'null',
+      '42',
+      '"hello"',
+      'true',
+      '[]',
+      '{"type":"unknown"}',
+      '{"type":"enqueue"}',
+      '{"type":"enqueue","entry":null}',
+      '{"type":"enqueue","entry":[]}',
+      '{"type":"enqueue","entry":{}}',
+      '{"type":"enqueue","entry":{"id":""}}',
+      '{"type":"enqueue","entry":{"id":123}}',
+      '{"type":"delivered"}',
+      '{"type":"delivered","id":""}',
+      '{"type":"retry","id":null}',
+      '{"type":"dead_letter","id":[]}',
+    ];
+
+    for (const row of badRows) {
+      writeFileSync(file, `${row}\n`);
+      assert.throws(() => openOutbox(file), TypeError, `expected TypeError for row: ${row}`);
+    }
+  });
+});
+
+test('flush() skips Object.prototype channel names when not own properties on adapters', async () => {
+  const outbox = openOutbox(null);
+  outbox.enqueue({ id: 'proto-1', channel: 'toString', kind: 'notify', payload: { n: 1 } });
+  outbox.enqueue({ id: 'proto-2', channel: 'constructor', kind: 'notify', payload: { n: 2 } });
+  outbox.enqueue({ id: 'proto-3', channel: 'hasOwnProperty', kind: 'notify', payload: { n: 3 } });
+  outbox.enqueue({ id: 'real-1', channel: 'slack', kind: 'notify', payload: { n: 4 } });
+
+  const res = await outbox.flush({
+    slack: { send: async () => ({ ok: true, externalId: 'slk-1' }) },
+  });
+
+  assert.deepEqual(res.delivered, ['real-1']);
+  assert.deepEqual(res.retried, []);
+  assert.deepEqual(res.deadLettered, []);
+  assert.deepEqual(res.skipped, ['proto-1', 'proto-2', 'proto-3']);
+
+  for (const id of ['proto-1', 'proto-2', 'proto-3']) {
+    const entry = outbox.get(id);
+    assert.equal(entry?.status, 'pending');
+    assert.equal(entry?.attempts, 0);
+  }
+
+  // Own property with prototype key name is still invoked when explicitly provided.
+  const resOwn = await outbox.flush({
+    toString: { send: async () => ({ ok: true, externalId: 'own-1' }) },
+  });
+  assert.deepEqual(resOwn.delivered, ['proto-1']);
+  assert.deepEqual(resOwn.skipped, ['proto-2', 'proto-3']);
+  assert.equal(outbox.get('proto-1')?.status, 'delivered');
+});
