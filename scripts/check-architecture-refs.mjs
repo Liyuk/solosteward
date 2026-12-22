@@ -123,7 +123,7 @@ export async function githubIssueExists(repo, n, token = process.env.GITHUB_TOKE
 export async function githubIssuesExist(
   repo,
   numbers,
-  token = process.env.GITHUB_TOKEN,
+  authToken = process.env.GITHUB_TOKEN,
   fetchFn = fetch,
   wait = (ms) => new Promise((r) => setTimeout(r, ms)),
 ) {
@@ -135,7 +135,7 @@ export async function githubIssuesExist(
   const unique = [...new Set(numbers)];
   const results = new Map();
   if (unique.length === 0) return results;
-  if (!token) throw new Error('GITHUB_TOKEN is required for GitHub GraphQL API');
+  if (!authToken) throw new Error('GITHUB_TOKEN is required for GitHub GraphQL API');
   for (const n of unique) {
     if (!Number.isInteger(n) || n <= 0) throw new Error(`invalid issue number: ${n}`);
   }
@@ -150,7 +150,7 @@ export async function githubIssuesExist(
         Accept: 'application/vnd.github+json',
         'Content-Type': 'application/json',
         'User-Agent': 'solosteward',
-        Authorization: ['Bearer', token].join(' '),
+        Authorization: ['Bearer', authToken].join(' '),
       },
       body: JSON.stringify({ query, variables: { owner, name } }),
     };
@@ -230,7 +230,7 @@ export async function githubIssuesExist(
 
 export async function main({
   repo = process.env.GITHUB_REPOSITORY,
-  token = process.env.GITHUB_TOKEN,
+  authToken = process.env.GITHUB_TOKEN,
   fetchFn = fetch,
   wait,
 } = {}) {
@@ -239,9 +239,9 @@ export async function main({
   const problems = await checkArchitectureRefs({
     doc,
     root,
-    ...(token
-      ? { issuesExist: (numbers) => githubIssuesExist(repo, numbers, token, fetchFn, wait) }
-      : { issueExists: (n) => githubIssueExists(repo, n, token, fetchFn, wait) }),
+    ...(authToken
+      ? { issuesExist: (numbers) => githubIssuesExist(repo, numbers, authToken, fetchFn, wait) }
+      : { issueExists: (n) => githubIssueExists(repo, n, authToken, fetchFn, wait) }),
   });
   if (problems.length) {
     console.error(`Architecture reference check failed:\n${problems.map((p) => `  - ${p}`).join('\n')}`);

@@ -318,7 +318,7 @@ test('main() batches via GraphQL when token is set and falls back to REST when t
     const graphqlUrls = [];
     await main({
       repo: 'o/r',
-      token: 'tok',
+      authToken: 'tok',
       wait: noWait,
       fetchFn: async (url, init) => {
         graphqlUrls.push(url);
@@ -336,7 +336,7 @@ test('main() batches via GraphQL when token is set and falls back to REST when t
     const restUrls = [];
     await main({
       repo: 'o/r',
-      token: '',
+      authToken: '',
       wait: noWait,
       fetchFn: async (url) => {
         restUrls.push(url);
