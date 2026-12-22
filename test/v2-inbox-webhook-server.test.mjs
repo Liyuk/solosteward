@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import { main } from '../runtime/cli.ts';
 import {
+  handleInboundWebhookRequest,
   ingestInboundMessage,
   parseInboundWebhookPayload,
   startInboundWebhookServer,
@@ -509,6 +512,95 @@ test('CLI solosteward inbox serve forwards --supervisor and rejects invalid supe
     assert.equal(alphaEntries.length, 1);
     assert.equal(alphaEntries[0].externalId, 'cli-sup-1');
     assert.equal(alphaEntries[0].reason, 'Hello alpha via CLI');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('startInboundWebhookServer returns 413 JSON with Connection: close on chunked oversize POST', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-srv-chunked-413-'));
+  const server = await startInboundWebhookServer({
+    home,
+    maxBytes: 128,
+  });
+
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const req = httpRequest(
+        server.url,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'transfer-encoding': 'chunked',
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => {
+            resolve({
+              statusCode: res.statusCode,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+      req.on('error', reject);
+      req.write('{"text":"');
+      req.write('x'.repeat(256));
+      req.end('"}');
+    });
+
+    assert.equal(result.statusCode, 413);
+    assert.equal(result.headers.connection, 'close');
+    const parsed = JSON.parse(result.body);
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.error, /exceeds 128 byte limit/);
+    assert.equal(openSupervisorInbox(home).list().length, 0);
+  } finally {
+    await server.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('handleInboundWebhookRequest settles cleanly when req closes before end without error', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-aborted-'));
+  try {
+    const req = new PassThrough();
+    Object.assign(req, {
+      method: 'POST',
+      url: '/',
+      headers: { 'content-type': 'application/json' },
+      complete: false,
+    });
+
+    let statusCode = 0;
+    let body = '';
+    const res = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead(code) {
+        statusCode = code;
+        return this;
+      },
+      end(chunk) {
+        if (chunk) body += String(chunk);
+        this.writableEnded = true;
+      },
+    };
+
+    const pending = handleInboundWebhookRequest(req, res, { home });
+    req.write('{"text":"partial');
+    req.destroy();
+
+    await pending;
+    assert.equal(statusCode, 400);
+    const parsed = JSON.parse(body);
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.error, /aborted/);
+    assert.equal(openSupervisorInbox(home).list().length, 0);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
