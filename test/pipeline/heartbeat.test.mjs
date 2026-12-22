@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import { createForgeClient } from '../../runtime/forge-github.ts';
+import { countStartsLastHour, maybeWriteHeartbeat } from '../../runtime/heartbeat.ts';
 import { CONFIG_REFUSAL, doctor, runLoop } from '../../runtime/pipeline.ts';
 import { writeActiveSha } from '../../runtime/upgrade.ts';
 
@@ -369,4 +370,109 @@ appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2))
   await forge.updateIssueBody(42, 'pin: none\nlast_poll: 2026-12-08T00:00:00.000Z');
   const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(calls, [['issue', 'edit', '42', '--body', 'pin: none\nlast_poll: 2026-12-08T00:00:00.000Z']]);
+});
+
+test('countStartsLastHour ignores whitespace-only lines, Infinity/-Infinity, future timestamps, and non-finite nowMs', async (t) => {
+  const layout = makeLayout(t);
+  const nowMs = 10_000;
+  writeFileSync(
+    join(layout.workspace, '.roundtable', 'state', 'starts.jsonl'),
+    [
+      '   ',
+      '\t',
+      'Infinity',
+      '-Infinity',
+      'NaN',
+      String(nowMs + 1),
+      String(nowMs + 60_000),
+      `  ${nowMs - 5_000}  `,
+      String(nowMs),
+    ].join('\n'),
+  );
+
+  assert.equal(await countStartsLastHour(layout.workspace, nowMs), 2);
+  assert.equal(await countStartsLastHour(layout.workspace, Number.NaN), 0);
+  assert.equal(await countStartsLastHour(layout.workspace, Number.POSITIVE_INFINITY), 0);
+  assert.equal(await countStartsLastHour(layout.workspace, Number.NEGATIVE_INFINITY), 0);
+});
+
+test('maybeWriteHeartbeat handles non-object heartbeat.json, future timestamp in heartbeat.json, and invalid cycle.at', async (t) => {
+  const layout = makeLayout(t);
+  const hbPath = join(layout.workspace, '.roundtable', 'state', 'heartbeat.json');
+  const t0 = new Date('2026-12-08T06:00:00.000Z');
+
+  for (const rawJson of ['null', '[]', '"2026-12-08T06:00:00.000Z"', '123', 'true']) {
+    writeFileSync(hbPath, rawJson);
+    const forge = makeForge();
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: baseSettings({ heartbeat: { issue: 21 } }),
+        forge,
+        heartbeatFirstCycle: false,
+        stderr: stderr.stream,
+      },
+      {
+        at: t0,
+        eligibleCount: 0,
+        claimedIssue: null,
+        usage: { percent: 10 },
+        paused: false,
+      },
+    );
+    assert.equal(forge.updates.length, 1, `expected heartbeat write for ${rawJson}`);
+    assert.equal(stderr.text(), '');
+  }
+
+  // Future timestamp in heartbeat.json must not throttle indefinitely.
+  writeFileSync(hbPath, JSON.stringify({ timestamp: new Date(t0.getTime() + 60 * 60_000).toISOString() }));
+  const futureForge = makeForge();
+  const futureStderr = captureStream();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: baseSettings({ heartbeat: { issue: 22 } }),
+      forge: futureForge,
+      heartbeatFirstCycle: false,
+      stderr: futureStderr.stream,
+    },
+    {
+      at: t0,
+      eligibleCount: 0,
+      claimedIssue: null,
+      usage: { percent: 10 },
+      paused: false,
+    },
+  );
+  assert.equal(futureForge.updates.length, 1);
+  assert.equal(futureStderr.text(), '');
+  assert.equal(JSON.parse(readFileSync(hbPath, 'utf8')).timestamp, t0.toISOString());
+
+  // Invalid cycle.at Date logs a single stderr line via the existing failure prefix without throwing.
+  const invalidForge = makeForge();
+  const invalidStderr = captureStream();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: baseSettings({ heartbeat: { issue: 23 } }),
+      forge: invalidForge,
+      heartbeatFirstCycle: true,
+      stderr: invalidStderr.stream,
+    },
+    {
+      at: new Date('invalid'),
+      eligibleCount: 0,
+      claimedIssue: null,
+      usage: { percent: 10 },
+      paused: false,
+    },
+  );
+  assert.equal(invalidForge.updates.length, 0);
+  const lines = invalidStderr.text().trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^solosteward: heartbeat edit failed: /);
 });
