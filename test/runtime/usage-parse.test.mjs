@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseUsage } from '../../runtime/usage-parse.ts';
+import { parseUsage, sumUsage } from '../../runtime/usage-parse.ts';
 
 const jsonl = (...events) => events.map((e) => JSON.stringify(e)).join('\n');
 
@@ -89,4 +89,42 @@ test('pi: non-numeric, negative, and null token fields are treated as 0', () => 
     { type: 'message_end', message: { role: 'assistant', usage: { input: 30, cacheRead: 7, output: 2 } } },
   );
   assert.deepEqual(parseUsage('pi', output), { inputTokens: 30, cachedInputTokens: 7, outputTokens: 6 });
+});
+
+test('null and undefined output return null', () => {
+  for (const harness of ['codex', 'pi', 'host-agent']) {
+    assert.equal(parseUsage(harness, null), null);
+    assert.equal(parseUsage(harness, undefined), null);
+  }
+});
+
+test('non-object or array events and pi message payloads are ignored', () => {
+  const nonObjectEvents = jsonl(null, [], [1, 2], 'turn.completed', 42, true);
+  assert.equal(parseUsage('codex', nonObjectEvents), null);
+  assert.equal(parseUsage('pi', nonObjectEvents), null);
+
+  const malformedMessages = jsonl(
+    { type: 'message_end', message: null },
+    { type: 'message_end', message: [] },
+    { type: 'message_end', message: 'assistant' },
+    { type: 'message_end', message: 123 },
+    { type: 'message_end', message: true },
+  );
+  assert.equal(parseUsage('pi', malformedMessages), null);
+});
+
+test('sumUsage ignores inherited properties and invalid numbers (string, NaN, Infinity, negative)', () => {
+  const protoUsage = Object.assign(Object.create({ input: 999, cached: 888, output: 777 }), {
+    input: 10,
+  });
+  const result = sumUsage(
+    [
+      protoUsage,
+      { input: '10', cached: NaN, output: Infinity },
+      { input: -5, cached: -Infinity, output: '20' },
+      { input: 5, cached: 3, output: 2 },
+    ],
+    { input: 'input', cached: 'cached', output: 'output' },
+  );
+  assert.deepEqual(result, { inputTokens: 15, cachedInputTokens: 3, outputTokens: 2 });
 });
