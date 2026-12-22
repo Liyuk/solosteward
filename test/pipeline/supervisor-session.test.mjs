@@ -17,6 +17,7 @@ import {
   clearSupervisorSession,
   loadSupervisorSession,
   saveSupervisorSession,
+  supervisorConfigPath,
   supervisorSessionPath,
 } from '../../runtime/registry.ts';
 import {
@@ -570,6 +571,258 @@ test('acquireTurnLock handles contention, stale-lock recovery, and stale-lock EE
     };
     assert.throws(() => acquireTurnLock(home, undefined, racingMkdir), /already in progress/);
     assert.equal(nonRecursiveCalls, 2);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('non-finite options.now() falls back to Date.now() including in sendTurn error catch path', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-now-'));
+  try {
+    for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      await resetSupervisorSession(home);
+      const throwingAdapter = {
+        name: 'command',
+        async run() {
+          throw new Error('unused');
+        },
+        async runSession() {
+          throw new Error('boom from runSession');
+        },
+      };
+      const runner = createSupervisorSessionRunner({
+        home,
+        adapter: throwingAdapter,
+        worktree: tmpdir(),
+        model: 'm1',
+        now: () => badNow,
+        newId: () => 'seed-now-1',
+      });
+
+      await assert.rejects(runner.sendTurn('Trigger error'), /boom from runSession/);
+      const saved = await runner.getSession();
+      assert.equal(saved?.status, 'error');
+      assert.equal(saved?.lastError, 'boom from runSession');
+      assert.equal(Number.isFinite(Date.parse(saved?.createdAt ?? '')), true);
+      assert.equal(Number.isFinite(Date.parse(saved?.lastTurnAt ?? '')), true);
+    }
+
+    await resetSupervisorSession(home);
+    const okAdapter = {
+      name: 'command',
+      async run() {
+        throw new Error('unused');
+      },
+      async runSession(opts) {
+        return { ok: true, sessionId: opts.sessionId, text: 'ok' };
+      },
+    };
+    const okRunner = createSupervisorSessionRunner({
+      home,
+      adapter: okAdapter,
+      worktree: tmpdir(),
+      model: 'm1',
+      now: () => Number.NaN,
+      newId: () => 'seed-now-ok',
+    });
+    const res = await okRunner.sendTurn('Success with NaN now');
+    assert.equal(res.outcome.ok, true);
+    assert.equal(Number.isFinite(Date.parse(res.session.createdAt)), true);
+    assert.equal(Number.isFinite(Date.parse(res.session.lastTurnAt ?? '')), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('non-positive or non-finite timeoutSec falls back to next valid value or 300', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-timeout-'));
+  const seenTimeouts = [];
+  const adapter = {
+    name: 'command',
+    async run() {
+      throw new Error('unused');
+    },
+    async runSession(opts) {
+      seenTimeouts.push(opts.timeoutSec);
+      return { ok: true, sessionId: opts.sessionId, text: 'ok' };
+    },
+  };
+
+  try {
+    const runnerWithValidOpt = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: 'm1',
+      timeoutSec: 120,
+    });
+    await runnerWithValidOpt.sendTurn('t1', { timeoutSec: 0 });
+    await runnerWithValidOpt.sendTurn('t2', { timeoutSec: -5 });
+    await runnerWithValidOpt.sendTurn('t3', { timeoutSec: Number.NaN });
+    await runnerWithValidOpt.sendTurn('t4', { timeoutSec: Number.POSITIVE_INFINITY });
+    await runnerWithValidOpt.sendTurn('t5', { timeoutSec: 45 });
+
+    const runnerWithInvalidOpt = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: 'm1',
+      timeoutSec: -10,
+    });
+    await runnerWithInvalidOpt.sendTurn('t6', { timeoutSec: 0 });
+    await runnerWithInvalidOpt.sendTurn('t7', { timeoutSec: Number.NEGATIVE_INFINITY });
+    await runnerWithInvalidOpt.sendTurn('t8', { timeoutSec: 90 });
+
+    assert.deepEqual(seenTimeouts, [120, 120, 120, 120, 45, 300, 300, 90]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('whitespace-only outcome.sessionId does not overwrite session.sessionId', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-blank-sid-'));
+  let nextOutcomeSid = '   \t\n  ';
+  const adapter = {
+    name: 'command',
+    async run() {
+      throw new Error('unused');
+    },
+    async runSession() {
+      return { ok: true, sessionId: nextOutcomeSid, text: 'ok' };
+    },
+  };
+
+  try {
+    const runner = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: 'm1',
+      newId: () => 'keep-this-id',
+    });
+
+    const t1 = await runner.sendTurn('First');
+    assert.equal(t1.session.sessionId, 'keep-this-id');
+
+    nextOutcomeSid = '  trimmed-new-id  ';
+    const t2 = await runner.sendTurn('Second');
+    assert.equal(t2.session.sessionId, 'trimmed-new-id');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('readContextThresholdFromConfig requires a plain object with own contextThresholdTokens', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-cfg-shape-'));
+  const cfgPath = supervisorConfigPath(home);
+  const adapter = {
+    name: 'command',
+    async run() {
+      throw new Error('unused');
+    },
+    async runSession(opts) {
+      return { ok: true, sessionId: opts.sessionId, text: 'ok' };
+    },
+  };
+
+  try {
+    await saveSupervisorSession(home, {
+      sessionId: 'sess-cfg',
+      lastTurnAt: '2026-12-08T10:00:00.000Z',
+      status: 'idle',
+      createdAt: '2026-12-08T09:55:00.000Z',
+      turnCount: 1,
+      harness: 'command',
+      model: 'm1',
+      lastError: null,
+      contextTokens: 500,
+    });
+
+    const runner = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: 'm1',
+    });
+
+    mkdirSync(join(home, 'supervisors', 'default'), { recursive: true });
+    for (const raw of ['null', '[]', '[100]', '"50"', '123', '{}']) {
+      writeFileSync(cfgPath, raw);
+      assert.equal(await runner.willStartFreshSession(), false, `expected no rotation for config ${raw}`);
+    }
+
+    writeFileSync(cfgPath, JSON.stringify({ contextThresholdTokens: 100 }));
+    assert.equal(await runner.willStartFreshSession(), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('non-finite or negative turnCount and contextTokens normalize to 0', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-norm-'));
+  const seenResume = [];
+  const adapter = {
+    name: 'command',
+    async run() {
+      throw new Error('unused');
+    },
+    async runSession(opts) {
+      seenResume.push(opts.resume);
+      return { ok: true, sessionId: opts.sessionId, text: 'ok' };
+    },
+  };
+
+  try {
+    const runner = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: 'm1',
+      contextThresholdTokens: 100,
+    });
+
+    // Negative turnCount and negative contextTokens normalize to 0.
+    await saveSupervisorSession(home, {
+      sessionId: 'sess-neg',
+      lastTurnAt: '2026-12-08T10:00:00.000Z',
+      status: 'idle',
+      createdAt: '2026-12-08T09:55:00.000Z',
+      turnCount: -3,
+      harness: 'command',
+      model: 'm1',
+      lastError: null,
+      contextTokens: -500,
+    });
+
+    assert.equal(await runner.willStartFreshSession(), true);
+    const t1 = await runner.sendTurn('After negative turnCount');
+    assert.equal(seenResume[0], false);
+    assert.equal(t1.rotated, false);
+    assert.equal(t1.session.turnCount, 1);
+    assert.equal(t1.session.contextTokens, 0);
+
+    // Non-finite (serialized as null in JSON) turnCount and contextTokens also normalize to 0.
+    writeFileSync(
+      supervisorSessionPath(home),
+      JSON.stringify({
+        sessionId: 'sess-nan',
+        lastTurnAt: '2026-12-08T10:00:00.000Z',
+        status: 'idle',
+        createdAt: '2026-12-08T09:55:00.000Z',
+        turnCount: null,
+        harness: 'command',
+        model: 'm1',
+        lastError: null,
+        contextTokens: null,
+      }),
+    );
+
+    assert.equal(await runner.willStartFreshSession(), true);
+    const t2 = await runner.sendTurn('After null turnCount');
+    assert.equal(seenResume[1], false);
+    assert.equal(t2.rotated, false);
+    assert.equal(t2.session.turnCount, 1);
+    assert.equal(t2.session.contextTokens, 0);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
