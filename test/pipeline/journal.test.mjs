@@ -102,3 +102,54 @@ test('a corrupt line in the middle of the journal still fails closed', () => {
   writeFileSync(inboxPath(root), `${good}\n{not-json}\n${tail}\n`);
   assert.throws(() => openInbox(root), SyntaxError);
 });
+
+test('parseInboxLine rejects non-object JSONL rows with TypeError', () => {
+  const nonObjects = ['null', '42', '"hello"', 'true', '[]', '["row"]'];
+  for (const raw of nonObjects) {
+    const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+    mkdirSync(defaultStateDir(root), { recursive: true });
+    writeFileSync(inboxPath(root), `${raw}\n`);
+    assert.throws(() => openInbox(root), TypeError, `expected TypeError for ${raw}`);
+  }
+});
+
+test('parseInboxLine rejects malformed row and applied records with TypeError', () => {
+  const malformed = [
+    JSON.stringify({ type: 'unknown' }),
+    JSON.stringify({ type: 'row', kind: 'poll', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: '', kind: 'poll', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 123, kind: 'poll', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: '', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 42, body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', body: null, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', body: [], at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', body: 'str', at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', body: {} }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', body: {}, at: null }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', body: {}, at: '1' }),
+    '{"type":"row","id":"r1","kind":"poll","body":{},"at":1e309}',
+    JSON.stringify({ type: 'applied', at: 1 }),
+    JSON.stringify({ type: 'applied', id: '', at: 1 }),
+    JSON.stringify({ type: 'applied', id: 99, at: 1 }),
+    JSON.stringify({ type: 'applied', id: 'r1' }),
+    JSON.stringify({ type: 'applied', id: 'r1', at: null }),
+    JSON.stringify({ type: 'applied', id: 'r1', at: '1' }),
+    '{"type":"applied","id":"r1","at":1e309}',
+  ];
+  for (const raw of malformed) {
+    const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+    mkdirSync(defaultStateDir(root), { recursive: true });
+    writeFileSync(inboxPath(root), `${raw}\n`);
+    assert.throws(() => openInbox(root), TypeError, `expected TypeError for ${raw}`);
+  }
+});
+
+test('markApplied throws TypeError for empty or non-string ids', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const inbox = openInbox(root);
+  for (const bad of ['', null, undefined, 123, {}]) {
+    assert.throws(() => inbox.markApplied(bad), TypeError);
+  }
+});

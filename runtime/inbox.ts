@@ -74,7 +74,7 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
     if (typeof row.kind !== 'string' || row.kind.length === 0) {
       throw new TypeError('kind must be a non-empty string');
     }
-    if (typeof row.body !== 'object' || row.body === null || Array.isArray(row.body)) {
+    if (!isPlainObject(row.body)) {
       throw new TypeError('body must be a plain object');
     }
     if (rows.has(row.id)) return false;
@@ -85,6 +85,9 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
   };
 
   const markApplied = (id: string) => {
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new TypeError('id must be a non-empty string');
+    }
     if (applied.has(id)) return;
     appendLine({ type: 'applied', id, at: Date.now() });
     applied.add(id);
@@ -146,12 +149,48 @@ export function readJsonlJournal<T>(file: string, parseLine: (slice: Buffer) => 
   return out;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function parseInboxLine(slice: Buffer): Line {
-  const line = JSON.parse(slice.toString('utf8')) as Line;
-  if (line.type !== 'row' && line.type !== 'applied') {
-    throw new TypeError(`unknown inbox record type: ${(line as { type?: string }).type}`);
+  const raw: unknown = JSON.parse(slice.toString('utf8'));
+  if (!isPlainObject(raw)) {
+    throw new TypeError('inbox record must be a plain object');
   }
-  return line;
+  if (raw.type === 'row') {
+    if (!isNonEmptyString(raw.id)) {
+      throw new TypeError('inbox row id must be a non-empty string');
+    }
+    if (!isNonEmptyString(raw.kind)) {
+      throw new TypeError('inbox row kind must be a non-empty string');
+    }
+    if (!isPlainObject(raw.body)) {
+      throw new TypeError('inbox row body must be a plain object');
+    }
+    if (!isFiniteNumber(raw.at)) {
+      throw new TypeError('inbox row at must be a finite number');
+    }
+    return { type: 'row', id: raw.id, kind: raw.kind, body: raw.body, at: raw.at };
+  }
+  if (raw.type === 'applied') {
+    if (!isNonEmptyString(raw.id)) {
+      throw new TypeError('inbox applied id must be a non-empty string');
+    }
+    if (!isFiniteNumber(raw.at)) {
+      throw new TypeError('inbox applied at must be a finite number');
+    }
+    return { type: 'applied', id: raw.id, at: raw.at };
+  }
+  throw new TypeError(`unknown inbox record type: ${String(raw.type)}`);
 }
 
 function truncateJsonlFile(file: string, length: number) {
