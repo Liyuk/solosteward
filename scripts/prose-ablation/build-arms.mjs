@@ -121,6 +121,96 @@ function splitNewFileDiffs(patch) {
   return { newFiles, remainingPatch: remaining.join('') };
 }
 
+function findSliceIndex(haystack, needle, startHint = 0) {
+  if (needle.length === 0) return -1;
+  const maxIdx = haystack.length - needle.length;
+  const clamped = Math.max(0, Math.min(startHint, maxIdx));
+  const matchesAt = (idx) => {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[idx + j] !== needle[j]) return false;
+    }
+    return true;
+  };
+  for (let delta = 0; clamped - delta >= 0 || clamped + delta <= maxIdx; delta++) {
+    if (clamped + delta <= maxIdx && matchesAt(clamped + delta)) return clamped + delta;
+    if (delta > 0 && clamped - delta >= 0 && matchesAt(clamped - delta)) return clamped - delta;
+  }
+  return -1;
+}
+
+async function reverseApplyPatchFallback(destDir, patch) {
+  const sections = patch.split(/(?=^diff --git )/m).filter(Boolean);
+  for (const section of sections) {
+    const headerMatch = section.match(/^diff --git a\/.+ b\/(.+)\n/);
+    if (!headerMatch) continue;
+    const rel = headerMatch[1];
+    const filePath = join(destDir, rel);
+    const raw = await readFile(filePath, 'utf8');
+    const hadTrailingNewline = raw.endsWith('\n');
+    const fileLines = hadTrailingNewline ? raw.slice(0, -1).split('\n') : raw.split('\n');
+
+    const hunks = section.split(/(?=^@@ )/m).slice(1);
+    for (const hunk of hunks) {
+      const lines = hunk.split('\n');
+      const header = lines[0];
+      const hunkMatch = header.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      const newStart = hunkMatch ? Math.max(0, Number(hunkMatch[1]) - 1) : 0;
+
+      const bodyLines = lines.slice(1).filter((l) => l !== '\\ No newline at end of file');
+      if (bodyLines.length > 0 && bodyLines[bodyLines.length - 1] === '') bodyLines.pop();
+
+      const afterLines = [];
+      const beforeLines = [];
+      const blocks = [];
+      let curRemoved = [];
+      let curAdded = [];
+      const flushBlock = () => {
+        if (curRemoved.length > 0 || curAdded.length > 0) {
+          blocks.push({ removed: curRemoved, added: curAdded });
+          curRemoved = [];
+          curAdded = [];
+        }
+      };
+      for (const l of bodyLines) {
+        if (l.startsWith(' ')) {
+          flushBlock();
+          afterLines.push(l.slice(1));
+          beforeLines.push(l.slice(1));
+        } else if (l.startsWith('-')) {
+          curRemoved.push(l.slice(1));
+          beforeLines.push(l.slice(1));
+        } else if (l.startsWith('+')) {
+          curAdded.push(l.slice(1));
+          afterLines.push(l.slice(1));
+        }
+      }
+      flushBlock();
+
+      const fullIdx = findSliceIndex(fileLines, afterLines, newStart);
+      if (fullIdx !== -1) {
+        fileLines.splice(fullIdx, afterLines.length, ...beforeLines);
+        continue;
+      }
+
+      let cursor = newStart;
+      for (const block of blocks) {
+        if (block.added.length === 0) {
+          throw new Error(`reverseApplyPatchFallback: cannot reverse pure deletion in ${rel} without context`);
+        }
+        const idx = findSliceIndex(fileLines, block.added, cursor);
+        if (idx === -1) {
+          throw new Error(`reverseApplyPatchFallback: failed to locate hunk block in ${rel}`);
+        }
+        fileLines.splice(idx, block.added.length, ...block.removed);
+        cursor = idx + block.removed.length;
+      }
+    }
+
+    const updated = fileLines.join('\n') + (hadTrailingNewline ? '\n' : '');
+    await writeFile(filePath, updated, 'utf8');
+  }
+}
+
 export async function buildT1Base(destDir, prCommit) {
   const tracked = git(REPO_ROOT, ['ls-files', '-z']).split('\0').filter(Boolean);
   for (const rel of tracked) {
@@ -139,7 +229,27 @@ export async function buildT1Base(destDir, prCommit) {
   git(destDir, ['config', 'user.email', 'ablation@roundtable.local']);
   git(destDir, ['config', 'user.name', 'Prose Ablation']);
   if (remainingPatch.trim()) {
-    git(destDir, ['apply', '-R'], remainingPatch);
+    try {
+      git(destDir, ['apply', '-R'], remainingPatch);
+    } catch {
+      if (!hasCommit(REPO_ROOT, prCommit) || !hasCommit(REPO_ROOT, `${prCommit}^`)) {
+        await reverseApplyPatchFallback(destDir, remainingPatch);
+      } else {
+        const modifiedFiles = [...remainingPatch.matchAll(/^diff --git a\/.+ b\/(.+)\n/gm)].map((m) => m[1]);
+        const mergeTmp = await mkdtemp(join(tmpdir(), 'rt-ablation-merge-'));
+        try {
+          for (const rel of modifiedFiles) {
+            const baseFile = join(mergeTmp, 'base');
+            const theirsFile = join(mergeTmp, 'theirs');
+            await writeFile(baseFile, git(REPO_ROOT, ['show', `${prCommit}:${rel}`]), 'utf8');
+            await writeFile(theirsFile, git(REPO_ROOT, ['show', `${prCommit}^:${rel}`]), 'utf8');
+            git(destDir, ['merge-file', '--theirs', join(destDir, rel), baseFile, theirsFile]);
+          }
+        } finally {
+          await rm(mergeTmp, { recursive: true, force: true });
+        }
+      }
+    }
   }
   git(destDir, ['add', '-A']);
   git(destDir, ['commit', '-m', 'base: snapshot with PR #963 reverted']);

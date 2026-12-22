@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 
@@ -18,6 +18,7 @@ import {
   renderSystemdUnit,
 } from '../../runtime/cli.ts';
 import {
+  activateInstalledPin,
   candidateEntryPath,
   candidateInstallDir,
   CURRENT_LINK,
@@ -36,9 +37,12 @@ import {
   runPinRollback,
   runUpgradeOneShot,
   supervisedStartLimitExceeded,
+  swapCurrentSymlink,
   unitEntryPath,
   upgradeJournalId,
   UPGRADE_RESTART_EXIT,
+  writeActiveSha,
+  writePreviousSha,
 } from '../../runtime/upgrade.ts';
 import { CONFIG_REFUSAL, runLoop } from '../../runtime/pipeline.ts';
 
@@ -676,4 +680,132 @@ test('runPinRollback returns false when previous === failedSha', async (t) => {
   assert.equal(rolled, false);
   assert.equal(state.issues.length, 0);
   assert.equal(inbox.rows().some((row) => row.kind === 'upgrade_rollback'), false);
+});
+
+test('symlink-swap failure preserves active and previous in activateInstalledPin, runUpgradeOneShot, and runPinRollback', async (t) => {
+  // 1. activateInstalledPin
+  {
+    const releases = mkdtempSync(join(tmpdir(), 'rt-swap-fail-act-'));
+    t.after(() => rmSync(releases, { recursive: true, force: true }));
+    await writeActiveSha(releases, 'aaa1111');
+    // Force rename(tmp, current) to fail by making current a non-empty directory
+    mkdirSync(join(releases, CURRENT_LINK, 'blocker'), { recursive: true });
+
+    await assert.rejects(activateInstalledPin(releases, 'bbb2222'));
+    assert.equal(await readActiveSha(releases), 'aaa1111');
+    assert.equal(await readPreviousSha(releases), null);
+    assert.deepEqual(
+      readdirSync(releases).filter((name) => name.startsWith('.current.tmp-')),
+      [],
+    );
+  }
+
+  // 2. runUpgradeOneShot
+  {
+    const layout = pinTree(t, { currentSha: 'aaa1111' });
+    // Replace current symlink with a non-empty directory so swapCurrentSymlink fails
+    rmSync(join(layout.releases, CURRENT_LINK), { force: true });
+    mkdirSync(join(layout.releases, CURRENT_LINK, 'blocker'), { recursive: true });
+    const state = { head: 'bbb2222', doctorOk: true, smokeOk: true, installs: [], removed: [], issues: [] };
+    const dest = candidateInstallDir(layout.releases, 'bbb2222');
+
+    const outcome = await runUpgradeOneShot({
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: { ...VALID_SETTINGS, upgrade: { follow: true } },
+      releasesRoot: layout.releases,
+      pinnedSha: layout.currentSha,
+      forge: forgeStub(state),
+      hooks: hooksStub(state),
+    });
+
+    assert.equal(outcome, 'failed');
+    assert.equal(await readActiveSha(layout.releases), 'aaa1111');
+    assert.equal(await readPreviousSha(layout.releases), null);
+    assert.equal(state.removed.length, 1);
+    assert.equal(state.removed[0], dest);
+    await assert.rejects(access(dest), /ENOENT/);
+    assert.deepEqual(
+      readdirSync(layout.releases).filter((name) => name.startsWith('.current.tmp-')),
+      [],
+    );
+  }
+
+  // 3. runPinRollback
+  {
+    const layout = pinTree(t, { currentSha: 'newbad99', previousSha: 'good8888' });
+    rmSync(join(layout.releases, CURRENT_LINK), { force: true });
+    mkdirSync(join(layout.releases, CURRENT_LINK, 'blocker'), { recursive: true });
+
+    await assert.rejects(runPinRollback({
+      workspace: layout.workspace,
+      releasesRoot: layout.releases,
+      failedSha: 'newbad99',
+    }));
+    assert.equal(await readActiveSha(layout.releases), 'newbad99');
+    assert.deepEqual(
+      readdirSync(layout.releases).filter((name) => name.startsWith('.current.tmp-')),
+      [],
+    );
+  }
+});
+
+test('atomic writes leave no temp files on success or failure and concurrent swapCurrentSymlink calls do not collide', async (t) => {
+  const releases = mkdtempSync(join(tmpdir(), 'rt-atomic-rel-'));
+  const workspace = mkdtempSync(join(tmpdir(), 'rt-atomic-ws-'));
+  t.after(() => {
+    rmSync(releases, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
+  });
+
+  // Success paths leave no temp files
+  await writeActiveSha(releases, 'sha1111');
+  await writePreviousSha(releases, 'sha0000');
+  assert.equal(await readActiveSha(releases), 'sha1111');
+  assert.equal(await readPreviousSha(releases), 'sha0000');
+  assert.deepEqual(
+    readdirSync(releases).filter((name) => name.includes('.tmp-')),
+    [],
+  );
+
+  const count = await recordSupervisedStart(workspace, Date.now());
+  assert.equal(count, 1);
+  assert.deepEqual(
+    readdirSync(dirname(supervisedStartsPath(workspace))).filter((name) => name.includes('.tmp-')),
+    [],
+  );
+
+  // Concurrent swapCurrentSymlink calls in the same process do not collide
+  await Promise.all([
+    swapCurrentSymlink(releases, 'sha1111'),
+    swapCurrentSymlink(releases, 'sha2222'),
+    swapCurrentSymlink(releases, 'sha3333'),
+  ]);
+  assert.ok(['sha1111', 'sha2222', 'sha3333'].includes(readlinkSync(join(releases, CURRENT_LINK))));
+  assert.deepEqual(
+    readdirSync(releases).filter((name) => name.includes('.tmp-')),
+    [],
+  );
+
+  // Failure paths clean up temp files
+  const failRoot = mkdtempSync(join(tmpdir(), 'rt-atomic-fail-'));
+  t.after(() => rmSync(failRoot, { recursive: true, force: true }));
+  mkdirSync(join(failRoot, 'active', 'blocker'), { recursive: true });
+  mkdirSync(join(failRoot, 'previous', 'blocker'), { recursive: true });
+  await assert.rejects(writeActiveSha(failRoot, 'sha9999'));
+  await assert.rejects(writePreviousSha(failRoot, 'sha8888'));
+  assert.deepEqual(
+    readdirSync(failRoot).filter((name) => name.includes('.tmp-')),
+    [],
+  );
+
+  const failWs = mkdtempSync(join(tmpdir(), 'rt-atomic-ws-fail-'));
+  t.after(() => rmSync(failWs, { recursive: true, force: true }));
+  const startsFile = supervisedStartsPath(failWs);
+  mkdirSync(join(startsFile, 'blocker'), { recursive: true });
+  await assert.rejects(recordSupervisedStart(failWs, Date.now()));
+  assert.deepEqual(
+    readdirSync(dirname(startsFile)).filter((name) => name.includes('.tmp-')),
+    [],
+  );
 });
