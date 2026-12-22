@@ -46,7 +46,16 @@ export function openInterventions(root: string, { stateDir = legacyStateDir(root
     const skipped: number[] = [];
     readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
       if (line === '') return;
-      try { entries.push(JSON.parse(line) as InterventionRecord); } catch { skipped.push(index + 1); }
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          skipped.push(index + 1);
+          return;
+        }
+        entries.push(parsed as InterventionRecord);
+      } catch {
+        skipped.push(index + 1);
+      }
     });
     return { entries, skipped };
   };
@@ -103,9 +112,9 @@ function sanitizeReason(raw: unknown): string {
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/\/(?:home|Users|root)\/\S+|~\/\S+/g, '[path]')
+    .replace(/\/(?:home|Users|root)\/\S*|~\/\S*/g, '[path]')
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[ip]')
-    .replace(/(?:password|token|secret)=\S+/gi, '[redacted]')
+    .replace(/(?:password|token|secret)=\S*/gi, '[redacted]')
     .replace(/gh[pousr]_[A-Za-z0-9]+/g, '[redacted]')
     .replace(/\bsk-[A-Za-z0-9]+/g, '[redacted]')
     .replace(/AKIA[0-9A-Z]{8,}/g, '[redacted]');
