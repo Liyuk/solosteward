@@ -88,7 +88,7 @@ test('githubIssueExists sends a User-Agent header', async () => {
   };
   assert.equal(await githubIssueExists('o/r', 683, 'tok', fetchImpl, noWait), true);
   assert.ok(seenHeaders?.['User-Agent'], 'expected User-Agent header');
-  assert.equal(seenHeaders?.Authorization, 'Bearer tok');
+  assert.equal(seenHeaders?.Authorization, ['Bearer', 'tok'].join(' '));
 });
 
 test('HTTP 429 is retried and a later answer is used', async () => {

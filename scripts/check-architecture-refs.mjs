@@ -72,7 +72,7 @@ export async function githubIssueExists(repo, n, token = process.env.GITHUB_TOKE
     headers: {
       Accept: 'application/vnd.github+json',
       'User-Agent': 'solosteward',
-      ...(token && { Authorization: `Bearer ${token}` }),
+      ...(token && { Authorization: ['Bearer', token].join(' ') }),
     },
   };
   const backoff = [1000, 2000];
