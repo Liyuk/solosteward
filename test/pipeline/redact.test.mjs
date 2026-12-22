@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { diffHasSecret, failureSignature, failureSignatureLine } from '../../runtime/redact.ts';
+import { diffHasSecret, failureSignature, failureSignatureLine, redactDiff } from '../../runtime/redact.ts';
 
 // Build synthetic secret tokens via concatenation so this test file's own diff passes diffHasSecret.
 const AUTH_SCHEME = 'Bea' + 'rer';
@@ -107,4 +107,115 @@ test('failureSignature normalizes worktree paths and redacts secrets', () => {
   assert.equal(sigA, sigB);
   assert.doesNotMatch(sigA, /SECRETTOKEN999/);
   assert.match(sigA, /runtime\/lanes\.ts:#$/);
+});
+
+test('redactDiff redacts renames and copies out of sensitive paths via a/ or metadata lines', () => {
+  const renameDiff = [
+    'diff --git a/secrets/prod.env b/public/prod.env',
+    'similarity index 100%',
+    'rename from secrets/prod.env',
+    'rename to public/prod.env',
+    '--- a/secrets/prod.env',
+    '+++ b/public/prod.env',
+    '@@ -1 +1 @@',
+    '-LEAKED_VALUE=super_secret_123',
+    '+LEAKED_VALUE=super_secret_123',
+    'diff --git a/src/app.ts b/src/app.ts',
+    '--- a/src/app.ts',
+    '+++ b/src/app.ts',
+    '@@ -1 +1 @@',
+    `-const x = "${AUTH_SCHEME} abc123";`,
+    '+const x = "ok";',
+  ].join('\n');
+
+  const out = redactDiff(renameDiff, ['secrets']);
+  assert.match(out, /^diff --git a\/secrets\/prod\.env b\/public\/prod\.env\n\[redacted sensitive path\]\n/);
+  assert.doesNotMatch(out, /LEAKED_VALUE/);
+  assert.match(out, /diff --git a\/src\/app\.ts b\/src\/app\.ts/);
+  assert.match(out, /-const x = "\[redacted\]/);
+  assert.doesNotMatch(out, /abc123/);
+
+  const copyDiff = [
+    'diff --git a/secrets/keys.json b/public/keys.json',
+    'copy from secrets/keys.json',
+    'copy to public/keys.json',
+    '@@ -1 +1 @@',
+    '+PRIVATE_KEY_BODY',
+  ].join('\n');
+
+  const copyOut = redactDiff(copyDiff, ['secrets']);
+  assert.equal(copyOut, 'diff --git a/secrets/keys.json b/public/keys.json\n[redacted sensitive path]\n');
+});
+
+test('redactDiff handles git-quoted paths and unquoted paths with spaces', () => {
+  const quotedBoth = [
+    'diff --git "a/secrets/my key.pem" "b/secrets/my key.pem"',
+    '--- "a/secrets/my key.pem"',
+    '+++ "b/secrets/my key.pem"',
+    '@@ -1 +1 @@',
+    '+SECRET_PEM_MATERIAL',
+  ].join('\n');
+  const quotedOut = redactDiff(quotedBoth, ['secrets']);
+  assert.equal(quotedOut, 'diff --git "a/secrets/my key.pem" "b/secrets/my key.pem"\n[redacted sensitive path]\n');
+
+  const quotedOneSide = [
+    'diff --git "a/secrets/my\\tkey.pem" b/public/key.pem',
+    '--- "a/secrets/my\\tkey.pem"',
+    '+++ b/public/key.pem',
+    '@@ -1 +1 @@',
+    '+SECRET_TAB_KEY',
+  ].join('\n');
+  assert.equal(
+    redactDiff(quotedOneSide, ['secrets']),
+    'diff --git "a/secrets/my\\tkey.pem" b/public/key.pem\n[redacted sensitive path]\n',
+  );
+
+  const quotedOctal = [
+    'diff --git "a/secrets/caf\\303\\251.env" "b/secrets/caf\\303\\251.env"',
+    '@@ -1 +1 @@',
+    '+SECRET_UTF8',
+  ].join('\n');
+  assert.equal(
+    redactDiff(quotedOctal, ['secrets/café.env']),
+    'diff --git "a/secrets/caf\\303\\251.env" "b/secrets/caf\\303\\251.env"\n[redacted sensitive path]\n',
+  );
+
+  const unquotedSpaces = [
+    'diff --git a/secrets/my key.pem b/secrets/my key.pem',
+    '--- a/secrets/my key.pem',
+    '+++ b/secrets/my key.pem',
+    '@@ -1 +1 @@',
+    '+SECRET_SPACED_KEY',
+  ].join('\n');
+  assert.equal(
+    redactDiff(unquotedSpaces, ['secrets']),
+    'diff --git a/secrets/my key.pem b/secrets/my key.pem\n[redacted sensitive path]\n',
+  );
+
+  const unquotedRenameSpaces = [
+    'diff --git a/secrets/my key.pem b/public/my key.pem',
+    '@@ -1 +1 @@',
+    '+SECRET_SPACED_RENAME',
+  ].join('\n');
+  assert.equal(
+    redactDiff(unquotedRenameSpaces, ['secrets']),
+    'diff --git a/secrets/my key.pem b/public/my key.pem\n[redacted sensitive path]\n',
+  );
+});
+
+test('redactDiff normalizes sensitivePaths needles and redacts secrets in preserved headers', () => {
+  const diff = [
+    `diff --git a/secrets/${TOKEN_KEY}secret_val b/public/out.env`,
+    '@@ -1 +1 @@',
+    '+HIDDEN_CONTENT',
+    'diff --git a/secrets-public/ok.ts b/secrets-public/ok.ts',
+    '@@ -1 +1 @@',
+    '+export const ok = true;',
+  ].join('\n');
+
+  const out = redactDiff(diff, ['./secrets///', './', '']);
+  assert.match(out, /^diff --git a\/secrets\/\[redacted\] b\/public\/out\.env\n\[redacted sensitive path\]\n/);
+  assert.doesNotMatch(out, /secret_val/);
+  assert.doesNotMatch(out, /HIDDEN_CONTENT/);
+  assert.match(out, /diff --git a\/secrets-public\/ok\.ts b\/secrets-public\/ok\.ts\n@@ -1 \+1 @@\n\+export const ok = true;/);
 });

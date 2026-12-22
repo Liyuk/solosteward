@@ -35,14 +35,132 @@ export function diffHasSecret(diff: string): boolean {
   return redactSecrets(added) !== added;
 }
 
+function normalizeSensitivePath(p: string): string {
+  return p.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+}
+
+function unquoteGitPath(input: string, startIndex: number): { value: string; nextIndex: number } | null {
+  if (input[startIndex] !== '"') return null;
+  const bytes: number[] = [];
+  for (let i = startIndex + 1; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '"') {
+      return { value: Buffer.from(bytes).toString('utf8'), nextIndex: i + 1 };
+    }
+    if (ch === '\\') {
+      i++;
+      if (i >= input.length) return null;
+      const esc = input[i];
+      switch (esc) {
+        case 'a': bytes.push(0x07); break;
+        case 'b': bytes.push(0x08); break;
+        case 't': bytes.push(0x09); break;
+        case 'n': bytes.push(0x0a); break;
+        case 'v': bytes.push(0x0b); break;
+        case 'f': bytes.push(0x0c); break;
+        case 'r': bytes.push(0x0d); break;
+        case '"': bytes.push(0x22); break;
+        case '\\': bytes.push(0x5c); break;
+        default:
+          if (esc >= '0' && esc <= '7' && /^[0-7]{3}/.test(input.slice(i, i + 3))) {
+            bytes.push(parseInt(input.slice(i, i + 3), 8));
+            i += 2;
+          } else {
+            for (const b of Buffer.from(esc, 'utf8')) bytes.push(b);
+          }
+          break;
+      }
+    } else {
+      for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+    }
+  }
+  return null;
+}
+
+function stripDiffPrefix(raw: string, prefix: 'a/' | 'b/'): string {
+  return raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
+}
+
+function extractDiffPaths(block: string): string[] {
+  const lines = block.split('\n');
+  const header = (lines[0] ?? '').replace(/\r$/, '');
+  const paths: string[] = [];
+
+  if (header.startsWith('diff --git ')) {
+    const rest = header.slice('diff --git '.length);
+    if (rest.startsWith('"')) {
+      const aRes = unquoteGitPath(rest, 0);
+      if (aRes && rest[aRes.nextIndex] === ' ') {
+        const restB = rest.slice(aRes.nextIndex + 1);
+        const bRes = restB.startsWith('"') ? unquoteGitPath(restB, 0) : null;
+        const rawB = bRes && bRes.nextIndex === restB.length ? bRes.value : restB;
+        paths.push(stripDiffPrefix(aRes.value, 'a/'), stripDiffPrefix(rawB, 'b/'));
+      }
+    } else if (rest.startsWith('a/')) {
+      const quoteBIdx = rest.indexOf(' "b/');
+      if (quoteBIdx !== -1) {
+        const bRes = unquoteGitPath(rest, quoteBIdx + 1);
+        if (bRes && bRes.nextIndex === rest.length) {
+          paths.push(stripDiffPrefix(rest.slice(0, quoteBIdx), 'a/'), stripDiffPrefix(bRes.value, 'b/'));
+        }
+      }
+      if (paths.length === 0) {
+        const splitIndices: number[] = [];
+        let searchFrom = 2;
+        while (true) {
+          const idx = rest.indexOf(' b/', searchFrom);
+          if (idx === -1) break;
+          splitIndices.push(idx);
+          searchFrom = idx + 1;
+        }
+        if (splitIndices.length === 1) {
+          const idx = splitIndices[0];
+          paths.push(rest.slice(2, idx), rest.slice(idx + 3));
+        } else if (splitIndices.length > 1) {
+          const equalSplit = splitIndices.find((idx) => rest.slice(2, idx) === rest.slice(idx + 3));
+          if (equalSplit !== undefined) {
+            paths.push(rest.slice(2, equalSplit), rest.slice(equalSplit + 3));
+          } else {
+            for (const idx of splitIndices) {
+              paths.push(rest.slice(2, idx), rest.slice(idx + 3));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].replace(/\r$/, '');
+    if (line.startsWith('@@') || line.startsWith('--- ') || line.startsWith('+++ ')) break;
+    const meta = line.match(/^(?:rename|copy) (?:from|to) (.+)$/);
+    if (meta) {
+      const raw = meta[1];
+      if (raw.startsWith('"')) {
+        const unquoted = unquoteGitPath(raw, 0);
+        if (unquoted && unquoted.nextIndex === raw.length) {
+          paths.push(unquoted.value);
+          continue;
+        }
+      }
+      paths.push(raw);
+    }
+  }
+
+  return paths.map(normalizeSensitivePath).filter(Boolean);
+}
+
 /** Drop hunks whose path matches a configured sensitive path. Always redact secrets. */
 export function redactDiff(diff: string, sensitivePaths: readonly string[]): string {
+  const needles = sensitivePaths.map(normalizeSensitivePath).filter(Boolean);
   const blocks = diff.split(/(?=^diff --git )/m);
   const kept = blocks.map((block) => {
-    const header = block.split('\n')[0] ?? '';
-    const path = header.match(/ b\/(\S+)/)?.[1] ?? '';
-    if (path && sensitivePaths.some((needle) => needle && (path === needle || path.startsWith(needle.replace(/\/$/, '') + '/')))) {
-      return `diff --git a/${path} b/${path}\n[redacted sensitive path]\n`;
+    const header = (block.split('\n')[0] ?? '').replace(/\r$/, '');
+    if (header.startsWith('diff --git ') && needles.length > 0) {
+      const paths = extractDiffPaths(block);
+      if (paths.some((p) => needles.some((needle) => p === needle || p.startsWith(needle + '/')))) {
+        return `${redactSecrets(header)}\n[redacted sensitive path]\n`;
+      }
     }
     return redactSecrets(block);
   });
