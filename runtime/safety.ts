@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import type { ProjectConfig } from './project-config.ts';
+import type { LaneState, ProjectState, TokenUse } from './registry.ts';
+
 /**
  * Safety-file classification shared by the gate runner and the merge entry point.
  *
@@ -13,4 +17,252 @@ export const SAFETY_FILE = /^(?:\.githooks\/|.*(?:^|\/)(?:pre-push|limits|policy
 export function safetyFiles(paths: unknown): string[] {
   if (!Array.isArray(paths)) throw new TypeError('Changed file paths must be an array');
   return [...new Set(paths.filter((path): path is string => typeof path === 'string' && SAFETY_FILE.test(path)))].sort();
+}
+
+export type BudgetLimits = {
+  maxLaneInvocations: number;
+  maxLaneTokens: number;
+  maxDailyInvocations: number;
+  maxDailyTokens: number;
+};
+
+const FALLBACK_BUDGET_LIMITS: BudgetLimits = {
+  maxLaneInvocations: 12,
+  maxLaneTokens: 500_000,
+  maxDailyInvocations: 100,
+  maxDailyTokens: 5_000_000,
+};
+
+function positiveIntOr(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return fallback;
+}
+
+export function defaultBudgetLimits(): BudgetLimits {
+  try {
+    const raw = JSON.parse(readFileSync(new URL('./defaults/limits.json', import.meta.url), 'utf8')) as Record<string, unknown>;
+    return {
+      maxLaneInvocations: positiveIntOr(raw.maxLaneInvocations, FALLBACK_BUDGET_LIMITS.maxLaneInvocations),
+      maxLaneTokens: positiveIntOr(raw.maxLaneTokens, FALLBACK_BUDGET_LIMITS.maxLaneTokens),
+      maxDailyInvocations: positiveIntOr(raw.maxDailyInvocations, FALLBACK_BUDGET_LIMITS.maxDailyInvocations),
+      maxDailyTokens: positiveIntOr(raw.maxDailyTokens, FALLBACK_BUDGET_LIMITS.maxDailyTokens),
+    };
+  } catch {
+    return { ...FALLBACK_BUDGET_LIMITS };
+  }
+}
+
+export function resolveBudgetLimits(config?: Partial<Pick<ProjectConfig, keyof BudgetLimits>>): BudgetLimits {
+  const base = defaultBudgetLimits();
+  if (!config) return base;
+  return {
+    maxLaneInvocations: positiveIntOr(config.maxLaneInvocations, base.maxLaneInvocations),
+    maxLaneTokens: positiveIntOr(config.maxLaneTokens, base.maxLaneTokens),
+    maxDailyInvocations: positiveIntOr(config.maxDailyInvocations, base.maxDailyInvocations),
+    maxDailyTokens: positiveIntOr(config.maxDailyTokens, base.maxDailyTokens),
+  };
+}
+
+export class BudgetCircuitBreakerError extends Error {
+  readonly scope: 'lane' | 'daily';
+  readonly metric: 'invocations' | 'tokens';
+  readonly used: number;
+  readonly limit: number;
+
+  constructor(
+    reason: string,
+    scope: 'lane' | 'daily',
+    metric: 'invocations' | 'tokens',
+    used: number,
+    limit: number,
+  ) {
+    super(reason);
+    this.name = 'BudgetCircuitBreakerError';
+    this.scope = scope;
+    this.metric = metric;
+    this.used = used;
+    this.limit = limit;
+  }
+}
+
+export function tokenCount(
+  tokens: Pick<TokenUse, 'input' | 'output' | 'thinking' | 'cacheRead' | 'total'> | null | undefined,
+): number {
+  if (!tokens) return 0;
+  if (typeof tokens.total === 'number' && Number.isFinite(tokens.total) && tokens.total > 0) {
+    return tokens.total;
+  }
+  const input = typeof tokens.input === 'number' && Number.isFinite(tokens.input) && tokens.input > 0 ? tokens.input : 0;
+  const output = typeof tokens.output === 'number' && Number.isFinite(tokens.output) && tokens.output > 0 ? tokens.output : 0;
+  const thinking = typeof tokens.thinking === 'number' && Number.isFinite(tokens.thinking) && tokens.thinking > 0 ? tokens.thinking : 0;
+  const cacheRead = typeof tokens.cacheRead === 'number' && Number.isFinite(tokens.cacheRead) && tokens.cacheRead > 0 ? tokens.cacheRead : 0;
+  return input + output + thinking + cacheRead;
+}
+
+export function sumLaneTokens(tokens: readonly TokenUse[]): number {
+  let sum = 0;
+  for (const entry of tokens) sum += tokenCount(entry);
+  return sum;
+}
+
+export function utcDateString(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function nextUtcMidnightIso(nowMs: number): string {
+  const d = new Date(nowMs);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0)).toISOString();
+}
+
+export type BudgetCheckResult =
+  | { tripped: false }
+  | {
+      tripped: true;
+      scope: 'lane' | 'daily';
+      metric: 'invocations' | 'tokens';
+      used: number;
+      limit: number;
+      reason: string;
+    };
+
+export function checkDailyBudgetExhausted(
+  state: ProjectState,
+  config: Partial<Pick<ProjectConfig, keyof BudgetLimits>>,
+  nowMs: number,
+): string | null {
+  const limits = resolveBudgetLimits(config);
+  const today = utcDateString(nowMs);
+  const daily = state.dailyBudget?.date === today ? state.dailyBudget : { date: today, invocations: 0, tokens: 0 };
+  if (daily.invocations >= limits.maxDailyInvocations) {
+    return `budget circuit breaker tripped (daily invocations ${daily.invocations}/${limits.maxDailyInvocations} on ${today})`;
+  }
+  if (daily.tokens >= limits.maxDailyTokens) {
+    return `budget circuit breaker tripped (daily tokens ${daily.tokens}/${limits.maxDailyTokens} on ${today})`;
+  }
+  return null;
+}
+
+export function checkBudgetLimits(input: {
+  lane: Pick<LaneState, 'id' | 'issue' | 'tokens'>;
+  state: ProjectState;
+  config: Partial<Pick<ProjectConfig, keyof BudgetLimits>>;
+  nowMs: number;
+}): BudgetCheckResult {
+  const limits = resolveBudgetLimits(input.config);
+  const laneInvocations = input.lane.tokens.length;
+  if (laneInvocations >= limits.maxLaneInvocations) {
+    return {
+      tripped: true,
+      scope: 'lane',
+      metric: 'invocations',
+      used: laneInvocations,
+      limit: limits.maxLaneInvocations,
+      reason: `budget circuit breaker tripped for lane ${input.lane.id} (invocations ${laneInvocations}/${limits.maxLaneInvocations})`,
+    };
+  }
+  const laneTokens = sumLaneTokens(input.lane.tokens);
+  if (laneTokens >= limits.maxLaneTokens) {
+    return {
+      tripped: true,
+      scope: 'lane',
+      metric: 'tokens',
+      used: laneTokens,
+      limit: limits.maxLaneTokens,
+      reason: `budget circuit breaker tripped for lane ${input.lane.id} (tokens ${laneTokens}/${limits.maxLaneTokens})`,
+    };
+  }
+  const today = utcDateString(input.nowMs);
+  const daily = input.state.dailyBudget?.date === today
+    ? input.state.dailyBudget
+    : { date: today, invocations: 0, tokens: 0 };
+  if (daily.invocations >= limits.maxDailyInvocations) {
+    return {
+      tripped: true,
+      scope: 'daily',
+      metric: 'invocations',
+      used: daily.invocations,
+      limit: limits.maxDailyInvocations,
+      reason: `budget circuit breaker tripped (daily invocations ${daily.invocations}/${limits.maxDailyInvocations} on ${today})`,
+    };
+  }
+  if (daily.tokens >= limits.maxDailyTokens) {
+    return {
+      tripped: true,
+      scope: 'daily',
+      metric: 'tokens',
+      used: daily.tokens,
+      limit: limits.maxDailyTokens,
+      reason: `budget circuit breaker tripped (daily tokens ${daily.tokens}/${limits.maxDailyTokens} on ${today})`,
+    };
+  }
+  return { tripped: false };
+}
+
+export function recordDailyBudgetUsage(
+  state: ProjectState,
+  tokens: Pick<TokenUse, 'input' | 'output' | 'thinking' | 'cacheRead' | 'total'> | null | undefined,
+  nowMs: number,
+): void {
+  const today = utcDateString(nowMs);
+  if (state.dailyBudget?.date !== today) {
+    state.dailyBudget = { date: today, invocations: 0, tokens: 0 };
+  }
+  state.dailyBudget.invocations += 1;
+  state.dailyBudget.tokens += tokenCount(tokens);
+}
+
+export type WorktreeSnapshot = {
+  head: string | null;
+  status: string[];
+};
+
+export type WorktreeMutation = {
+  mutated: boolean;
+  headChanged: boolean;
+  changedPaths: string[];
+  summary: string;
+};
+
+function normalizeStatusLines(lines: readonly string[]): string[] {
+  return lines.map((line) => line.trimEnd()).filter(Boolean);
+}
+
+function extractPorcelainPath(line: string): string {
+  const trimmed = line.trimStart();
+  if (line.length > 3 && (line[2] === ' ' || line[1] === ' ' || line[0] === '?')) {
+    return line.slice(3).trim();
+  }
+  return trimmed;
+}
+
+export function detectWorktreeMutation(before: WorktreeSnapshot, after: WorktreeSnapshot): WorktreeMutation {
+  const headChanged = before.head !== after.head;
+  const beforeLines = normalizeStatusLines(before.status);
+  const afterLines = normalizeStatusLines(after.status);
+  const beforeSet = new Set(beforeLines);
+  const statusChanged =
+    beforeLines.length !== afterLines.length
+    || beforeLines.some((line, index) => line !== afterLines[index]);
+  const mutatedLines = statusChanged
+    ? afterLines.filter((line) => !beforeSet.has(line))
+    : [];
+  const effectiveLines = mutatedLines.length > 0 ? mutatedLines : (statusChanged ? afterLines : []);
+  const changedPaths = [...new Set(effectiveLines.map(extractPorcelainPath).filter(Boolean))];
+  const mutated = headChanged || statusChanged;
+  const parts: string[] = [];
+  if (headChanged) {
+    parts.push(`HEAD changed (${before.head ?? 'null'} -> ${after.head ?? 'null'})`);
+  }
+  if (statusChanged) {
+    const label = changedPaths.length ? changedPaths.slice(0, 5).join(', ') : `${afterLines.length} status entries`;
+    parts.push(`working tree mutated (${label})`);
+  }
+  return {
+    mutated,
+    headChanged,
+    changedPaths,
+    summary: parts.join('; '),
+  };
 }

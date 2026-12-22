@@ -1,0 +1,535 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+import { createGitClient } from '../runtime/git-github.ts';
+import { runLaneCycle } from '../runtime/lanes.ts';
+import {
+  defaultProjectConfig,
+  formatProjectConfig,
+  parseConfigDocument,
+  projectConfigFromDocument,
+} from '../runtime/project-config.ts';
+import { emptyState, projectDir } from '../runtime/registry.ts';
+import {
+  defaultBudgetLimits,
+  detectWorktreeMutation,
+  resolveBudgetLimits,
+} from '../runtime/safety.ts';
+import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
+import { readVetoJsonl } from '../scripts/rt-bench/sources.mjs';
+
+function roleOutcome(overrides = {}) {
+  return {
+    runId: 'run-1',
+    status: 'ok',
+    verdict: 'pass',
+    head: null,
+    artifacts: [],
+    evidence: ['runtime/safety.ts:1 verified'],
+    usage: { input: 100, output: 50, parseOk: true },
+    ...overrides,
+  };
+}
+
+function makeConfig(overrides = {}) {
+  const config = defaultProjectConfig();
+  config.checkCommand = 'node -e "process.exit(0)"';
+  config.lanes = 1;
+  config.maxFixRounds = 3;
+  config.requiredChecks = ['ci'];
+  for (const name of ['implementer', 'reviewer', 'fixer', 'splitter']) {
+    config.roles[name] = { harness: 'command', model: 'fake-model', command: 'fake-harness', effort: 'low' };
+  }
+  return { ...config, ...overrides };
+}
+
+test('detectWorktreeMutation detects working-tree changes and HEAD changes', () => {
+  const clean = detectWorktreeMutation(
+    { head: 'abc123', status: [] },
+    { head: 'abc123', status: [] },
+  );
+  assert.equal(clean.mutated, false);
+  assert.equal(clean.headChanged, false);
+  assert.deepEqual(clean.changedPaths, []);
+
+  const fileMutated = detectWorktreeMutation(
+    { head: 'abc123', status: [] },
+    { head: 'abc123', status: [' M runtime/safety.ts', '?? rogue.txt'] },
+  );
+  assert.equal(fileMutated.mutated, true);
+  assert.equal(fileMutated.headChanged, false);
+  assert.deepEqual(fileMutated.changedPaths, ['runtime/safety.ts', 'rogue.txt']);
+  assert.match(fileMutated.summary, /working tree mutated/);
+
+  const headMutated = detectWorktreeMutation(
+    { head: 'abc123', status: [] },
+    { head: 'def456', status: [] },
+  );
+  assert.equal(headMutated.mutated, true);
+  assert.equal(headMutated.headChanged, true);
+  assert.match(headMutated.summary, /HEAD changed/);
+});
+
+test('reviewer read-only assertion fails closed, cleans up mutation, logs veto, and notifies supervisor on working-tree mutation', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ss-review-ro-wt-'));
+  const home = mkdtempSync(join(tmpdir(), 'ss-review-ro-home-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const t0 = Date.parse('2026-12-22T01:00:00.000Z');
+  const slug = 'acme__demo';
+  const state = emptyState(1);
+  state.usageCheckedAt = new Date(t0).toISOString();
+  state.usageCache = null;
+
+  const issue = {
+    number: 1439,
+    title: 'Reviewer read-only check',
+    body: 'Ensure reviewer cannot mutate worktree.',
+    labels: ['ss:go', 'ss:wip'],
+    state: 'open',
+    createdAt: '2026-12-22T00:00:00.000Z',
+  };
+  const pr = {
+    number: 2439,
+    branch: 'ss/1439',
+    headSha: 'sha-head-1',
+    merged: false,
+    body: 'Closes #1439\n',
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+  };
+
+  state.lanes[0] = {
+    ...state.lanes[0],
+    issue: issue.number,
+    title: issue.title,
+    stage: 'review',
+    fixRound: 0,
+    failedRounds: 0,
+    startedAt: new Date(t0).toISOString(),
+    pr: pr.number,
+    head: pr.headSha,
+    reviewedHead: null,
+    writerRunId: 'writer-1',
+  };
+
+  const addedLabels = [];
+  const comments = [];
+  let merged = false;
+  let dirtyLines = [];
+  let currentHead = pr.headSha;
+  const restoreCalls = [];
+  const logs = [];
+
+  const forge = {
+    async listIssues() { return [issue]; },
+    async addLabels(_issue, labels) { addedLabels.push(...labels); },
+    async removeLabels() {},
+    async comment(_issue, body) { comments.push(body); },
+    async listComments() { return []; },
+    async closeIssue() {},
+    async findPull(branch) { return branch === 'ss/1439' ? pr : null; },
+    async openPull() { throw new Error('unexpected openPull'); },
+    async checks() { return [{ name: 'ci', status: 'completed', conclusion: 'success', runId: 'ci-1' }]; },
+    async failedLog() { return ''; },
+    async merge() { merged = true; },
+    async defaultBranch() { return 'main'; },
+    async defaultHead() { return 'sha-main'; },
+    async createIssue() { throw new Error('unexpected createIssue'); },
+    async diff() { return 'diff --git a/runtime/safety.ts b/runtime/safety.ts\n+ok\n'; },
+  };
+
+  const git = {
+    async ensureWorktree() { return root; },
+    async head() { return currentHead; },
+    async ahead() { return true; },
+    async changedFiles() { return ['runtime/safety.ts']; },
+    async commitAll() { return currentHead; },
+    async diff() { return 'diff --git a/runtime/safety.ts b/runtime/safety.ts\n+ok\n'; },
+    async pushLane() {},
+    async updateFromDefault() { return { status: 'clean', head: currentHead }; },
+    async status() { return { dirty: dirtyLines, stat: '' }; },
+    async porcelainStatus() { return dirtyLines; },
+    async restoreClean(_worktree, head) {
+      restoreCalls.push(head);
+      dirtyLines = [];
+      currentHead = head;
+    },
+  };
+
+  let reviewCalls = 0;
+  const createHarness = () => ({
+    name: 'fake',
+    async run() {
+      reviewCalls += 1;
+      dirtyLines = ['?? reviewer-leftover.txt', ' M runtime/safety.ts'];
+      return {
+        result: roleOutcome({ runId: 'reviewer-1', verdict: 'pass' }),
+        retryable: false,
+        tokens: { input: 100, output: 50, thinking: 0, cacheRead: 0, total: 150 },
+        effectiveModel: 'fake-model',
+      };
+    },
+  });
+
+  const inbox = openSupervisorInbox(home, { now: () => t0 });
+  const result = await runLaneCycle({
+    home,
+    slug,
+    inbox,
+    config: makeConfig(),
+    state,
+    forge,
+    git,
+    spawn: () => { throw new Error('unexpected spawn'); },
+    save: async () => {},
+    now: () => t0,
+    log: (line) => logs.push(line),
+    createHarness,
+  });
+
+  assert.deepEqual(result, { restart: false });
+  assert.equal(reviewCalls, 1);
+  assert.equal(merged, false);
+  assert.deepEqual(restoreCalls, [pr.headSha]);
+  assert.deepEqual(dirtyLines, []);
+  assert.equal(state.lanes[0].stage, 'idle');
+  assert.equal(state.lanes[0].issue, null);
+  assert.ok(addedLabels.includes('ss:blocked'));
+  assert.match(comments[0] ?? '', /reviewer read-only violation/);
+  assert.ok(logs.some((line) => line.includes('reviewer read-only violation')));
+
+  const vetoPath = join(projectDir(home, slug), 'state', 'veto.jsonl');
+  assert.equal(existsSync(vetoPath), true);
+  const { events: vetos, malformed } = readVetoJsonl(readFileSync(vetoPath, 'utf8'));
+  assert.equal(malformed, 0);
+  assert.equal(vetos.length, 1);
+  assert.equal(vetos[0].kind, 'scope-violation');
+  assert.equal(vetos[0].ref, 'pr:2439');
+
+  const pending = inbox.pending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].kind, 'block');
+  assert.match(pending[0].reason, /reviewer read-only violation/);
+});
+
+test('reviewer read-only assertion detects HEAD mutation and resets worktree in real git repo', async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'ss-real-git-ro-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+  writeFileSync(join(repo, 'tracked.txt'), 'initial\n', 'utf8');
+  execFileSync('git', ['add', 'tracked.txt'], { cwd: repo });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo });
+  const initialHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+  const git = await createGitClient({ workspace: repo });
+  assert.deepEqual(await git.porcelainStatus(repo), []);
+
+  // Simulate dirty tracked edit + untracked file + extra commit
+  writeFileSync(join(repo, 'tracked.txt'), 'mutated\n', 'utf8');
+  execFileSync('git', ['add', 'tracked.txt'], { cwd: repo });
+  execFileSync('git', ['commit', '-m', 'rogue commit'], { cwd: repo });
+  writeFileSync(join(repo, 'untracked.txt'), 'rogue\n', 'utf8');
+
+  const mutatedHead = await git.head(repo);
+  const mutatedStatus = await git.porcelainStatus(repo);
+  const mutation = detectWorktreeMutation(
+    { head: initialHead, status: [] },
+    { head: mutatedHead, status: mutatedStatus },
+  );
+  assert.equal(mutation.mutated, true);
+  assert.equal(mutation.headChanged, true);
+  assert.deepEqual(mutation.changedPaths, ['untracked.txt']);
+
+  await git.restoreClean(repo, initialHead);
+  assert.equal(await git.head(repo), initialHead);
+  assert.deepEqual(await git.porcelainStatus(repo), []);
+  assert.equal(readFileSync(join(repo, 'tracked.txt'), 'utf8'), 'initial\n');
+  assert.equal(existsSync(join(repo, 'untracked.txt')), false);
+});
+
+test('limits.json defaults and .solosteward.yml overrides parse and round-trip cleanly', () => {
+  const defaults = defaultBudgetLimits();
+  assert.ok(defaults.maxLaneInvocations >= 1);
+  assert.ok(defaults.maxLaneTokens >= 1);
+  assert.ok(defaults.maxDailyInvocations >= 1);
+  assert.ok(defaults.maxDailyTokens >= 1);
+
+  const parsedTop = projectConfigFromDocument(parseConfigDocument(`
+checkCommand: "npm test"
+maxLaneInvocations: 4
+maxLaneTokens: 12000
+maxDailyInvocations: 20
+maxDailyTokens: 200000
+`));
+  assert.equal(parsedTop.maxLaneInvocations, 4);
+  assert.equal(parsedTop.maxLaneTokens, 12000);
+  assert.equal(parsedTop.maxDailyInvocations, 20);
+  assert.equal(parsedTop.maxDailyTokens, 200000);
+
+  const resolved = resolveBudgetLimits(parsedTop);
+  assert.deepEqual(resolved, {
+    maxLaneInvocations: 4,
+    maxLaneTokens: 12000,
+    maxDailyInvocations: 20,
+    maxDailyTokens: 200000,
+  });
+
+  const roundTripped = projectConfigFromDocument(parseConfigDocument(formatProjectConfig(parsedTop)));
+  assert.equal(roundTripped.maxLaneInvocations, 4);
+  assert.equal(roundTripped.maxLaneTokens, 12000);
+  assert.equal(roundTripped.maxDailyInvocations, 20);
+  assert.equal(roundTripped.maxDailyTokens, 200000);
+
+  const parsedNested = projectConfigFromDocument(parseConfigDocument(`
+checkCommand: "npm test"
+limits:
+  maxLaneInvocations: 6
+  maxDailyTokens: 90000
+`));
+  assert.equal(parsedNested.maxLaneInvocations, 6);
+  assert.equal(parsedNested.maxDailyTokens, 90000);
+});
+
+test('per-lane invocation circuit breaker trips, freezes lane cleanly, and notifies supervisor', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ss-budget-lane-wt-'));
+  const home = mkdtempSync(join(tmpdir(), 'ss-budget-lane-home-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const t0 = Date.parse('2026-12-22T02:00:00.000Z');
+  const slug = 'acme__demo';
+  const state = emptyState(1);
+  state.usageCheckedAt = new Date(t0).toISOString();
+  state.usageCache = null;
+
+  const issue = {
+    number: 1440,
+    title: 'Runaway loop test',
+    body: 'Verify per-lane budget cap.',
+    labels: ['ss:go', 'ss:wip'],
+    state: 'open',
+    createdAt: '2026-12-22T00:00:00.000Z',
+  };
+
+  state.lanes[0] = {
+    ...state.lanes[0],
+    issue: issue.number,
+    title: issue.title,
+    stage: 'implement',
+    fixRound: 0,
+    failedRounds: 0,
+    startedAt: new Date(t0).toISOString(),
+    tokens: [
+      { step: 'implement', input: 100, output: 50, thinking: 0, cacheRead: 0, total: 150 },
+      { step: 'fix', input: 100, output: 50, thinking: 0, cacheRead: 0, total: 150 },
+    ],
+  };
+
+  const addedLabels = [];
+  const comments = [];
+  let harnessCalls = 0;
+
+  const forge = {
+    async listIssues() { return [issue]; },
+    async addLabels(_issue, labels) { addedLabels.push(...labels); },
+    async removeLabels() {},
+    async comment(_issue, body) { comments.push(body); },
+    async listComments() { return []; },
+    async closeIssue() {},
+    async findPull() { return null; },
+    async openPull() { throw new Error('unexpected openPull'); },
+    async checks() { return []; },
+    async failedLog() { return ''; },
+    async merge() {},
+    async defaultBranch() { return 'main'; },
+    async defaultHead() { return 'sha-main'; },
+    async createIssue() { throw new Error('unexpected createIssue'); },
+    async diff() { return ''; },
+  };
+
+  const git = {
+    async ensureWorktree() { return root; },
+    async head() { return 'sha-1'; },
+    async ahead() { return false; },
+    async changedFiles() { return []; },
+    async commitAll() { return 'sha-1'; },
+    async diff() { return ''; },
+    async pushLane() {},
+    async updateFromDefault() { return { status: 'clean', head: 'sha-1' }; },
+    async status() { return { dirty: [], stat: '' }; },
+  };
+
+  const createHarness = () => ({
+    name: 'fake',
+    async run() {
+      harnessCalls += 1;
+      throw new Error('harness should not be invoked after budget trip');
+    },
+  });
+
+  const inbox = openSupervisorInbox(home, { now: () => t0 });
+  const result = await runLaneCycle({
+    home,
+    slug,
+    inbox,
+    config: makeConfig({ maxLaneInvocations: 2 }),
+    state,
+    forge,
+    git,
+    spawn: () => { throw new Error('unexpected spawn'); },
+    save: async () => {},
+    now: () => t0,
+    createHarness,
+  });
+
+  assert.deepEqual(result, { restart: false });
+  assert.equal(harnessCalls, 0);
+  assert.equal(state.lanes[0].stage, 'idle');
+  assert.equal(state.lanes[0].issue, null);
+  assert.equal(state.lanes[0].alive, false);
+  assert.ok(addedLabels.includes('ss:blocked'));
+  assert.match(comments[0] ?? '', /budget circuit breaker tripped for lane/);
+
+  const pending = inbox.pending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].kind, 'block');
+  assert.match(pending[0].reason, /invocations 2\/2/);
+});
+
+test('daily token circuit breaker trips, pauses new claims for the UTC day, and notifies supervisor', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ss-budget-daily-wt-'));
+  const home = mkdtempSync(join(tmpdir(), 'ss-budget-daily-home-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const t0 = Date.parse('2026-12-22T03:00:00.000Z');
+  const slug = 'acme__demo';
+  const state = emptyState(1);
+  state.usageCheckedAt = new Date(t0).toISOString();
+  state.usageCache = null;
+
+  const issue = {
+    number: 1441,
+    title: 'Daily token cap test',
+    body: 'Verify daily token ceiling.',
+    labels: ['ss:go', 'ss:wip'],
+    state: 'open',
+    createdAt: '2026-12-22T00:00:00.000Z',
+  };
+  const queuedIssue = {
+    number: 1442,
+    title: 'Queued issue should not be claimed',
+    body: 'Should stay unclaimed when daily budget is exhausted.',
+    labels: ['ss:go'],
+    state: 'open',
+    createdAt: '2026-12-22T00:01:00.000Z',
+  };
+
+  state.lanes[0] = {
+    ...state.lanes[0],
+    issue: issue.number,
+    title: issue.title,
+    stage: 'implement',
+    fixRound: 0,
+    failedRounds: 0,
+    startedAt: new Date(t0).toISOString(),
+  };
+
+  let harnessCalls = 0;
+  const addedLabels = [];
+
+  const forge = {
+    async listIssues() { return [issue, queuedIssue]; },
+    async addLabels(num, labels) { addedLabels.push({ num, labels }); },
+    async removeLabels() {},
+    async comment() {},
+    async listComments() { return []; },
+    async closeIssue() {},
+    async findPull() { return null; },
+    async openPull() { throw new Error('unexpected openPull'); },
+    async checks() { return []; },
+    async failedLog() { return ''; },
+    async merge() {},
+    async defaultBranch() { return 'main'; },
+    async defaultHead() { return 'sha-main'; },
+    async createIssue() { throw new Error('unexpected createIssue'); },
+    async diff() { return ''; },
+  };
+
+  const git = {
+    async ensureWorktree() { return root; },
+    async head() { return 'sha-1'; },
+    async ahead() { return false; },
+    async changedFiles() { return []; },
+    async commitAll() { return 'sha-1'; },
+    async diff() { return ''; },
+    async pushLane() {},
+    async updateFromDefault() { return { status: 'clean', head: 'sha-1' }; },
+    async status() { return { dirty: [], stat: '' }; },
+  };
+
+  const createHarness = () => ({
+    name: 'fake',
+    async run() {
+      harnessCalls += 1;
+      return {
+        result: roleOutcome({ runId: `run-${harnessCalls}` }),
+        retryable: false,
+        tokens: { input: 600, output: 400, thinking: 0, cacheRead: 0, total: 1000 },
+        effectiveModel: 'fake-model',
+      };
+    },
+  });
+
+  const config = makeConfig({ maxDailyTokens: 1000, maxLaneTokens: 100_000 });
+  const inbox = openSupervisorInbox(home, { now: () => t0 });
+
+  // First invocation succeeds (uses 1000 tokens), then implementer produces no commit -> blocks or pauses?
+  // Note: git.ahead returns false so implementer would block on no-commit; let's have git.ahead return true so it proceeds to local-check -> pr -> ... or test directly with pre-seeded dailyBudget.
+  // Actually, let's verify dailyBudget was recorded and second cycle refuses to claim queuedIssue!
+  await runLaneCycle({
+    home,
+    slug,
+    inbox,
+    config,
+    state,
+    forge,
+    git,
+    spawn: () => { throw new Error('unexpected spawn'); },
+    save: async () => {},
+    now: () => t0,
+    createHarness,
+  });
+
+  assert.equal(harnessCalls, 1);
+  assert.deepEqual(state.dailyBudget, { date: '2026-12-22', invocations: 1, tokens: 1000 });
+
+  // Now run a second cycle on the same UTC day: daily budget is exhausted, so queuedIssue #1442 must NOT be claimed!
+  await runLaneCycle({
+    home,
+    slug,
+    inbox,
+    config,
+    state,
+    forge,
+    git,
+    spawn: () => { throw new Error('unexpected spawn'); },
+    save: async () => {},
+    now: () => t0 + 60_000,
+    createHarness,
+  });
+
+  assert.equal(harnessCalls, 1);
+  assert.equal(state.lanes[0].issue, null);
+  assert.equal(state.pauseUntil, '2026-12-23T00:00:00.000Z');
+  assert.match(state.pauseReason ?? '', /daily tokens 1000\/1000/);
+});

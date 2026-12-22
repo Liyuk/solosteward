@@ -218,6 +218,16 @@ export async function createGitClient(opts: GitGitHubOptions) {
       return { dirty, stat };
     },
 
+    async porcelainStatus(worktree: string): Promise<string[]> {
+      const out = await git(['-C', worktree, 'status', '--porcelain'], opts);
+      return out.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
+    },
+
+    async restoreClean(worktree: string, head?: string | null): Promise<void> {
+      await git(['-C', worktree, 'reset', '--hard', head || 'HEAD'], opts);
+      await git(['-C', worktree, 'clean', '-fd'], opts);
+    },
+
     async defaultBranchName() {
       return defaultBranch(opts);
     },
