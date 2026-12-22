@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -20,9 +20,11 @@ import {
   supervisorSessionPath,
 } from '../../runtime/registry.ts';
 import {
+  acquireTurnLock,
   createSupervisorSessionRunner,
   resetSupervisorSession,
   runSupervisorTurn,
+  turnLockDir,
 } from '../../runtime/supervisor-session.ts';
 
 function fakeSpawn(script) {
@@ -457,5 +459,118 @@ test('project and global configs support optional supervisor role configuration'
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(checkout, { recursive: true, force: true });
+  }
+});
+
+test('switching harnesses between turns starts a fresh session and logs rotation', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-harness-switch-'));
+  const notes = [];
+  const agySpawn = fakeSpawn(() => ({
+    code: 0,
+    stdout: JSON.stringify({
+      status: 'SUCCESS',
+      conversation_id: 'agy-conv-1',
+      response: 'Agy reply',
+      usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+    }),
+  }));
+  const cmdSpawn = fakeSpawn(() => ({ code: 0, stdout: 'Command reply\n' }));
+
+  try {
+    const agyAdapter = createHarness({ role: { harness: 'agy', model: 'm-agy' }, spawn: agySpawn });
+    const runner1 = createSupervisorSessionRunner({
+      home,
+      adapter: agyAdapter,
+      worktree: tmpdir(),
+      model: 'm-agy',
+      newId: () => 'agy-seed-1',
+      onNote: (line) => notes.push(line),
+    });
+
+    const turn1 = await runner1.sendTurn('First turn on agy');
+    assert.equal(turn1.resumed, false);
+    assert.equal(turn1.rotated, false);
+    assert.equal(turn1.session.sessionId, 'agy-conv-1');
+    assert.equal(turn1.session.harness, 'agy');
+    assert.equal(turn1.session.turnCount, 1);
+
+    const cmdAdapter = createHarness({
+      role: {
+        harness: 'command',
+        model: 'm-cmd',
+        command: 'my-sup --session {sessionId} --resume {resume}',
+      },
+      spawn: cmdSpawn,
+    });
+    const runner2 = createSupervisorSessionRunner({
+      home,
+      adapter: cmdAdapter,
+      worktree: tmpdir(),
+      model: 'm-cmd',
+      newId: () => 'cmd-fresh-1',
+      onNote: (line) => notes.push(line),
+    });
+
+    assert.equal(await runner2.willStartFreshSession(), true);
+
+    const turn2 = await runner2.sendTurn('Second turn on command');
+    assert.equal(turn2.resumed, false);
+    assert.equal(turn2.rotated, true);
+    assert.equal(turn2.outcome.ok, true);
+    assert.equal(turn2.outcome.text, 'Command reply');
+    assert.equal(turn2.session.sessionId, 'cmd-fresh-1');
+    assert.equal(turn2.session.harness, 'command');
+    assert.equal(turn2.session.turnCount, 1);
+    assert.equal(cmdSpawn.calls[0].options.env.SOLOSTEWARD_RESUME, '0');
+    assert.equal(cmdSpawn.calls[0].options.env.SOLOSTEWARD_SESSION_ID, 'cmd-fresh-1');
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /supervisor session rotated:.*old=agy-conv-1.*new=cmd-fresh-1.*agy.*command/);
+    assert.equal(await runner2.willStartFreshSession(), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('acquireTurnLock handles contention, stale-lock recovery, and stale-lock EEXIST race', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-lock-'));
+  const lockDir = turnLockDir(home);
+  const spawn = fakeSpawn(() => ({ code: 0, stdout: 'Turn ok\n' }));
+  const adapter = createHarness({
+    role: { harness: 'command', model: 'm-cmd', command: 'my-sup' },
+    spawn,
+  });
+
+  try {
+    // Active lock rejects with standard contention error.
+    mkdirSync(lockDir, { recursive: true });
+    assert.throws(() => acquireTurnLock(home), /already in progress/);
+    const runner = createSupervisorSessionRunner({ home, adapter, worktree: tmpdir(), model: 'm-cmd' });
+    await assert.rejects(runner.sendTurn('Blocked turn'), /already in progress/);
+
+    // Stale lock (>20m old) is removed and recovered.
+    const staleDate = new Date(Date.now() - 21 * 60 * 1000);
+    utimesSync(lockDir, staleDate, staleDate);
+    const recovered = await runner.sendTurn('Recovered turn');
+    assert.equal(recovered.outcome.ok, true);
+    assert.equal(existsSync(lockDir), false);
+
+    // Concurrent EEXIST on the second mkdirSync after stale-lock cleanup normalizes to contention error.
+    mkdirSync(lockDir, { recursive: true });
+    utimesSync(lockDir, staleDate, staleDate);
+    let nonRecursiveCalls = 0;
+    const racingMkdir = (target, opts) => {
+      if (opts && typeof opts === 'object' && opts.recursive) {
+        return mkdirSync(target, opts);
+      }
+      nonRecursiveCalls += 1;
+      if (nonRecursiveCalls === 1) {
+        return mkdirSync(target);
+      }
+      throw Object.assign(new Error(`EEXIST: file already exists, mkdir '${target}'`), { code: 'EEXIST' });
+    };
+    assert.throws(() => acquireTurnLock(home, undefined, racingMkdir), /already in progress/);
+    assert.equal(nonRecursiveCalls, 2);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

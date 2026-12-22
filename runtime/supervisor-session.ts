@@ -83,11 +83,15 @@ export function turnLockDir(home: string, supervisor?: string): string {
 }
 
 /** One turn at a time across processes. A lock older than the turn budget is discarded. */
-function acquireTurnLock(home: string, supervisor?: string): void {
+export function acquireTurnLock(
+  home: string,
+  supervisor?: string,
+  mkdirFn: typeof mkdirSync = mkdirSync,
+): void {
   const dir = turnLockDir(home, supervisor);
-  mkdirSync(dirname(dir), { recursive: true });
+  mkdirFn(dirname(dir), { recursive: true });
   try {
-    mkdirSync(dir);
+    mkdirFn(dir);
     return;
   } catch (err) {
     const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
@@ -101,7 +105,13 @@ function acquireTurnLock(home: string, supervisor?: string): void {
   }
   if (!stale) throw new Error('supervisor session turn already in progress');
   rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir);
+  try {
+    mkdirFn(dir);
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
+    if (code === 'EEXIST') throw new Error('supervisor session turn already in progress');
+    throw err;
+  }
 }
 
 function releaseTurnLock(home: string, supervisor?: string): void {
@@ -177,6 +187,7 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
     async willStartFreshSession() {
       const session = await loadSupervisorSession(home, supervisor);
       if (!session || session.turnCount === 0) return true;
+      if (session.harness !== options.adapter.name) return true;
       const threshold = await resolveContextThreshold(home, options.contextThresholdTokens, options.env, supervisor);
       return (session.contextTokens ?? 0) > threshold;
     },
@@ -196,11 +207,20 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
         const loaded = await startOrResume();
         let session = loaded.session;
         let resumed = loaded.resumed;
-        let rotatedFrom: { sessionId: string; contextTokens: number } | null = null;
-        if (session.turnCount > 0 && (session.contextTokens ?? 0) > threshold) {
+        let rotatedFrom: {
+          sessionId: string;
+          contextTokens: number;
+          reason: 'harness' | 'context';
+          oldHarness: string;
+        } | null = null;
+        const harnessChanged = session.turnCount > 0 && session.harness !== options.adapter.name;
+        const contextExceeded = session.turnCount > 0 && (session.contextTokens ?? 0) > threshold;
+        if (harnessChanged || contextExceeded) {
           rotatedFrom = {
             sessionId: session.sessionId,
             contextTokens: session.contextTokens ?? 0,
+            reason: harnessChanged ? 'harness' : 'context',
+            oldHarness: session.harness,
           };
           session = {
             sessionId: newId(),
@@ -248,9 +268,12 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
         }
         await saveSupervisorSession(home, session, supervisor);
         if (rotatedFrom) {
+          const detail = rotatedFrom.reason === 'harness'
+            ? `reason=harness oldHarness=${rotatedFrom.oldHarness} newHarness=${options.adapter.name}`
+            : `size=${rotatedFrom.contextTokens} threshold=${threshold}`;
           await logRotation(
             home,
-            `supervisor session rotated: old=${rotatedFrom.sessionId} new=${session.sessionId} size=${rotatedFrom.contextTokens} threshold=${threshold}`,
+            `supervisor session rotated: old=${rotatedFrom.sessionId} new=${session.sessionId} ${detail}`,
             options.onNote,
             supervisor,
           );
