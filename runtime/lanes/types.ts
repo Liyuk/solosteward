@@ -64,6 +64,8 @@ export type LaneGit = {
   pushLane(branch: string, worktree: string): Promise<void>;
   updateFromDefault(worktree: string): Promise<{ status: 'clean' | 'conflict'; head: string }>;
   status(worktree: string): Promise<{ dirty: string[]; stat: string }>;
+  porcelainStatus?(worktree: string): Promise<string[]>;
+  restoreClean?(worktree: string, head?: string | null): Promise<void>;
 };
 
 export class LaneCrashed extends Error {

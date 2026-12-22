@@ -13,6 +13,7 @@ import type { LaneRoleName, ProjectConfig } from '../project-config.ts';
 import { oneLine } from '../redact.ts';
 import { appendProjectLog, projectDir, type LaneState } from '../registry.ts';
 import { resolveProfileRole, selectLaneProfile } from '../routing.ts';
+import { BudgetCircuitBreakerError, checkBudgetLimits, recordDailyBudgetUsage } from '../safety.ts';
 import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn } from '../types.ts';
 import type { IssueCard, LaneForge, LaneGit, LaneRuntime, PullCard } from './types.ts';
 
@@ -212,6 +213,15 @@ export async function runLaneHarness(
   role: LaneRoleName,
   request: HarnessRequest,
 ): Promise<{ outcome: HarnessOutcome; model: string }> {
+  const budget = checkBudgetLimits({
+    lane,
+    state: rt.state,
+    config: rt.config,
+    nowMs: rt.nowMs(),
+  });
+  if (budget.tripped) {
+    throw new BudgetCircuitBreakerError(budget.reason, budget.scope, budget.metric, budget.used, budget.limit);
+  }
   const profile = selectLaneProfile({
     failedRounds: lane.failedRounds,
     currentProfile: lane.profile,
@@ -241,6 +251,7 @@ export async function runLaneHarness(
       await recordLaneFallbackSwitch(rt, lane, stage, role, sw);
     },
   });
+  recordDailyBudgetUsage(rt.state, outcome.tokens, rt.nowMs());
   if (outcome.effectiveModel) model = outcome.effectiveModel;
   return { outcome, model };
 }

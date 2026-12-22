@@ -182,6 +182,12 @@ export type LaneState = {
   lastLocalCheck?: LocalCheckRecord;
 };
 
+export type DailyBudgetUsage = {
+  date: string;
+  invocations: number;
+  tokens: number;
+};
+
 export type ProjectState = {
   lanes: LaneState[];
   pauseUntil: string | null;
@@ -190,6 +196,7 @@ export type ProjectState = {
   pendingPinIssue: number | null;
   usageCheckedAt: string | null;
   usageCache: UsageProbe | null;
+  dailyBudget?: DailyBudgetUsage;
 };
 
 export type PendingPin = {
