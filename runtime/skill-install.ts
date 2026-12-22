@@ -5,13 +5,15 @@ import { fileURLToPath } from 'node:url';
 import { IN_REPO_DIR } from './project-paths.ts';
 
 const SKILL = 'roundtable-work';
+const PRIMARY_SKILL = 'solosteward';
 // The manifest name is fixed by the skill install contract: `<IN_REPO_DIR>-manifest.json`.
 const MANIFEST = `${IN_REPO_DIR}-manifest.json`;
 const MANIFEST_REL = join('.claude/skills', SKILL, MANIFEST);
 
-export const SHIPPED: Readonly<{ thinDir: string; agentsDir: string }> = Object.freeze({
+export const SHIPPED: Readonly<{ thinDir: string; agentsDir: string; solostewardDir: string }> = Object.freeze({
   thinDir: fileURLToPath(new URL('../.agents/skills/roundtable-work/', import.meta.url)),
   agentsDir: fileURLToPath(new URL('../.agents/skills/roundtable-work/agents/claude/', import.meta.url)),
+  solostewardDir: fileURLToPath(new URL('../.agents/skills/solosteward/', import.meta.url)),
 });
 
 interface SkillManifest {
@@ -80,7 +82,8 @@ function resolveConfinedPath(root: string, entry: string): string {
 }
 
 /**
- * Copies the thin skill into `<skillRoot>/.claude/skills/roundtable-work` and `<skillRoot>/.agents/skills/roundtable-work`,
+ * Copies the compatibility `roundtable-work` skill and the canonical `solosteward` skill into
+ * `<skillRoot>/.claude/skills/<name>` and `<skillRoot>/.agents/skills/<name>`,
  * and with `withAgents` the `rt-*.md` agents into `<skillRoot>/.claude/agents`. Writes nothing else. The manifest lists
  * every file and directory created so far, so uninstall removes exactly those.
  */
@@ -91,7 +94,7 @@ export async function installSkill({
 }: {
   skillRoot: string;
   withAgents?: boolean;
-  shipped?: { thinDir: string; agentsDir: string };
+  shipped?: { thinDir: string; agentsDir: string; solostewardDir?: string };
 }): Promise<{ written: string[]; removed: string[] }> {
   const prev = (await readManifest(skillRoot)) ?? { version: 1, files: [], dirs: [] };
   const written: string[] = [];
@@ -102,11 +105,19 @@ export async function installSkill({
     await copyFile(src, dst);
     written.push(dst);
   };
-  const thin = (await readdir(shipped.thinDir, { recursive: true, withFileTypes: true }))
-    .filter((entry) => entry.isFile())
-    .map((entry) => relative(shipped.thinDir, join(entry.parentPath, entry.name)));
+  const listFiles = async (dir: string): Promise<string[]> =>
+    (await readdir(dir, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => relative(dir, join(entry.parentPath, entry.name)));
+  const thin = await listFiles(shipped.thinDir);
   for (const base of ['.claude/skills', '.agents/skills']) {
     for (const file of thin) await put(join(shipped.thinDir, file), join(skillRoot, base, SKILL, file));
+  }
+  if (shipped.solostewardDir && existsSync(shipped.solostewardDir)) {
+    const primary = await listFiles(shipped.solostewardDir);
+    for (const base of ['.claude/skills', '.agents/skills']) {
+      for (const file of primary) await put(join(shipped.solostewardDir, file), join(skillRoot, base, PRIMARY_SKILL, file));
+    }
   }
   if (withAgents && existsSync(shipped.agentsDir)) {
     for (const file of (await readdir(shipped.agentsDir)).filter((name) => /^rt-.*\.md$/.test(name))) {

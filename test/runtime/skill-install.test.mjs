@@ -73,20 +73,26 @@ test('installSkill and uninstallSkill round-trip cleanly', async () => {
     const skillRoot = join(base, 'project');
     const shippedThin = join(base, 'shipped-thin');
     const shippedAgents = join(base, 'shipped-agents');
+    const shippedSolosteward = join(base, 'shipped-solosteward');
     await mkdir(skillRoot, { recursive: true });
     await mkdir(join(shippedThin, 'nested'), { recursive: true });
     await mkdir(shippedAgents, { recursive: true });
+    await mkdir(shippedSolosteward, { recursive: true });
     await writeFile(join(shippedThin, 'SKILL.md'), 'skill\n');
     await writeFile(join(shippedThin, 'nested', 'helper.md'), 'helper\n');
     await writeFile(join(shippedAgents, 'rt-worker.md'), 'agent\n');
+    await writeFile(join(shippedSolosteward, 'SKILL.md'), 'solosteward\n');
 
     const installed = await installSkill({
       skillRoot,
       withAgents: true,
-      shipped: { thinDir: shippedThin, agentsDir: shippedAgents },
+      shipped: { thinDir: shippedThin, agentsDir: shippedAgents, solostewardDir: shippedSolosteward },
     });
     assert.ok(installed.written.length > 0);
     assert.equal(await readFile(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md'), 'utf8'), 'skill\n');
+    assert.equal(await readFile(join(skillRoot, '.agents/skills/roundtable-work/SKILL.md'), 'utf8'), 'skill\n');
+    assert.equal(await readFile(join(skillRoot, '.claude/skills/solosteward/SKILL.md'), 'utf8'), 'solosteward\n');
+    assert.equal(await readFile(join(skillRoot, '.agents/skills/solosteward/SKILL.md'), 'utf8'), 'solosteward\n');
     assert.equal(await readFile(join(skillRoot, '.claude/agents/rt-worker.md'), 'utf8'), 'agent\n');
 
     const uninstalled = await uninstallSkill({ skillRoot });
@@ -94,6 +100,20 @@ test('installSkill and uninstallSkill round-trip cleanly', async () => {
     assert.equal(existsSync(join(skillRoot, '.claude')), false);
     assert.equal(existsSync(join(skillRoot, '.agents')), false);
     assert.equal(existsSync(skillRoot), true);
+  });
+});
+
+test('installSkill with default SHIPPED installs both solosteward and roundtable-work', async () => {
+  await withTempRoot(async (skillRoot) => {
+    await installSkill({ skillRoot });
+    assert.equal(existsSync(join(skillRoot, '.claude/skills/solosteward/SKILL.md')), true);
+    assert.equal(existsSync(join(skillRoot, '.agents/skills/solosteward/SKILL.md')), true);
+    assert.equal(existsSync(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md')), true);
+    assert.equal(existsSync(join(skillRoot, '.agents/skills/roundtable-work/SKILL.md')), true);
+
+    await uninstallSkill({ skillRoot });
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+    assert.equal(existsSync(join(skillRoot, '.agents')), false);
   });
 });
 
