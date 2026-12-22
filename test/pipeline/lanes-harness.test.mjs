@@ -20,6 +20,7 @@ import {
 } from '../../runtime/harness.ts';
 import { parseSupervisorDirectives } from '../../runtime/supervisor-directives.ts';
 import { listedPaths, pullRequestBody, runLaneCycle } from '../../runtime/lanes.ts';
+import { byAge, runSpawn } from '../../runtime/lanes/helpers.ts';
 import { loadProjectConfig, defaultProjectConfig, formatProjectConfig, writeProjectConfig } from '../../runtime/project-config.ts';
 import { appendRunReceipt, emptyState, projectDir, writePendingPin } from '../../runtime/registry.ts';
 import { childBody, splitOpenRequirements } from '../../runtime/split.ts';
@@ -364,6 +365,100 @@ test('listed paths come from a Files line and from path tokens', () => {
   assert.ok(paths.includes('runtime/a.ts'));
   assert.ok(paths.includes('test/a.test.mjs'));
   assert.ok(paths.includes('docs/design/v2.md'));
+});
+
+test('listedPaths strips repeated wrappers/punctuation, matches parens/quotes, and omits trailing periods and dot placeholders', () => {
+  const body = [
+    'Files: [`runtime/a.ts`], (\'runtime/b.ts\'), ["runtime/c.ts"], runtime/d.ts., runtime/e.ts;, a/..., b/...',
+    'See (runtime/foo.ts), "runtime/bar.ts", [runtime/baz.ts], and runtime/qux.ts.',
+    'Ignore diff placeholders a/..., b/..., and a/.../skip.ts.',
+  ].join('\n');
+  const paths = listedPaths(body);
+  assert.deepEqual(paths, [
+    'runtime/a.ts',
+    'runtime/b.ts',
+    'runtime/c.ts',
+    'runtime/d.ts',
+    'runtime/e.ts',
+    'runtime/foo.ts',
+    'runtime/bar.ts',
+    'runtime/baz.ts',
+    'runtime/qux.ts',
+  ]);
+});
+
+test('byAge orders ISO-8601 timestamps by epoch time across timezone offsets with string and number fallbacks', () => {
+  const earlierUtc = {
+    number: 2,
+    title: 'Earlier in UTC',
+    body: '',
+    labels: [],
+    state: 'open',
+    createdAt: '2026-12-22T01:00:00+02:00',
+  };
+  const laterUtc = {
+    number: 1,
+    title: 'Later in UTC',
+    body: '',
+    labels: [],
+    state: 'open',
+    createdAt: '2026-12-22T00:00:00Z',
+  };
+  assert.ok(byAge(earlierUtc, laterUtc) < 0);
+  assert.ok(byAge(laterUtc, earlierUtc) > 0);
+  assert.deepEqual([laterUtc, earlierUtc].sort(byAge).map((i) => i.number), [2, 1]);
+
+  const sameInstantA = { ...earlierUtc, number: 10, createdAt: '2026-12-22T02:00:00+02:00' };
+  const sameInstantB = { ...laterUtc, number: 5, createdAt: '2026-12-22T00:00:00Z' };
+  assert.ok(byAge(sameInstantA, sameInstantB) > 0);
+
+  const invalidA = { ...earlierUtc, number: 9, createdAt: 'alpha' };
+  const invalidB = { ...laterUtc, number: 3, createdAt: 'beta' };
+  assert.ok(byAge(invalidA, invalidB) < 0);
+  assert.ok(byAge({ ...invalidA, createdAt: 'same' }, { ...invalidB, createdAt: 'same' }) > 0);
+});
+
+test('runSpawn clamps non-finite and >32-bit timeoutSec values so setTimeout does not fire immediately', async () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  };
+  try {
+    const delayedSpawn = () => {
+      let killed = false;
+      const handle = {
+        stdin: { end() {}, destroyed: false },
+        stdout: { on() {} },
+        stderr: { on() {} },
+        on(event, fn) {
+          if (event === 'close') handle.onClose = fn;
+        },
+        kill() {
+          killed = true;
+          handle.onClose?.(null, 'SIGKILL');
+        },
+      };
+      origSetTimeout(() => {
+        if (!killed) handle.onClose?.(0, null);
+      }, 25);
+      return handle;
+    };
+
+    for (const timeoutSec of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e9, -5, 0]) {
+      const res = await runSpawn(delayedSpawn, 'fake', [], tmpdir(), timeoutSec);
+      assert.equal(res.code, 0, `expected child to exit 0 for timeoutSec=${timeoutSec}`);
+    }
+
+    assert.equal(delays.length, 6);
+    for (const ms of delays) {
+      assert.equal(Number.isFinite(ms), true);
+      assert.ok(ms >= 1000 && ms <= 2_147_483_647, `delay ${ms} out of safe bounds`);
+    }
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
 });
 
 test('this repo config loads and does not pin a vendor check in the loader', async () => {

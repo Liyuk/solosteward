@@ -35,17 +35,25 @@ export function isTestPath(path: string): boolean {
   return /(^|\/)test\/.+\.(mjs|cjs|js|ts)$/.test(path) || /\.(test|spec)\.(mjs|cjs|js|ts|tsx)$/.test(path);
 }
 
+function isValidPathToken(path: string): boolean {
+  return path.length > 0 && !path.split('/').some((seg) => seg.length === 0 || /^\.+$/.test(seg));
+}
+
 export function listedPaths(body: string): string[] {
   const text = stripHtmlComments(body);
   const found = new Set<string>();
   const filesLine = text.match(/^Files:\s*(.+)$/im);
   if (filesLine) {
     for (const part of filesLine[1].split(/[\s,]+/)) {
-      const cleaned = part.replace(/^[`'"[]|[`'"\]]$/g, '');
-      if (cleaned.includes('/') || /\.[A-Za-z0-9]+$/.test(cleaned)) found.add(cleaned);
+      const cleaned = part.replace(/^[`'"(\[{]+|[`'"\])},.;:!?]+$/g, '');
+      if (isValidPathToken(cleaned) && (cleaned.includes('/') || /\.[A-Za-z0-9]+$/.test(cleaned))) {
+        found.add(cleaned);
+      }
     }
   }
-  for (const match of text.matchAll(/(?:^|[\s`'])((?:[\w.-]+\/)+[\w.-]+\.[\w.-]+)/g)) found.add(match[1]);
+  for (const match of text.matchAll(/(?:^|[\s`'"(\[{,])((?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+)/g)) {
+    if (isValidPathToken(match[1])) found.add(match[1]);
+  }
   return [...found];
 }
 
@@ -76,7 +84,15 @@ export async function activeLaneBranch(forge: LaneForge, issue: number): Promise
 }
 
 export function byAge(a: IssueCard, b: IssueCard): number {
-  if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  if (a.createdAt && b.createdAt) {
+    const ta = Date.parse(a.createdAt);
+    const tb = Date.parse(b.createdAt);
+    if (Number.isFinite(ta) && Number.isFinite(tb)) {
+      if (ta !== tb) return ta - tb;
+      return a.number - b.number;
+    }
+    if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  }
   return a.number - b.number;
 }
 
@@ -134,6 +150,15 @@ export function failureCause(outcome: HarnessOutcome, timeoutSec: number): strin
 
 export type Collected = { code: number; stdout: string; stderr: string };
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_TIMEOUT_MS = 600_000;
+
+function boundTimeoutMs(timeoutSec: number): number {
+  if (timeoutSec === Infinity) return MAX_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutSec)) return DEFAULT_TIMEOUT_MS;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.round(timeoutSec * 1000)));
+}
+
 export function runSpawn(
   spawn: ProcessSpawn,
   command: string,
@@ -162,7 +187,7 @@ export function runSpawn(
     const timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch { /* gone */ }
       finish(124);
-    }, Math.max(1, timeoutSec) * 1000);
+    }, boundTimeoutMs(timeoutSec));
     child.stdout?.on('data', (chunk) => { stdout += chunk.toString(); });
     child.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
     child.on('error', () => { clearTimeout(timer); finish(1); });
