@@ -285,3 +285,101 @@ test('SoloSteward: prefix on acceptance cap question', async (t) => {
   );
   assert.equal(state.comments[0].body.startsWith('Roundtable:'), false);
 });
+
+test('parseActionLine rejects non-object JSONL rows with TypeError', (t) => {
+  const nonObjects = ['null', '42', '"hello"', 'true', '[]', '["row"]'];
+  for (const raw of nonObjects) {
+    const workspace = pinWorkspace(t);
+    writeFileSync(join(workspace, '.roundtable', 'state', 'actions.jsonl'), `${raw}\n`);
+    assert.throws(() => openActions(workspace), TypeError, `expected TypeError for ${raw}`);
+  }
+});
+
+test('parseActionLine rejects malformed row and state records with TypeError', (t) => {
+  const malformed = [
+    JSON.stringify({ type: 'unknown' }),
+    JSON.stringify({ type: 'row', kind: 'merge', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: '', kind: 'merge', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 123, kind: 'merge', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: '', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 42, body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 'merge', at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 'merge', body: null, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 'merge', body: [], at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 'merge', body: 'str', at: 1 }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 'merge', body: {} }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 'merge', body: {}, at: null }),
+    JSON.stringify({ type: 'row', id: 'a1', kind: 'merge', body: {}, at: '1' }),
+    '{"type":"row","id":"a1","kind":"merge","body":{},"at":1e309}',
+    JSON.stringify({ type: 'state', state: 'settled', at: 1 }),
+    JSON.stringify({ type: 'state', id: '', state: 'settled', at: 1 }),
+    JSON.stringify({ type: 'state', id: 99, state: 'settled', at: 1 }),
+    JSON.stringify({ type: 'state', id: 'a1', at: 1 }),
+    JSON.stringify({ type: 'state', id: 'a1', state: '', at: 1 }),
+    JSON.stringify({ type: 'state', id: 'a1', state: 42, at: 1 }),
+    JSON.stringify({ type: 'state', id: 'a1', state: 'settled' }),
+    JSON.stringify({ type: 'state', id: 'a1', state: 'settled', at: null }),
+    JSON.stringify({ type: 'state', id: 'a1', state: 'settled', at: '1' }),
+    '{"type":"state","id":"a1","state":"settled","at":1e309}',
+  ];
+  for (const raw of malformed) {
+    const workspace = pinWorkspace(t);
+    writeFileSync(join(workspace, '.roundtable', 'state', 'actions.jsonl'), `${raw}\n`);
+    assert.throws(() => openActions(workspace), TypeError, `expected TypeError for ${raw}`);
+  }
+});
+
+test('openActions preserves first-write-wins for duplicate row records on reload', (t) => {
+  const workspace = pinWorkspace(t);
+  const first = { type: 'row', id: 'dup:1', kind: 'merge', body: { seq: 1 }, at: 10 };
+  const middle = { type: 'row', id: 'mid:1', kind: 'approve', body: { seq: 'mid' }, at: 15 };
+  const duplicate = { type: 'row', id: 'dup:1', kind: 'revert', body: { seq: 2 }, at: 20 };
+  const s1 = { type: 'state', id: 'dup:1', state: 'pending', at: 25 };
+  const s2 = { type: 'state', id: 'dup:1', state: 'settled', at: 30 };
+  writeFileSync(
+    join(workspace, '.roundtable', 'state', 'actions.jsonl'),
+    `${JSON.stringify(first)}\n${JSON.stringify(middle)}\n${JSON.stringify(duplicate)}\n${JSON.stringify(s1)}\n${JSON.stringify(s2)}\n`,
+  );
+  const actions = openActions(workspace);
+  assert.deepEqual(actions.row('dup:1'), { id: 'dup:1', kind: 'merge', body: { seq: 1 } });
+  assert.deepEqual(actions.rows(), [
+    { id: 'dup:1', kind: 'merge', body: { seq: 1 } },
+    { id: 'mid:1', kind: 'approve', body: { seq: 'mid' } },
+  ]);
+  assert.equal(actions.state('dup:1'), 'settled');
+});
+
+test('openActions append and setState reject invalid arguments without writing to disk', (t) => {
+  const workspace = pinWorkspace(t);
+  const actions = openActions(workspace);
+
+  const badRows = [
+    null,
+    undefined,
+    [],
+    'row',
+    { kind: 'merge', body: {} },
+    { id: '', kind: 'merge', body: {} },
+    { id: 123, kind: 'merge', body: {} },
+    { id: 'a1', body: {} },
+    { id: 'a1', kind: '', body: {} },
+    { id: 'a1', kind: 42, body: {} },
+    { id: 'a1', kind: 'merge' },
+    { id: 'a1', kind: 'merge', body: null },
+    { id: 'a1', kind: 'merge', body: [] },
+    { id: 'a1', kind: 'merge', body: 'str' },
+  ];
+  for (const bad of badRows) {
+    assert.throws(() => actions.append(bad), TypeError);
+  }
+
+  for (const badId of ['', null, undefined, 123, {}]) {
+    assert.throws(() => actions.setState(badId, 'settled'), TypeError);
+  }
+  for (const badState of ['', null, undefined, 123, {}]) {
+    assert.throws(() => actions.setState('a1', badState), TypeError);
+  }
+
+  assert.equal(existsSync(actions.path), false);
+});
