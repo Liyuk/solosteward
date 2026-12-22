@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { IN_REPO_DIR } from './project-paths.ts';
 
@@ -23,19 +23,60 @@ interface SkillManifest {
 const unique = (list: string[]): string[] => [...new Set(list)];
 
 // Directories that do not exist yet, outermost first; uninstall removes them innermost first if they are empty.
-function missingDirs(dir: string): string[] {
+export function missingDirs(dir: string, exists: (path: string) => boolean = existsSync): string[] {
   const out: string[] = [];
-  for (let d = dir; !existsSync(d); d = dirname(d)) out.unshift(d);
+  for (let d = dir; !exists(d); ) {
+    out.unshift(d);
+    const parent = dirname(d);
+    if (parent === d) break;
+    d = parent;
+  }
   return out;
 }
 
-async function readManifest(skillRoot: string): Promise<SkillManifest | null> {
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+export async function readManifest(skillRoot: string): Promise<SkillManifest | null> {
+  const manifestPath = join(skillRoot, MANIFEST_REL);
+  let raw: string;
   try {
-    return JSON.parse(await readFile(join(skillRoot, MANIFEST_REL), 'utf8')) as SkillManifest;
+    raw = await readFile(manifestPath, 'utf8');
   } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: unknown) {
+    throw new Error(`malformed skill install manifest in ${manifestPath}: ${(err as Error).message}`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`malformed skill install manifest in ${manifestPath}: expected JSON object`);
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (!isStringArray(obj.files) || !isStringArray(obj.dirs)) {
+    throw new Error(`malformed skill install manifest in ${manifestPath}: expected string[] files and dirs`);
+  }
+  return {
+    version: typeof obj.version === 'number' ? obj.version : 1,
+    files: obj.files,
+    dirs: obj.dirs,
+  };
+}
+
+function resolveConfinedPath(root: string, entry: string): string {
+  if (!entry || isAbsolute(entry)) {
+    throw new Error(`invalid manifest entry ${JSON.stringify(entry)}: must be a non-empty relative path inside ${root}`);
+  }
+  const target = resolve(root, entry);
+  const rel = relative(root, target);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`manifest entry ${JSON.stringify(entry)} escapes skillRoot ${root}`);
+  }
+  return target;
 }
 
 /**
@@ -86,15 +127,17 @@ export async function installSkill({
 export async function uninstallSkill({ skillRoot }: { skillRoot: string }): Promise<{ written: string[]; removed: string[] }> {
   const manifest = await readManifest(skillRoot);
   if (!manifest) throw new Error(`no roundtable skill install manifest in ${skillRoot}`);
+  const root = resolve(skillRoot);
+  const files = manifest.files.map((file) => resolveConfinedPath(root, file));
+  const dirs = manifest.dirs.map((dir) => resolveConfinedPath(root, dir));
   const removed: string[] = [];
-  for (const file of manifest.files) {
-    const path = join(skillRoot, file);
+  for (const path of files) {
     if (!existsSync(path)) continue;
     await rm(path);
     removed.push(path);
   }
-  for (const dir of [...manifest.dirs].reverse()) {
-    await rmdir(join(skillRoot, dir)).catch((err: unknown) => {
+  for (const dir of [...dirs].reverse()) {
+    await rmdir(dir).catch((err: unknown) => {
       if (!['ENOTEMPTY', 'ENOENT'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
     });
   }
