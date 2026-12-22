@@ -13,6 +13,8 @@ export const DEFAULT_ASK_TIMEOUT = '24h';
 
 export type LaneRoleName = 'implementer' | 'reviewer' | 'fixer' | 'splitter';
 
+export type LaneProfileName = 'standard' | 'deep';
+
 export type RoleConfig = {
   harness: string;
   model: string;
@@ -22,6 +24,17 @@ export type RoleConfig = {
   /** When true, the command adapter passes a JSON schema. Otherwise the contract is in the prompt. */
   jsonSchema?: boolean;
 };
+
+export type LaneProfileConfig = {
+  harness?: string;
+  model?: string;
+  effort?: string;
+  command?: string;
+  jsonSchema?: boolean;
+  roles?: Partial<Record<LaneRoleName, Partial<RoleConfig>>>;
+};
+
+export type LaneProfilesConfig = Partial<Record<LaneProfileName, LaneProfileConfig>>;
 
 export type FallbackChainEntry = RoleConfig;
 
@@ -46,6 +59,7 @@ export type ProjectConfig = {
   sensitivePaths: string[];
   requiredChecks: string[];
   roles: Record<LaneRoleName, RoleConfig> & { supervisor?: RoleConfig };
+  profiles?: LaneProfilesConfig;
   fallbackModel?: string;
   escalationModel?: string;
   fallbackChain?: FallbackChainEntry[];
@@ -320,6 +334,53 @@ function readRole(map: { [key: string]: Yaml } | undefined): RoleConfig {
   return applyHarnessPreset(role);
 }
 
+function readPartialRole(map: { [key: string]: Yaml } | undefined): Partial<RoleConfig> | undefined {
+  if (!map) return undefined;
+  const role: Partial<RoleConfig> = {};
+  const harness = asString(map.harness);
+  if (harness) role.harness = harness;
+  const model = asString(map.model);
+  if (model) role.model = model;
+  const effort = asString(map.effort);
+  if (effort) role.effort = effort;
+  const command = asString(map.command);
+  if (command) role.command = command;
+  if (map.jsonSchema === true) role.jsonSchema = true;
+  if (role.harness && Object.hasOwn(HARNESS_PRESETS, role.harness)) {
+    role.command = role.command || HARNESS_PRESETS[role.harness];
+    role.harness = 'command';
+  }
+  return Object.keys(role).length ? role : undefined;
+}
+
+function readLaneProfile(map: { [key: string]: Yaml } | undefined): LaneProfileConfig | undefined {
+  if (!map) return undefined;
+  const profile: LaneProfileConfig = {};
+  const topLevel = readPartialRole(map);
+  if (topLevel) Object.assign(profile, topLevel);
+  const rolesMap = asMapOrEmpty(map.roles);
+  if (rolesMap) {
+    const roles: Partial<Record<LaneRoleName, Partial<RoleConfig>>> = {};
+    for (const name of ['implementer', 'reviewer', 'fixer', 'splitter'] as const) {
+      const entry = readPartialRole(asMapOrEmpty(rolesMap[name]));
+      if (entry) roles[name] = entry;
+    }
+    if (Object.keys(roles).length) profile.roles = roles;
+  }
+  return Object.keys(profile).length ? profile : undefined;
+}
+
+function readProfiles(value: Yaml | undefined): LaneProfilesConfig | undefined {
+  const map = asMapOrEmpty(value);
+  if (!map) return undefined;
+  const profiles: LaneProfilesConfig = {};
+  for (const name of ['standard', 'deep'] as const) {
+    const entry = readLaneProfile(asMapOrEmpty(map[name]));
+    if (entry) profiles[name] = entry;
+  }
+  return Object.keys(profiles).length ? profiles : undefined;
+}
+
 export function projectConfigFromDocument(value: Yaml): ProjectConfig {
   const root = asMap(value, 'config');
   const config = defaultProjectConfig();
@@ -342,6 +403,8 @@ export function projectConfigFromDocument(value: Yaml): ProjectConfig {
   config.roles.splitter = splitter.harness ? splitter : { ...config.roles.implementer };
   const supervisor = readRole(asMapOrEmpty(roleMap.supervisor));
   if (hasRoleConfig(supervisor)) config.roles.supervisor = supervisor;
+  const profiles = readProfiles(root.profiles);
+  if (profiles) config.profiles = profiles;
   const fallback = asString(root.fallbackModel);
   if (fallback) config.fallbackModel = fallback;
   const escalation = asString(root.escalationModel);
@@ -498,6 +561,36 @@ export function formatProjectConfig(config: ProjectConfig): string {
   }
   if (hasRoleConfig(config.roles.supervisor)) {
     lines.push(...emitRole('supervisor', config.roles.supervisor));
+  }
+  if (config.profiles && (config.profiles.standard || config.profiles.deep)) {
+    lines.push('profiles:');
+    for (const profileName of ['standard', 'deep'] as const) {
+      const profile = config.profiles[profileName];
+      if (!profile) continue;
+      lines.push(`  ${profileName}:`);
+      if (profile.harness) lines.push(`    harness: ${yamlQuote(profile.harness)}`);
+      if (profile.model) lines.push(`    model: ${yamlQuote(profile.model)}`);
+      if (profile.effort) lines.push(`    effort: ${yamlQuote(profile.effort)}`);
+      if (profile.command) lines.push(`    command: ${yamlQuote(profile.command)}`);
+      if (profile.jsonSchema) lines.push('    jsonSchema: true');
+      if (profile.roles) {
+        const roleNames = (['implementer', 'reviewer', 'fixer', 'splitter'] as const).filter(
+          (n) => profile.roles?.[n],
+        );
+        if (roleNames.length) {
+          lines.push('    roles:');
+          for (const roleName of roleNames) {
+            const entry = profile.roles[roleName]!;
+            lines.push(`      ${roleName}:`);
+            if (entry.harness) lines.push(`        harness: ${yamlQuote(entry.harness)}`);
+            if (entry.model) lines.push(`        model: ${yamlQuote(entry.model)}`);
+            if (entry.effort) lines.push(`        effort: ${yamlQuote(entry.effort)}`);
+            if (entry.command) lines.push(`        command: ${yamlQuote(entry.command)}`);
+            if (entry.jsonSchema) lines.push('        jsonSchema: true');
+          }
+        }
+      }
+    }
   }
   lines.push('');
   return lines.join('\n');

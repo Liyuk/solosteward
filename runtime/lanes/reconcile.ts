@@ -1,4 +1,5 @@
 import type { LaneState } from '../registry.ts';
+import { selectLaneProfile } from '../routing.ts';
 import { checksPhase, describeFailedChecks } from './checks.ts';
 import { release } from './claim.ts';
 import { activeLaneBranch, findLanePull, isPullMergeable, laneBranch } from './helpers.ts';
@@ -11,6 +12,11 @@ export async function reconcile(rt: LaneRuntime, lane: LaneState): Promise<void>
     await release(rt.forge, lane);
     return;
   }
+  lane.profile = selectLaneProfile({
+    labels: issue.labels,
+    failedRounds: lane.failedRounds,
+    currentProfile: lane.profile,
+  });
   const pr = await findLanePull(rt.forge, lane.issue);
   const branch = pr?.branch || laneBranch(lane.issue);
   if (pr?.merged) {
@@ -43,6 +49,11 @@ export async function reconcile(rt: LaneRuntime, lane: LaneState): Promise<void>
       }
       lane.fixRound += 1;
       lane.failedRounds = lane.fixRound - 1;
+      lane.profile = selectLaneProfile({
+        labels: issue.labels,
+        failedRounds: lane.failedRounds,
+        currentProfile: lane.profile,
+      });
       lane.stage = 'fix';
       return;
     }
