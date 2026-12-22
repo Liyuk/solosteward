@@ -206,7 +206,10 @@ A **runtime change** is any change to the code, prompts, policy or config that t
 - Why not a plain minimum: one noisy proxy would erase all credit for real progress.
 - The cap at the weakest sub-metric plus one keeps each score honest about its weakest link.
 
-**Overall score:** the minimum of the four dimension scores, because the owner's goal is the conjunction of all four. The veto cap in section 12 can then set it to 0.
+**Overall score:** `min(U, D, Q)` when `Q` has measurable sub-metrics, falling back to `min(U, D)` when `Q` has insufficient history. The veto cap in section 12 can then set it to 0. Unmeasured sub-metrics (`n/m`) are excluded from dimension scores rather than treated as `0`; dimensions with no measurable sub-metrics report `n/m` (`null` in snapshots).
+
+- **Core scored dimensions (`U`, `D`, `Q`):** unattended uptime (`U`), autonomous delivery (`D`), and output quality (`Q`) jointly define `overall`.
+- **Diagnostic dimensions (`L`, `I`, `C`):** self-loop activity/idle time (`L`), self-improvement deployment hygiene (`I`), and token/cost efficiency (`C`) are reported alongside the core scores in `--summary` and `--daily` without letting idle queues or unwired sub-metrics zero out `overall`.
 
 | Dimension | Levels | Mean | Score |
 |---|---|---|---|

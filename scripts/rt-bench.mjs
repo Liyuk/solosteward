@@ -23,7 +23,17 @@ import {
   waitsFromInterventions,
 } from './rt-bench/sources.mjs';
 import { readSchedLog } from './rt-bench/sched-log.mjs';
-import { deriveRepo, emptyGitHub, mergesFromGitHub, readGitHub } from './rt-bench/github.mjs';
+import {
+  dailyFromGitHub,
+  deploysFromGitHub,
+  deriveRepo,
+  emptyGitHub,
+  handPatchesFromGit,
+  mergesFromGitHub,
+  outcomesFromGitHub,
+  readGitCommits,
+  readGitHub,
+} from './rt-bench/github.mjs';
 import { computeU } from './rt-bench/metrics-u.mjs';
 import { computeLI } from './rt-bench/metrics-li.mjs';
 import { computeLSelf } from './rt-bench/metrics-l-self.mjs';
@@ -110,6 +120,18 @@ export async function collect(io, workspace, opts = {}) {
       io.stderr?.(`rt-bench: github reader failed for ${repo}: ${err.message}\n`);
     }
   }
+  let gitCommits = [];
+  if (opts.gitRun || io.gitRun || (io === realIo && repo)) {
+    try {
+      gitCommits = await readGitCommits({ cwd: workspace, run: opts.gitRun ?? io.gitRun });
+    } catch (err) {
+      io.stderr?.(`rt-bench: git reader failed for ${workspace}: ${err.message}\n`);
+    }
+  }
+  const outcomes = outcomesFromGitHub(github, source(outcomeRows));
+  const deploys = deploysFromGitHub(github, gitCommits);
+  const handPatches = handPatchesFromGit(gitCommits, github.asOf);
+  const daily = dailyFromGitHub(github, outcomes);
   const rawInterventions = source(iv);
   const interventions = {
     asOf: rawInterventions.asOf,
@@ -127,10 +149,13 @@ export async function collect(io, workspace, opts = {}) {
     usage: source(usageRows),
     queueSnapshot: source(readJsonRows(queueText ?? '')),
     vetoes: source(vetoRows),
-    outcomes: source(outcomeRows),
+    outcomes,
     decisions: source(decisions),
     github,
     merges: mergesFromGitHub(github),
+    deploys,
+    handPatches,
+    daily,
   };
 }
 
@@ -181,11 +206,13 @@ export function summaryTable(row) {
   for (const [id, name, format, target] of ROWS) {
     const { value, level, measurable, proxy: isProxy } = row.ids[id];
     const shown = measurable ? format(value) : 'n/m';
+    const levelShown = measurable ? level : 'n/m';
     const proxy = id === 'L5' && measurable && isProxy === true ? ' (proxy)' : '';
-    lines.push(`| ${id[0]} | ${id} ${name} | ${shown}${proxy} | ${level} | ${target} |`);
+    lines.push(`| ${id[0]} | ${id} ${name} | ${shown}${proxy} | ${levelShown} | ${target} |`);
   }
   const d = row.dimensions;
-  lines.push(`Scores: U ${d.U} · L ${d.L} · I ${d.I} · D ${d.D} · overall ${d.overall}`);
+  const fmtScore = (v) => (v === null || v === undefined ? 'n/m' : v);
+  lines.push(`Scores: U ${fmtScore(d.U)} · L ${fmtScore(d.L)} · I ${fmtScore(d.I)} · D ${fmtScore(d.D)} · Q ${fmtScore(d.Q)} · C ${fmtScore(d.C)} · overall ${fmtScore(d.overall)}`);
   return lines.join('\n');
 }
 
