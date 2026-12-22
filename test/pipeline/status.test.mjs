@@ -302,7 +302,7 @@ test('roundtable status prints pin sha from releases active file and keeps versi
   });
   assert.equal(code, 0);
   const out = lines.join('');
-  assert.match(out, /^pin: deadbeef1234\nversion: 0\.3\.0\nlastJournal: none\n/);
+  assert.match(out, /^pin: deadbeef1234\nversion: 0\.4\.0\nlastJournal: none\n/);
 });
 
 test('unpaused poll resolves stale usage_pause rows under older window keys idempotently', async (t) => {
