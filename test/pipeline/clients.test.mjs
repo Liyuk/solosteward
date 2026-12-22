@@ -743,3 +743,43 @@ process.exit(1);
   assert.ok(limitIdx >= 0, `expected --limit in ${JSON.stringify(calls[0])}`);
   assert.equal(calls[0][limitIdx + 1], '200');
 });
+
+test('ensureWorktree fetches origin base before creating a new branch from origin/<base>', async (t) => {
+  const { workspace, bare, gitLog, parentEnv, root } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  const staleHead = execFileSync(GIT, ['-C', workspace, 'rev-parse', 'refs/remotes/origin/main'], { encoding: 'utf8' }).trim();
+
+  // Advance origin/main from a separate clone so workspace's origin/main ref is stale.
+  const other = join(root, 'other');
+  git(['clone', '-q', bare, other], root);
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', other, 'commit', '-q', '--allow-empty', '-m', 'remote advance'], other);
+  git(['-C', other, 'push', '-q', 'origin', 'main'], other);
+  const currentRemoteHead = execFileSync(GIT, ['-C', other, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.notEqual(staleHead, currentRemoteHead);
+
+  const gitClient = await createGitClient({ workspace, env: parentEnv });
+  const wt = await gitClient.ensureWorktree(1390, 'ss/1390');
+  const wtHead = execFileSync(GIT, ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.equal(wtHead, currentRemoteHead);
+
+  const logs = readLog(gitLog);
+  const fetchIdx = logs.findIndex((args) => args[0] === 'fetch' && args[1] === 'origin' && args[2] === 'main');
+  const addIdx = logs.findIndex((args) => args[0] === 'worktree' && args[1] === 'add' && args.includes('ss/1390'));
+  assert.ok(fetchIdx >= 0, 'expected git fetch origin main');
+  assert.ok(addIdx > fetchIdx, 'expected git fetch origin main before git worktree add');
+});
+
+test('resetToDefaultHead rejects default and non-lane branches via assertLanePush before resetting or pushing', async (t) => {
+  const { workspace, gitLog, parentEnv } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  git(['branch', 'feature/non-lane', 'main'], workspace);
+  git(['push', '-q', 'origin', 'feature/non-lane'], workspace);
+
+  const gitClient = await createGitClient({ workspace, env: parentEnv });
+  await assert.rejects(() => gitClient.resetToDefaultHead(1391, 'main'), /default branch/);
+  await assert.rejects(() => gitClient.resetToDefaultHead(1392, 'feature/non-lane'), /ss\/<issue> or rt\/<issue>/);
+
+  const logs = readLog(gitLog);
+  assert.equal(logs.some((args) => args.includes('push')), false);
+  assert.equal(logs.some((args) => args.includes('worktree') && args.includes('add')), false);
+  assert.equal(logs.some((args) => args.includes('checkout') && args.includes('-B')), false);
+});
+

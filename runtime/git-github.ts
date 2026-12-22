@@ -100,6 +100,7 @@ export async function createGitClient(opts: GitGitHubOptions) {
       } else if (await branchExists(opts, branch)) {
         await git(['worktree', 'add', '-B', branch, path, branch], opts);
       } else {
+        await git(['fetch', 'origin', base], opts);
         await git(['worktree', 'add', '--no-track', '-b', branch, path, `origin/${base}`], opts);
       }
       return path;
@@ -124,6 +125,7 @@ export async function createGitClient(opts: GitGitHubOptions) {
     async resetToDefaultHead(issue: number, branch: string) {
       const path = join(worktreesRoot, String(issue));
       const base = await defaultBranch(opts);
+      assertLanePush(branch, base);
       if (!(await hasWorktree(opts, path))) {
         await git(['worktree', 'add', '--no-track', '-B', branch, path, `origin/${base}`], opts);
       }
