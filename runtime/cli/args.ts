@@ -79,6 +79,7 @@ export type CliDeps = {
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   home?: string;
+  platform?: NodeJS.Platform;
   stdin?: NodeJS.ReadableStream & { isTTY?: boolean };
   stdout?: NodeJS.WriteStream;
   stderr?: NodeJS.WriteStream;

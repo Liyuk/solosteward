@@ -16,6 +16,8 @@ import {
   type RunContext,
 } from '../pipeline.ts';
 import {
+  collapseHomebrewNodePath,
+  defaultWorkingDirectory,
   LAUNCHD_SUPERVISOR,
   renderGlobalLaunchdPlist,
   renderGlobalSystemdUnit,
@@ -176,7 +178,8 @@ export async function handleLaunchdPlist(ctx: CliContext): Promise<number> {
     stdout.write(renderGlobalLaunchdPlist({
       releasesRoot: resolve(parsed.values.releases ?? defaultReleasesRoot(home, env)),
       logDir: resolve(logDir),
-      nodePath: process.execPath,
+      nodePath: collapseHomebrewNodePath(process.execPath),
+      workingDirectory: defaultWorkingDirectory(home, env),
     }));
     return 0;
   }
