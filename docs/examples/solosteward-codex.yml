@@ -12,6 +12,11 @@ sensitivePaths:
   - credentials.json
 requiredChecks: []
 pinAfterMerge: false
+# Optional budget circuit-breaker overrides (defaults: 12/lane, 200/day, 10M tokens/day)
+# maxLaneInvocations: 12
+# maxLaneTokens: 500000
+# maxDailyInvocations: 300
+# maxDailyTokens: 20000000
 roles:
   implementer:
     harness: codex

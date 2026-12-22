@@ -7,6 +7,8 @@ requiredChecks:
   - check (ubuntu-latest)
 pinAfterMerge: true
 implementTimeoutSec: 1800
+maxDailyInvocations: 300
+maxDailyTokens: 20000000
 fallbackModel: radius/gemini-helium
 escalationModel: google-ai-ultra/gemini-4-neon
 roles:
