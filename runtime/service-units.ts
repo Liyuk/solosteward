@@ -20,6 +20,34 @@ export type LaunchdPlistInput = { workspace: string; releasesRoot: string; nodeP
 
 export type GlobalServiceUnitInput = { releasesRoot: string; logDir: string; nodePath?: string };
 
+const INVALID_XML_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
+
+function assertNonEmptyPath(name: string, value: string): void {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`${name} must not be empty`);
+  }
+}
+
+function assertValidSystemdPath(name: string, value: string): void {
+  assertNonEmptyPath(name, value);
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error(`${name} must not contain CR, LF, or NUL characters`);
+  }
+}
+
+function escapeSystemdSpecifiers(value: string): string {
+  return value.replaceAll('%', '%%');
+}
+
+function escapeSystemdDoubleQuoted(value: string): string {
+  return escapeSystemdSpecifiers(value.replace(/["\\]/g, '\\$&'));
+}
+
+function quoteSystemdArg(value: string): string {
+  const escaped = escapeSystemdSpecifiers(value);
+  return /[\s"'\\]/.test(value) ? `"${escapeSystemdDoubleQuoted(value)}"` : escaped;
+}
+
 function assertNoUnresolvedPlaceholders(content: string): void {
   const executable = content
     .split('\n')
@@ -33,6 +61,9 @@ function defaultServicePath(nodePath: string): string {
 }
 
 function escapeXml(value: string): string {
+  if (INVALID_XML_CONTROL_RE.test(value)) {
+    throw new Error('launchd plist value must not contain invalid XML 1.0 control characters');
+  }
   return value.replace(/[<>&]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
@@ -70,6 +101,8 @@ function renderLaunchdPlistXml(options: {
 
 /** Render a workspace systemd unit from a template and verify no unresolved placeholders remain. */
 export function renderSystemdUnit(input: UnitInput, template = ''): string {
+  assertValidSystemdPath('workspace', input.workspace);
+  assertValidSystemdPath('entry', input.entry);
   const body = template || '';
   const content = body
     .replaceAll('<workspace>', input.workspace)
@@ -102,10 +135,12 @@ export async function loadRollbackUnitTemplate(): Promise<string> {
 /** Render the global machine supervisor systemd --user unit. */
 export function renderGlobalSystemdUnit(input: GlobalServiceUnitInput): string {
   const nodePath = input.nodePath ?? process.execPath;
+  assertValidSystemdPath('releasesRoot', input.releasesRoot);
+  assertValidSystemdPath('logDir', input.logDir);
+  assertValidSystemdPath('nodePath', nodePath);
   const entry = unitEntryPath(input.releasesRoot);
   const pathValue = defaultServicePath(nodePath);
-  const quoteArg = (value: string) => (/\s/.test(value) ? `"${value.replace(/["\\]/g, '\\$&')}"` : value);
-  const execStart = `${quoteArg(nodePath)} ${quoteArg(entry)} supervise`;
+  const execStart = `${quoteSystemdArg(nodePath)} ${quoteSystemdArg(entry)} supervise`;
   const content = [
     '[Unit]',
     'Description=SoloSteward supervisor',
@@ -117,11 +152,11 @@ export function renderGlobalSystemdUnit(input: GlobalServiceUnitInput): string {
     'Restart=always',
     'RestartSec=5',
     'KillMode=control-group',
-    `StandardOutput=append:${join(input.logDir, 'supervisor.out.log')}`,
-    `StandardError=append:${join(input.logDir, 'supervisor.err.log')}`,
+    `StandardOutput=append:${escapeSystemdSpecifiers(join(input.logDir, 'supervisor.out.log'))}`,
+    `StandardError=append:${escapeSystemdSpecifiers(join(input.logDir, 'supervisor.err.log'))}`,
     'Environment=SOLOSTEWARD_SUPERVISOR=systemd',
     'Environment=ROUNDTABLE_SUPERVISOR=systemd',
-    `Environment="PATH=${pathValue}"`,
+    `Environment="PATH=${escapeSystemdDoubleQuoted(pathValue)}"`,
     '',
     '[Install]',
     'WantedBy=default.target',
@@ -133,6 +168,9 @@ export function renderGlobalSystemdUnit(input: GlobalServiceUnitInput): string {
 /** Render the global machine supervisor LaunchAgent plist. */
 export function renderGlobalLaunchdPlist(input: GlobalServiceUnitInput): string {
   const nodePath = input.nodePath ?? process.execPath;
+  assertNonEmptyPath('releasesRoot', input.releasesRoot);
+  assertNonEmptyPath('logDir', input.logDir);
+  assertNonEmptyPath('nodePath', nodePath);
   const entry = unitEntryPath(input.releasesRoot);
   return renderLaunchdPlistXml({
     label: LAUNCHD_SUPERVISOR_LABEL,
@@ -147,6 +185,9 @@ export function renderGlobalLaunchdPlist(input: GlobalServiceUnitInput): string 
 /** Render the per-workspace LaunchAgent plist. */
 export function renderLaunchdPlist(input: LaunchdPlistInput): string {
   const nodePath = input.nodePath ?? process.execPath;
+  assertNonEmptyPath('workspace', input.workspace);
+  assertNonEmptyPath('releasesRoot', input.releasesRoot);
+  assertNonEmptyPath('nodePath', nodePath);
   const entry = unitEntryPath(input.releasesRoot);
   const logDir = join(input.workspace, '.solosteward', 'state');
   return renderLaunchdPlistXml({

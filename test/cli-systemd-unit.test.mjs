@@ -9,7 +9,9 @@ import {
   loadRollbackUnitTemplate,
   loadUnitTemplate,
   main,
+  renderGlobalLaunchdPlist,
   renderGlobalSystemdUnit,
+  renderLaunchdPlist,
   renderSystemdUnit,
 } from '../runtime/cli.ts';
 import { CURRENT_LINK, PACKAGE_BIN } from '../runtime/upgrade.ts';
@@ -120,4 +122,65 @@ test('loadUnitTemplate and loadRollbackUnitTemplate prefer solosteward templates
   );
   assert.match(renderedRollback, new RegExp(`^ExecStart=/opt/pins/${CURRENT_LINK}/${PACKAGE_BIN} rollback --workspace /ws$`, 'm'));
   assert.doesNotMatch(executableLines(renderedRollback), /<[a-z-]+>/);
+});
+
+test('renderSystemdUnit rejects empty paths and CR/LF/NUL control characters', async () => {
+  const unitTemplate = await loadUnitTemplate();
+  for (const bad of ['', '   ', '/ws\nExecStart=/bin/evil', '/ws\r', '/ws\0']) {
+    assert.throws(() => renderSystemdUnit({ workspace: bad, entry: '/opt/pins/current/bin/solosteward.ts' }, unitTemplate));
+    assert.throws(() => renderSystemdUnit({ workspace: '/ws', entry: bad }, unitTemplate));
+  }
+});
+
+test('renderGlobalSystemdUnit rejects empty paths and CR/LF/NUL control characters', () => {
+  for (const bad of ['', '   ', '/bad\nDir', '/bad\rDir', '/bad\0Dir']) {
+    assert.throws(() => renderGlobalSystemdUnit({ releasesRoot: bad, logDir: '/var/log/ss', nodePath: '/usr/bin/node' }));
+    assert.throws(() => renderGlobalSystemdUnit({ releasesRoot: '/opt/pins', logDir: bad, nodePath: '/usr/bin/node' }));
+    assert.throws(() => renderGlobalSystemdUnit({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: bad }));
+  }
+});
+
+test('renderGlobalSystemdUnit quotes/escapes ExecStart args, Environment PATH, and % specifiers', () => {
+  const unit = renderGlobalSystemdUnit({
+    releasesRoot: `/opt/my "pins"\\'100%`,
+    logDir: '/var/log/100%logs',
+    nodePath: `/opt/node "bin"\\dir'100%/node`,
+  });
+
+  const expectedNodeArg = `"/opt/node \\"bin\\"\\\\dir'100%%/node"`;
+  const expectedEntryArg = `"/opt/my \\"pins\\"\\\\'100%%/${CURRENT_LINK}/${PACKAGE_BIN}"`;
+  assert.match(
+    unit,
+    new RegExp(`^ExecStart=${expectedNodeArg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} ${expectedEntryArg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} supervise$`, 'm'),
+  );
+  assert.match(unit, /^StandardOutput=append:\/var\/log\/100%%logs\/supervisor\.out\.log$/m);
+  assert.match(unit, /^StandardError=append:\/var\/log\/100%%logs\/supervisor\.err\.log$/m);
+  assert.match(
+    unit,
+    /^Environment="PATH=\/opt\/node \\"bin\\"\\\\dir'100%%:\/usr\/bin:\/bin:\/usr\/sbin:\/sbin"$/m,
+  );
+});
+
+test('renderGlobalSystemdUnit escapes % specifiers in unquoted ExecStart args', () => {
+  const unit = renderGlobalSystemdUnit({
+    releasesRoot: '/opt/100%pins',
+    logDir: '/var/log/ss',
+    nodePath: '/opt/99%node/bin/node',
+  });
+  assert.match(
+    unit,
+    new RegExp(`^ExecStart=/opt/99%%node/bin/node /opt/100%%pins/${CURRENT_LINK}/${PACKAGE_BIN} supervise$`, 'm'),
+  );
+});
+
+test('renderGlobalLaunchdPlist and renderLaunchdPlist reject empty paths and invalid XML 1.0 control characters', () => {
+  for (const bad of ['', '   ', '/bad\u0000', '/bad\u0008', '/bad\u000b', '/bad\u000c', '/bad\u000e', '/bad\u001f']) {
+    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: bad, logDir: '/var/log/ss', nodePath: '/usr/bin/node' }));
+    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: bad, nodePath: '/usr/bin/node' }));
+    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: bad }));
+
+    assert.throws(() => renderLaunchdPlist({ workspace: bad, releasesRoot: '/opt/pins', nodePath: '/usr/bin/node' }));
+    assert.throws(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: bad, nodePath: '/usr/bin/node' }));
+    assert.throws(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: '/opt/pins', nodePath: bad }));
+  }
 });
