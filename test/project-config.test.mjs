@@ -412,7 +412,7 @@ test('formatProjectConfig -> parseConfigDocument -> projectConfigFromDocument ro
 test('parseConfigDocument strips inline comments only outside quotes and decodes JSON escapes with slice fallback', () => {
   const doc = parseConfigDocument(`
 checkCommand: "echo \\"a # b\\" && echo \\\\" # trailing comment
-fallbackModel: 'single # kept' # outside single quotes
+fallbackModel: 'it''s # kept' # outside single quotes
 escalationModel: unquoted # strip this
 askTimeout: "invalid \\x escape" # fallback to slice
 sensitivePaths: []
@@ -420,11 +420,56 @@ requiredChecks:
   - "ci # check" # item comment
 `);
   assert.equal(doc.checkCommand, 'echo "a # b" && echo \\');
-  assert.equal(doc.fallbackModel, 'single # kept');
+  assert.equal(doc.fallbackModel, "it's # kept");
   assert.equal(doc.escalationModel, 'unquoted');
   assert.equal(doc.askTimeout, 'invalid \\x escape');
   assert.deepEqual(doc.sensitivePaths, []);
   assert.deepEqual(doc.requiredChecks, ['ci # check']);
+
+  const singleQuoteTokens = parseConfigDocument('fallbackModel: "\nescalationModel: \'\n');
+  assert.equal(singleQuoteTokens.fallbackModel, '"');
+  assert.equal(singleQuoteTokens.escalationModel, "'");
+});
+
+test('parseConfigDocument parses 4-space and 1-space indented YAML blocks without dropping sibling keys', () => {
+  const doc4 = parseConfigDocument(`
+checkCommand: npm test
+requiredChecks:
+    - lint
+    - test
+roles:
+    implementer:
+        harness: claude
+        model: claude-sonnet-4-6
+    reviewer:
+        harness: codex
+        model: gpt-5.3-codex
+lanes: 4
+`);
+  assert.deepEqual(doc4.requiredChecks, ['lint', 'test']);
+  assert.equal(doc4.lanes, 4);
+  const cfg4 = projectConfigFromDocument(doc4);
+  assert.deepEqual(cfg4.requiredChecks, ['lint', 'test']);
+  assert.equal(cfg4.lanes, 4);
+  assert.equal(cfg4.roles.implementer.harness, 'command');
+  assert.equal(cfg4.roles.implementer.model, 'claude-sonnet-4-6');
+  assert.equal(cfg4.roles.reviewer.harness, 'command');
+  assert.equal(cfg4.roles.reviewer.model, 'gpt-5.3-codex');
+
+  const doc1 = parseConfigDocument(`
+roles:
+ implementer:
+  harness: pi
+  model: m-1
+emptySection:
+pinAfterMerge: true
+`);
+  assert.deepEqual(doc1.emptySection, {});
+  assert.equal(doc1.pinAfterMerge, true);
+  const cfg1 = projectConfigFromDocument(doc1);
+  assert.equal(cfg1.roles.implementer.harness, 'command');
+  assert.equal(cfg1.roles.implementer.model, 'm-1');
+  assert.equal(cfg1.pinAfterMerge, true);
 });
 
 test('applyHarnessPreset ignores Object.prototype keys via Object.hasOwn()', () => {

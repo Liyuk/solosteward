@@ -156,7 +156,7 @@ function parseScalar(scalar: string): Yaml {
     }
   }
   if (scalar.length >= 2 && scalar.startsWith("'") && scalar.endsWith("'")) {
-    return scalar.slice(1, -1);
+    return scalar.slice(1, -1).replace(/''/g, "'");
   }
   if (scalar === '[]') return [];
   if (scalar === 'true') return true;
@@ -187,9 +187,13 @@ function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value:
     const rest = line.slice(colon + 1).trim();
     cursor += 1;
     if (!rest) {
-      const nested = parseYamlAt(lines, cursor, indent + 2);
-      map[key] = nested.value;
-      cursor = nested.next;
+      if (cursor < lines.length && lines[cursor].indent > indent) {
+        const nested = parseYamlAt(lines, cursor, lines[cursor].indent);
+        map[key] = nested.value;
+        cursor = nested.next;
+      } else {
+        map[key] = {};
+      }
     } else {
       map[key] = parseScalar(rest);
     }
