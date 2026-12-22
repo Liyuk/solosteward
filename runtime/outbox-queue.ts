@@ -111,17 +111,40 @@ function cloneEntry(entry: OutboxEntry): OutboxEntry {
   };
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function parseJournalLine(slice: Buffer): JournalLine {
-  const line = JSON.parse(slice.toString('utf8')) as JournalLine;
-  if (
-    line.type !== 'enqueue' &&
-    line.type !== 'delivered' &&
-    line.type !== 'retry' &&
-    line.type !== 'dead_letter'
-  ) {
-    throw new TypeError(`unknown outbox record type: ${(line as { type?: string }).type}`);
+  const parsed: unknown = JSON.parse(slice.toString('utf8'));
+  if (!isPlainObject(parsed)) {
+    throw new TypeError('outbox journal line must be a plain object');
   }
-  return line;
+  const type = parsed.type;
+  if (type === 'enqueue') {
+    if (!isPlainObject(parsed.entry)) {
+      throw new TypeError('outbox enqueue record entry must be a plain object');
+    }
+    if (typeof parsed.entry.id !== 'string' || parsed.entry.id.length === 0) {
+      throw new TypeError('outbox enqueue record entry.id must be a non-empty string');
+    }
+    return parsed as JournalLine;
+  }
+  if (type === 'delivered' || type === 'retry' || type === 'dead_letter') {
+    if (typeof parsed.id !== 'string' || parsed.id.length === 0) {
+      throw new TypeError(`outbox ${type} record id must be a non-empty string`);
+    }
+    return parsed as JournalLine;
+  }
+  throw new TypeError(`unknown outbox record type: ${String(type)}`);
+}
+
+function lookupAdapter(
+  adapters: Record<string, OutboxAdapter | undefined> | undefined,
+  channel: string,
+): OutboxAdapter | undefined {
+  if (!adapters || !Object.hasOwn(adapters, channel)) return undefined;
+  return adapters[channel];
 }
 
 function validateEnqueueInput(input: EnqueueOutboxInput): void {
@@ -344,7 +367,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
           result.skipped.push(entry.id);
           continue;
         }
-        const adapter = adapters?.[entry.channel];
+        const adapter = lookupAdapter(adapters, entry.channel);
         if (!adapter) {
           result.skipped.push(entry.id);
           continue;
@@ -361,7 +384,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
       // Process channels concurrently so one failing or slow channel never blocks others.
       await Promise.allSettled(
         [...byChannel.entries()].map(async ([channel, queue]) => {
-          const adapter = adapters[channel];
+          const adapter = lookupAdapter(adapters, channel);
           if (!adapter) {
             for (const entry of queue) inFlight.delete(entry.id);
             return;
