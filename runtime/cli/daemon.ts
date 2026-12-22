@@ -35,7 +35,7 @@ import {
   type UpgradeForge,
   type UpgradeHooks,
 } from '../upgrade.ts';
-import { readEnvString, resolveWorkspace, type CliContext, type CliDeps } from './args.ts';
+import { readEnvString, resolveSupervisorFlag, resolveWorkspace, type CliContext, type CliDeps } from './args.ts';
 
 export const REFUSED_MARKER = 'refused';
 
@@ -351,4 +351,29 @@ export async function handleRun(ctx: CliContext): Promise<number> {
     if (deps.runOnce) return 0;
     await delay(runCtx.settings.limits.pollMs);
   }
+}
+
+export async function handleMcp(ctx: CliContext): Promise<number> {
+  const { cmd, parsed, workspaceFlag, home, cwd, env, stdin, stdout, stderr, spawnFn, deps } = ctx;
+  const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
+  if (!supFlag.ok) return supFlag.code;
+  const { runMcpServer } = await import('../mcp-server.ts');
+  return runMcpServer({
+    home,
+    cwd,
+    env,
+    stdin,
+    stdout,
+    stderr,
+    spawnFn,
+    supervisor: supFlag.supervisor,
+    workspaceFlag,
+    now: deps.now,
+    abortSignal: deps.abortSignal,
+    openForge: deps.openForge,
+    supervisorBinding: deps.supervisorBinding,
+    supervisorAdapter: deps.supervisorAdapter,
+    outbox: deps.outbox,
+    fetch: deps.fetch,
+  });
 }

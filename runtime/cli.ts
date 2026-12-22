@@ -14,6 +14,7 @@ import { handleChat } from './cli/chat.ts';
 import {
   handleDoctor,
   handleLaunchdPlist,
+  handleMcp,
   handleRollback,
   handleRun,
   handleSystemdUnit,
@@ -68,6 +69,7 @@ const COMMAND_HANDLERS: Record<string, (ctx: CliContext) => Promise<number>> = {
   rollback: handleRollback,
   run: handleRun,
   status: handleStatus,
+  mcp: handleMcp,
 };
 
 export async function main(argv: string[], deps: CliDeps = {}): Promise<number> {
