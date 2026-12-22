@@ -16,9 +16,7 @@ export const TCC_DIAGNOSTIC_COMMAND = 'log show --predicate \'subsystem == "com.
 const HOMEBREW_CELLAR_NODE_RE = /^(\/opt\/homebrew|\/usr\/local)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/;
 
 const UNIT_TEMPLATE_URL = new URL('../deploy/systemd/user/solosteward.service', import.meta.url);
-const LEGACY_UNIT_TEMPLATE_URL = new URL('../deploy/systemd/user/roundtable.service', import.meta.url);
 const ROLLBACK_UNIT_TEMPLATE_URL = new URL('../deploy/systemd/user/solosteward-rollback.service', import.meta.url);
-const LEGACY_ROLLBACK_UNIT_TEMPLATE_URL = new URL('../deploy/systemd/user/roundtable-rollback.service', import.meta.url);
 
 export type UnitInput = { workspace: string; entry: string };
 
@@ -122,25 +120,14 @@ export function renderSystemdUnit(input: UnitInput, template = ''): string {
   return content;
 }
 
-async function readTemplateWithFallback(primary: URL, fallback: URL): Promise<string> {
-  try {
-    return await readFile(fileURLToPath(primary), 'utf8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      return readFile(fileURLToPath(fallback), 'utf8');
-    }
-    throw err;
-  }
-}
-
 /** Load the shipped systemd user unit template. */
 export async function loadUnitTemplate(): Promise<string> {
-  return readTemplateWithFallback(UNIT_TEMPLATE_URL, LEGACY_UNIT_TEMPLATE_URL);
+  return readFile(fileURLToPath(UNIT_TEMPLATE_URL), 'utf8');
 }
 
 /** Load the shipped systemd rollback unit template. */
 export async function loadRollbackUnitTemplate(): Promise<string> {
-  return readTemplateWithFallback(ROLLBACK_UNIT_TEMPLATE_URL, LEGACY_ROLLBACK_UNIT_TEMPLATE_URL);
+  return readFile(fileURLToPath(ROLLBACK_UNIT_TEMPLATE_URL), 'utf8');
 }
 
 /** Render the global machine supervisor systemd --user unit. */

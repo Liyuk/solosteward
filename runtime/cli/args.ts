@@ -34,7 +34,7 @@ export const V2_COMMANDS = new Set([
 
 export const USAGE = `usage: solosteward <command> [--workspace <path>]
   init [--workspace <path>] [--e2e-command <cmd>] [--required-check <name>]...
-                                  write .roundtable/settings.json and an empty state directory
+                                  write .solosteward/settings.json and an empty state directory
   add <repo-path-or-owner/repo> [--supervisor <name>]
                                   register a project and migrate settings once
   install --sha <sha> --repo <checkout> [--releases <dir>]

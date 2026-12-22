@@ -55,7 +55,6 @@ export const DEFAULT_SETTINGS: Settings = {
       'runtime/completion.ts',
       'runtime/outbox.ts',
       'bin/solosteward.ts',
-      'bin/roundtable.ts',
       '.github/workflows/',
       'scripts/rt-bench.mjs',
       'scripts/rt-bench/',

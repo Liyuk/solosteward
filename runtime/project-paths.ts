@@ -43,8 +43,8 @@ export function configRoot(env: NodeJS.ProcessEnv = process.env, home: string = 
 
 export function stateBase(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   if (env.RTW_STATE_DIR) return resolve(env.RTW_STATE_DIR);
-  if (env.XDG_STATE_HOME) return join(resolve(env.XDG_STATE_HOME), 'roundtable');
-  return resolve(home, '.local', 'state', 'roundtable');
+  if (env.XDG_STATE_HOME) return join(resolve(env.XDG_STATE_HOME), 'solosteward');
+  return resolve(home, '.local', 'state', 'solosteward');
 }
 
 /** Derived project id: slug of the main checkout name plus a hash of the git common dir (see the issue). */

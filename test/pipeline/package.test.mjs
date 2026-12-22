@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-const BIN = join(root, pkg.bin.roundtable);
+const BIN = join(root, pkg.bin.solosteward);
 
 const COMPILER_NAMES = ['tsc', 'tsx', 'ts-node', 'esbuild', 'swc'];
 
@@ -81,7 +81,7 @@ test('node runs the bin without starting a compiler process', (t) => {
   });
   execFileSync('tar', ['xzf', tarball, '-C', installRoot]);
   const packedRoot = join(installRoot, 'package');
-  for (const binRel of [pkg.bin.roundtable, pkg.bin.solosteward, pkg.bin.steward]) {
+  for (const binRel of [pkg.bin.solosteward, pkg.bin.steward]) {
     const packedBin = join(packedRoot, binRel);
     const packed = spawnSync(process.execPath, [packedBin], { encoding: 'utf8', env, cwd: packedRoot });
     assert.equal(packed.status, 2, packed.stderr);

@@ -446,10 +446,7 @@ export function configCandidates(checkout: string): string[] {
 }
 
 export function globalConfigCandidates(home: string): string[] {
-  return [
-    ...GLOBAL_CONFIG_FILES.map((name) => join(home, '.solosteward', name)),
-    ...GLOBAL_CONFIG_FILES.map((name) => join(home, '.roundtable', name)),
-  ];
+  return GLOBAL_CONFIG_FILES.map((name) => join(home, '.solosteward', name));
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -504,7 +501,7 @@ export function resolveSupervisorRole(
 
 export async function loadProjectConfig(checkout: string): Promise<ProjectConfig> {
   const path = await findConfigPath(checkout);
-  if (!path) throw new Error('missing .solosteward.yml (or .roundtable.yml)');
+  if (!path) throw new Error('missing .solosteward.yml');
   const text = await readFile(path, 'utf8');
   return projectConfigFromDocument(parseConfigDocument(text));
 }
