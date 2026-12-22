@@ -41,8 +41,8 @@ export type BudgetLimits = {
 const FALLBACK_BUDGET_LIMITS: BudgetLimits = {
   maxLaneInvocations: 12,
   maxLaneTokens: 500_000,
-  maxDailyInvocations: 100,
-  maxDailyTokens: 5_000_000,
+  maxDailyInvocations: 200,
+  maxDailyTokens: 10_000_000,
 };
 
 function positiveIntOr(value: unknown, fallback: number): number {
