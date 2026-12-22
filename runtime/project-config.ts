@@ -55,6 +55,10 @@ export type ProjectConfig = {
   cycleMs: number;
   maxFixRounds: number;
   askTimeout: string;
+  maxLaneInvocations?: number;
+  maxLaneTokens?: number;
+  maxDailyInvocations?: number;
+  maxDailyTokens?: number;
 };
 
 export type GlobalConfig = {
@@ -359,6 +363,13 @@ export function projectConfigFromDocument(value: Yaml): ProjectConfig {
   }
   const askTimeout = asString(root.askTimeout);
   if (askTimeout) config.askTimeout = askTimeout;
+  const limitsMap = asMapOrEmpty(root.limits);
+  for (const key of ['maxLaneInvocations', 'maxLaneTokens', 'maxDailyInvocations', 'maxDailyTokens'] as const) {
+    const raw = root[key] ?? limitsMap?.[key];
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) {
+      config[key] = Math.floor(raw);
+    }
+  }
   return config;
 }
 
@@ -465,9 +476,9 @@ export function formatProjectConfig(config: ProjectConfig): string {
       : ['requiredChecks: []']),
     `pinAfterMerge: ${config.pinAfterMerge ? 'true' : 'false'}`,
   ];
-  for (const key of ['implementTimeoutSec', 'fixTimeoutSec', 'reviewTimeoutSec'] as const) {
+  for (const key of ['implementTimeoutSec', 'fixTimeoutSec', 'reviewTimeoutSec', 'maxLaneInvocations', 'maxLaneTokens', 'maxDailyInvocations', 'maxDailyTokens'] as const) {
     const val = config[key];
-    if (typeof val === 'number' && Number.isFinite(val) && val > 0) lines.push(`${key}: ${val}`);
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) lines.push(`${key}: ${Math.floor(val)}`);
   }
   if (config.fallbackModel) lines.push(`fallbackModel: ${yamlQuote(config.fallbackModel)}`);
   if (config.escalationModel) lines.push(`escalationModel: ${yamlQuote(config.escalationModel)}`);

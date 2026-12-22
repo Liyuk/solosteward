@@ -1,8 +1,18 @@
 import { assertLanePush } from '../git-github.ts';
 import type { HarnessOutcome } from '../harness.ts';
 import { diffHasSecret, oneLine, redactDiff } from '../redact.ts';
-import { appendOutcomeEvent, appendVetoEvent, type LaneState } from '../registry.ts';
-import { boundReviewDiff, checksPhase, describeFailedChecks, isUnassignedCancelled, matchesRequiredCheck, MAX_CI_RERUNS, summarizeDiffStat } from './checks.ts';
+import { appendOutcomeEvent, appendProjectLog, appendVetoEvent, type LaneState } from '../registry.ts';
+import {
+  boundReviewDiff,
+  checksPhase,
+  describeFailedChecks,
+  detectWorktreeMutation,
+  isUnassignedCancelled,
+  matchesRequiredCheck,
+  MAX_CI_RERUNS,
+  snapshotWorktreeStatus,
+  summarizeDiffStat,
+} from './checks.ts';
 import { release } from './claim.ts';
 import { activeLaneBranch, failureCause, findLanePull, isTestPath, laneBranch, listedPaths, promptFor, pullRequestBody, remember, runLaneHarness } from './helpers.ts';
 import { blockOrRecover, needIssue, worktreeFor } from './reconcile.ts';
@@ -191,8 +201,9 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   ].join(' ');
   const reviewPrompt = promptFor('reviewer', issue, `${facts}\n\n${reviewInstruction}\n\n${diff}`);
 
-  const runReviewer = async () => {
+  const runReviewer = async (): Promise<{ outcome: HarnessOutcome; mutated: boolean }> => {
     const headBefore = await rt.safeHead(worktree, lane.head);
+    const statusBefore = await snapshotWorktreeStatus(rt.git, worktree);
     const started = rt.nowMs();
     const { outcome, model } = await runLaneHarness(rt, lane, 'review', 'reviewer', {
       role: 'reviewer',
@@ -204,6 +215,12 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       timeoutSec,
     });
     const durationMs = Math.max(0, rt.nowMs() - started);
+    const headAfter = await rt.safeHead(worktree, headBefore);
+    const statusAfter = await snapshotWorktreeStatus(rt.git, worktree);
+    const mutation = detectWorktreeMutation(
+      { head: headBefore, status: statusBefore },
+      { head: headAfter, status: statusAfter },
+    );
     await remember(lane, 'review', outcome);
     await rt.recordReceipt(lane, {
       stage: 'review',
@@ -213,11 +230,44 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       durationMs,
       tokens: outcome.tokens,
       headBefore,
-      headAfter: headBefore,
+      headAfter,
       checkExit: null,
-      excerpt: outcome.result.evidence.join('\n'),
+      excerpt: mutation.mutated
+        ? `reviewer read-only violation: ${mutation.summary}`
+        : outcome.result.evidence.join('\n'),
     });
-    return outcome;
+    if (mutation.mutated) {
+      if (rt.git.restoreClean) {
+        try {
+          await rt.git.restoreClean(worktree, headBefore);
+        } catch (err) {
+          rt.log(`lane ${lane.id} reviewer mutation cleanup failed: ${oneLine(err instanceof Error ? err.message : String(err))}`);
+        }
+      }
+      const reason = oneLine(`reviewer read-only violation: ${mutation.summary}`);
+      rt.log(`lane ${lane.id} ${reason}`);
+      if (rt.deps.home && rt.deps.slug) {
+        try {
+          await appendProjectLog(rt.deps.home, rt.deps.slug, `lane ${lane.id} issue #${issue.number}: ${reason}`);
+        } catch {
+          // Best-effort journal logging.
+        }
+        try {
+          await appendVetoEvent(rt.deps.home, rt.deps.slug, {
+            at: new Date(rt.nowMs()).toISOString(),
+            kind: 'scope-violation',
+            ref: lane.pr ? `pr:${lane.pr}` : `issue:${issue.number}`,
+            reason,
+          });
+        } catch {
+          // Best-effort telemetry: never block or fail a lane cycle.
+        }
+      }
+      rt.recordFailure(lane, 'review', 'reviewer-mutation', reason);
+      await rt.blockLane(lane, reason, 'decision');
+      return { outcome, mutated: true };
+    }
+    return { outcome, mutated: false };
   };
   const hasEvidence = (outcome: HarnessOutcome): boolean =>
     outcome.result.evidence.some((line) => line.trim().length > 0);
@@ -227,9 +277,13 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
     outcome.result.status === 'ok' && outcome.result.verdict === 'pass' && !hasEvidence(outcome);
   const isSelfReview = (outcome: HarnessOutcome): boolean =>
     Boolean(lane.writerRunId && outcome.result.runId === lane.writerRunId);
-  let outcome = await runReviewer();
+  let run = await runReviewer();
+  if (run.mutated) return 'stop';
+  let outcome = run.outcome;
   if (isEmptyReject(outcome) || isEmptyPass(outcome) || isSelfReview(outcome)) {
-    outcome = await runReviewer();
+    run = await runReviewer();
+    if (run.mutated) return 'stop';
+    outcome = run.outcome;
   }
   if (outcome.result.status !== 'ok' || outcome.result.verdict === 'block') {
     const reason = outcome.result.verdict === 'block'

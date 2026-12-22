@@ -1,5 +1,18 @@
 import { clipRedacted, oneLine } from '../redact.ts';
-import type { CheckCard, LaneForge } from './types.ts';
+import { detectWorktreeMutation } from '../safety.ts';
+import type { CheckCard, LaneForge, LaneGit } from './types.ts';
+
+export { detectWorktreeMutation };
+
+export async function snapshotWorktreeStatus(git: LaneGit, worktree: string): Promise<string[]> {
+  if (git.porcelainStatus) {
+    return git.porcelainStatus(worktree);
+  }
+  if (git.status) {
+    return (await git.status(worktree)).dirty;
+  }
+  return [];
+}
 
 export const MAX_CI_RERUNS = 3;
 
