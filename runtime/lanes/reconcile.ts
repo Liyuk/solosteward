@@ -70,10 +70,10 @@ export async function tryRecoverGreenPull(rt: LaneRuntime, lane: LaneState): Pro
     return 'stop';
   }
   if (!pr.headSha) return null;
-  lane.pr = pr.number;
-  lane.head = pr.headSha;
   const phase = checksPhase(await rt.forge.checks(pr.headSha), rt.config.requiredChecks);
   if (phase !== 'green' || !isPullMergeable(pr)) return null;
+  lane.pr = pr.number;
+  lane.head = pr.headSha;
   if (lane.reviewedHead === pr.headSha) {
     lane.stage = 'merge';
     delete lane.lastFailure;
