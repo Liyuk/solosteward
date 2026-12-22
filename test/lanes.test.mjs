@@ -15,6 +15,7 @@ import {
 } from '../runtime/lanes.ts';
 import { adoptOrphans, applyQuota, block, claimFree, release } from '../runtime/lanes/claim.ts';
 import { reconcile } from '../runtime/lanes/reconcile.ts';
+import { merge, openPr } from '../runtime/lanes/stages-pr.ts';
 import { defaultProjectConfig } from '../runtime/project-config.ts';
 import { emptyState } from '../runtime/registry.ts';
 
@@ -885,4 +886,141 @@ test('applyQuota() clears cache and re-probes within 5 minutes after adapter.usa
     fiveHourReset: null,
     weeklyReset: null,
   });
+});
+
+test('openPr() preserves pushed worktree head SHA over stale pr.headSha and falls back only when lane.head is empty', async () => {
+  const issue = {
+    number: 1377,
+    title: 'Keep pushed head SHA',
+    body: 'Files: runtime/lanes/stages-pr.ts\n',
+    labels: ['ss:go', 'ss:wip'],
+    state: 'open',
+  };
+  const pr = {
+    number: 1378,
+    branch: 'ss/1377',
+    headSha: 'sha-stale-api',
+    merged: false,
+    body: 'Closes #1377\n',
+  };
+
+  let gitHead = 'sha-pushed-new';
+  const makeRt = () => ({
+    deps: {},
+    config: makeConfig(),
+    forge: {
+      async listIssues() { return [issue]; },
+      async findPull(branch) { return branch === 'ss/1377' ? pr : null; },
+      async defaultBranch() { return 'main'; },
+      async openPull() { throw new Error('unexpected openPull'); },
+    },
+    git: {
+      async ensureWorktree() { return '/tmp/wt-1377'; },
+      async diff() { return 'diff --git a/runtime/lanes/stages-pr.ts b/runtime/lanes/stages-pr.ts\n+ok\n'; },
+      async pushLane() {},
+      async head() { return gitHead; },
+    },
+  });
+
+  // Case 1: pushed head is non-empty -> must not be overwritten by stale pr.headSha
+  const lane1 = {
+    ...emptyState(1).lanes[0],
+    issue: 1377,
+    title: issue.title,
+    stage: 'pr',
+    pr: 1378,
+    head: 'sha-old',
+  };
+  const step1 = await openPr(makeRt(), lane1);
+  assert.equal(step1, 'continue');
+  assert.equal(lane1.stage, 'ci-wait');
+  assert.equal(lane1.pr, 1378);
+  assert.equal(lane1.head, 'sha-pushed-new');
+
+  // Case 2: git.head() returns empty string -> falls back to pr.headSha
+  gitHead = '';
+  const lane2 = {
+    ...emptyState(1).lanes[0],
+    issue: 1377,
+    title: issue.title,
+    stage: 'pr',
+    pr: 1378,
+    head: null,
+  };
+  const step2 = await openPr(makeRt(), lane2);
+  assert.equal(step2, 'continue');
+  assert.equal(lane2.stage, 'ci-wait');
+  assert.equal(lane2.head, 'sha-stale-api');
+});
+
+test('merge() logs error and still releases lane when defaultHead() throws after forge.merge() succeeds', async () => {
+  const config = makeConfig();
+  config.pinAfterMerge = true;
+  const state = emptyState(1);
+  const issue = {
+    number: 1377,
+    title: 'Release lane on defaultHead failure',
+    body: 'Files: runtime/lanes/stages-pr.ts\n',
+    labels: ['ss:go', 'ss:wip'],
+    state: 'open',
+  };
+  const pr = {
+    number: 1378,
+    branch: 'ss/1377',
+    headSha: 'sha-pushed',
+    merged: false,
+    body: 'Closes #1377\n',
+  };
+  const lane = state.lanes[0];
+  lane.issue = 1377;
+  lane.title = issue.title;
+  lane.stage = 'merge';
+  lane.pr = 1378;
+  lane.head = 'sha-pushed';
+  lane.reviewedHead = 'sha-pushed';
+
+  const logs = [];
+  const removedLabels = [];
+  let mergeCalled = 0;
+
+  const rt = {
+    deps: {},
+    config,
+    state,
+    log(line) { logs.push(line); },
+    forge: {
+      async listIssues() { return [issue]; },
+      async findPull(branch) { return branch === 'ss/1377' ? pr : null; },
+      async defaultBranch() { return 'main'; },
+      async merge(num) {
+        mergeCalled += 1;
+        if (num === 1378) pr.merged = true;
+      },
+      async defaultHead() { throw new Error('github 502 bad gateway'); },
+      async removeLabels(_issue, labels) {
+        removedLabels.push(...labels);
+        issue.labels = issue.labels.filter((l) => !labels.includes(l));
+      },
+      async addLabels() {},
+    },
+    git: {
+      async ensureWorktree() { return '/tmp/wt-1377'; },
+      async head() { return 'sha-pushed'; },
+      async updateFromDefault() { return { status: 'clean', head: 'sha-pushed' }; },
+    },
+  };
+
+  const step = await merge(rt, lane);
+  assert.equal(step, 'stop');
+  assert.equal(mergeCalled, 1);
+  assert.equal(pr.merged, true);
+  assert.equal(state.pendingPin, null);
+  assert.equal(state.pendingPinIssue, null);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /defaultHead\(\) failed after merge #1377: github 502 bad gateway/);
+  assert.equal(lane.issue, null);
+  assert.equal(lane.pr, null);
+  assert.equal(lane.head, null);
+  assert.equal(lane.stage, 'idle');
+  assert.equal(removedLabels.includes('ss:wip'), true);
 });
