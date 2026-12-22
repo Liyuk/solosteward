@@ -147,23 +147,23 @@ function tokenizeYaml(text: string): YamlLine[] {
   return lines;
 }
 
-function parseScalar(token: string): Yaml {
-  if (token.length >= 2 && token.startsWith('"') && token.endsWith('"')) {
+function parseScalar(scalar: string): Yaml {
+  if (scalar.length >= 2 && scalar.startsWith('"') && scalar.endsWith('"')) {
     try {
-      return JSON.parse(token) as string;
+      return JSON.parse(scalar) as string;
     } catch {
-      return token.slice(1, -1);
+      return scalar.slice(1, -1);
     }
   }
-  if (token.length >= 2 && token.startsWith("'") && token.endsWith("'")) {
-    return token.slice(1, -1);
+  if (scalar.length >= 2 && scalar.startsWith("'") && scalar.endsWith("'")) {
+    return scalar.slice(1, -1);
   }
-  if (token === '[]') return [];
-  if (token === 'true') return true;
-  if (token === 'false') return false;
-  if (token === 'null' || token === '~') return null;
-  if (/^-?\d+$/.test(token)) return Number(token);
-  return token;
+  if (scalar === '[]') return [];
+  if (scalar === 'true') return true;
+  if (scalar === 'false') return false;
+  if (scalar === 'null' || scalar === '~') return null;
+  if (/^-?\d+$/.test(scalar)) return Number(scalar);
+  return scalar;
 }
 
 function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value: Yaml; next: number } {
