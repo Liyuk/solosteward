@@ -451,3 +451,95 @@ test('createDefaultOutboxSink().flush() skips invalid webhook URLs and still del
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('loadWebhookAdapters uses null-prototype map and guards __proto__ channels and headers', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-proto-load-'));
+  const sent = [];
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      '{"channels":{"__proto__":"https://hooks.example.com/proto","slack":{"url":"https://hooks.example.com/slack","headers":{"__proto__":"polluted-value","x-token":"abc"}}}}',
+    );
+
+    const adapters = await loadWebhookAdapters(
+      home,
+      {},
+      {
+        fetch: async (url, init) => {
+          sent.push({ url, headers: init.headers });
+          return { ok: true, status: 200 };
+        },
+      },
+    );
+
+    assert.equal(Object.getPrototypeOf(adapters), null);
+    assert.equal(Object.hasOwn(adapters, '__proto__'), true);
+    assert.equal(Object.hasOwn(adapters, 'toString'), false);
+    assert.equal(({}).polluted, undefined);
+
+    const dummyEntry = {
+      id: 'e1',
+      channel: 'slack',
+      kind: 'ask',
+      payload: {},
+      status: 'pending',
+      attempts: 0,
+      createdAt: new Date(0).toISOString(),
+    };
+    await adapters.slack.send(dummyEntry);
+    await adapters['__proto__'].send({ ...dummyEntry, id: 'e2', channel: '__proto__' });
+
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].url, 'https://hooks.example.com/slack');
+    assert.equal(sent[0].headers['x-token'], 'abc');
+    assert.equal(Object.getPrototypeOf(sent[0].headers), Object.prototype);
+    assert.equal(sent[1].url, 'https://hooks.example.com/proto');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('createDefaultOutboxSink().flush() falls back to default for Object.prototype and __proto__ channels', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-proto-fallback-'));
+  const delivered = [];
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          default: 'https://hooks.example.com/default',
+        },
+      }),
+    );
+
+    const sink = createDefaultOutboxSink(home, {
+      now: () => 1_700_000_000_000,
+      fetch: async (url, init) => {
+        delivered.push({ url, body: JSON.parse(init.body) });
+        return { ok: true, status: 200 };
+      },
+    });
+
+    sink.enqueue({ id: 'n-toString', channel: 'toString', kind: 'ask', payload: { issue: 1 } });
+    sink.enqueue({ id: 'n-constructor', channel: 'constructor', kind: 'ask', payload: { issue: 2 } });
+    sink.enqueue({ id: 'n-proto', channel: '__proto__', kind: 'ask', payload: { issue: 3 } });
+
+    const res = await sink.flush();
+    assert.deepEqual(res.delivered, ['n-toString', 'n-constructor', 'n-proto']);
+    assert.deepEqual(res.skipped, []);
+    assert.deepEqual(res.retried, []);
+    assert.deepEqual(res.deadLettered, []);
+    assert.deepEqual(
+      delivered.map((d) => [d.url, d.body.channel]),
+      [
+        ['https://hooks.example.com/default', 'toString'],
+        ['https://hooks.example.com/default', 'constructor'],
+        ['https://hooks.example.com/default', '__proto__'],
+      ],
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
