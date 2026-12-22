@@ -2,7 +2,7 @@
 name: roundtable-work
 description: Compatibility pointer to the `solosteward` skill. Use `solosteward` for SoloSteward setup, 1:1 session/supervisor scoping, playbooks, and CLI/MCP reference.
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # Roundtable Work (Compatibility Pointer)

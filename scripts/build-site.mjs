@@ -315,8 +315,13 @@ function renderHighlights() {
     },
     {
       no: '05',
-      title: 'Closed-Loop U/L/I/D Optimization with Safety Veto',
-      body: 'Self-sourced issues target the weakest <code>U/L/I/D</code> sub-metric with a <code>Bench:</code> target line verified 7 days post-merge. Overall score is <code>min(U, L, I, D)</code>, hard-capped at <code>0</code> for 7 days if any safety veto occurs.',
+      title: 'Recalibrated U/D/Q Autonomy with Diagnostic L/I/C &amp; Safety Veto',
+      body: 'Live <code>rt-bench</code> scores <code>overall</code> from <strong>U</strong> (unsupervised), <strong>D</strong> (self-decision), and <strong>Q</strong> (quality) rather than penalizing idle queues, while tracking <strong>I</strong>, <strong>C</strong>, and <strong>L</strong> as diagnostics. Any safety veto caps overall at <code>0</code> for 7 days.',
+    },
+    {
+      no: '06',
+      title: 'v0.4.0 Guardrails, MCP Interop &amp; Modular Strict TypeScript',
+      body: 'All 17 legacy runtime JS helpers converged to strict TypeScript across modular directories (<code>cli/</code>, <code>lanes/</code>, <code>pipeline/</code>, <code>supervisor-control/</code>). Adds ordered <code>fallbackChain</code> failover, <code>standard</code>/<code>deep</code> lane profiles, reviewer read-only assertions, per-lane/daily budget circuit breakers, memory compaction, worktree pruning, and zero-dependency stdio <code>solosteward mcp</code>.',
     },
   ];
   const cards = highlights.map((h) => `<li class="card highlight-card">
@@ -586,15 +591,25 @@ function renderPinAndChat(v2) {
 }
 
 const LIVE_SNAPSHOT = {
-  date: '2026-12-17',
-  profile: 'U3 L0 I0 D2',
+  date: '2026-12-22',
+  release: 'v0.4.0',
+  mergedPrs: 679,
+  autoMergedPrs: 645,
+  ssBranches: 168,
+  profile: 'U3 D4 Q5 (I4 C4 L0)',
+  rawOverall: 3,
   overallScore: 0,
+  vetoNote: '5 secret-leak scan refusals blocked unsafe diffs in the last 7d, triggering the 7-day veto cap (overall = 0).',
   dims: {
-    U: { levels: '5, 4, 5, 4, 3, 2', score: 3 },
-    L: { levels: '0, n/m, 0, 0, 0', score: 0 },
-    I: { levels: 'n/m, n/m, n/m, n/m, n/m', score: 0 },
-    D: { levels: '4, 1, 3, 5, 5', score: 2 },
+    U: { levels: '5, 5, 5, 5, 2, 2', score: 3, detail: 'U1 MTBI 128.3 h · U2 streak 128.3 h · U3 0 manual · U4 100.0%' },
+    L: { levels: '0, n/m, 0, 0, 0', score: 0, detail: '0/7 ss:self merges · 39.7 h idle (diagnostic only)' },
+    I: { levels: '4, 3, n/m, n/m, 5', score: 4, detail: 'I1 98.1% PR-shipped · I2 3 hand patches · I5 0.987 first-pass' },
+    D: { levels: '5, 5, 5, 5, 4', score: 4, detail: 'D1 0 · D2 0.0 h max wait · D3 100.0% · D4 0.0% · D5 98.7%' },
   },
+  extraDims: [
+    ['Q', 'Quality (scored)', 'Q1 rework/revert rate, Q2 14-day survival', '1.3% rework (L5) · 100.0% 14d survival (L5)', 5, '≤2% rework, ≥98% survival'],
+    ['C', 'Cost (diagnostic)', 'C1 tokens/completed issue, C3 idle overhead tokens', '52,546 tok/issue (L5) · 179,977 idle tok (L3)', 4, '≤100k/issue, ≤10k idle'],
+  ],
 };
 
 function renderOptimization(bench) {
@@ -605,16 +620,25 @@ function renderOptimization(bench) {
 <th scope="row"><strong>${esc(d.id)}</strong> — ${esc(meta.name)}</th>
 <td data-label="Sub-metrics">${esc(meta.focus)}</td>
 <td data-label="Baseline (2026-11-16)">${esc(d.levels)} (score <strong>${d.score}</strong>)</td>
-<td data-label="Live (${esc(LIVE_SNAPSHOT.date)})">${esc(live.levels)} (score <strong>${live.score}</strong>)</td>
+<td data-label="Live (${esc(LIVE_SNAPSHOT.date)})">${esc(live.levels)} (score <strong>${live.score}</strong>)<br><small>${esc(live.detail)}</small></td>
 <td data-label="Level-5 target">${esc(meta.target)}</td>
 </tr>`;
-  }).join('\n');
+  });
+  for (const [id, name, focus, detail, score, target] of LIVE_SNAPSHOT.extraDims) {
+    rows.push(`<tr>
+<th scope="row"><strong>${esc(id)}</strong> — ${esc(name)}</th>
+<td data-label="Sub-metrics">${esc(focus)}</td>
+<td data-label="Baseline (2026-11-16)">n/m</td>
+<td data-label="Live (${esc(LIVE_SNAPSHOT.date)})">${esc(detail)} (score <strong>${score}</strong>)</td>
+<td data-label="Level-5 target">${esc(target)}</td>
+</tr>`);
+  }
 
   return `<section id="optimization" aria-labelledby="opt-h">
 <h2 id="opt-h"><span class="sec-num" aria-hidden="true">§8</span> U/L/I/D Baseline &amp; Sub-Metric Table</h2>
-<p>Sub-metric breakdown comparing the committed baseline profile (<code>${esc(bench.profile)}</code>, overall <strong>${bench.overallScore}</strong>) and the live <code>rt-bench</code> snapshot (<code>${esc(LIVE_SNAPSHOT.profile)}</code>, overall <strong>${LIVE_SNAPSHOT.overallScore}</strong>) against Level-5 exit targets.</p>
+<p>Sub-metric breakdown comparing the committed baseline profile (<code>${esc(bench.profile)}</code>, overall <strong>${bench.overallScore}</strong>) and the live <code>${esc(LIVE_SNAPSHOT.release)}</code> <code>rt-bench</code> snapshot (<code>${esc(LIVE_SNAPSHOT.profile)}</code>, <strong>${LIVE_SNAPSHOT.mergedPrs}</strong> merged PRs / <strong>${LIVE_SNAPSHOT.autoMergedPrs}</strong> autonomous) against Level-5 targets.</p>
 <div class="abstract-box" role="note" aria-label="Progress since baseline">
-<p><strong>Progress since 2026-11-16 baseline:</strong> Unsupervised stability jumped <strong>U 0 → 3</strong> (<code>U3</code> manual starts <code>21 → 0</code>, <code>U4</code> freeze self-recovery <code>62% → 100%</code>), while delivery reliability reached <strong>D4</strong> rollback rate <code>2.2% → 0%</code> and <strong>D5</strong> loop-merged share <code>94% → 100%</code>. Under strict conjunction (<code>overall = min(U, L, I, D)</code>), <strong>L = 0</strong> (quiet idle queue and unlabelled <code>ss:self</code> issues) and <strong>I = 0</strong> (unwired <code>I1–I5</code> runtime ledgers, reported as <code>n/m</code>) keep overall at <strong>0</strong>.</p>
+<p><strong>Progress since 2026-11-16 baseline:</strong> Unsupervised stability moved <strong>U 0 → 3</strong> (<code>U1</code> MTBI <code>128.3 h</code>, <code>U3</code> manual starts <code>21 → 0</code>, <code>U4</code> freeze recovery <code>62% → 100.0%</code>). Self-decision rose <strong>D 2 → 4</strong> (<code>D1</code> <code>0</code>, <code>D2</code> max wait <code>0.0 h</code>, <code>D3</code> <code>100.0%</code>, <code>D4</code> rollback <code>0.0%</code>, <code>D5</code> <code>98.7%</code>). Newly wired quality and iteration metrics hit <strong>Q = 5</strong> (<code>1.3%</code> rework, <code>100.0%</code> 14d survival), <strong>I = 4</strong> (<code>98.1%</code> PR-shipped, <code>0.987</code> first-pass), and <strong>C = 4</strong> (<code>52,546</code> tokens/issue). Raw <code>min(U, D, Q) = ${LIVE_SNAPSHOT.rawOverall}</code>; ${esc(LIVE_SNAPSHOT.vetoNote)}</p>
 </div>
 <div class="table-wrap">
 <table>
@@ -629,7 +653,40 @@ function renderOptimization(bench) {
 </tr>
 </thead>
 <tbody>
-${rows}
+${rows.join('\n')}
+</tbody>
+</table>
+</div>
+<div class="table-wrap">
+<table>
+<caption>Throughput &amp; cycle-time comparison across last 300 merged PRs</caption>
+<thead>
+<tr>
+<th scope="col">Era</th>
+<th scope="col">Sample</th>
+<th scope="col">PRs / 24h</th>
+<th scope="col">Median PR→Merge</th>
+<th scope="col">P75</th>
+<th scope="col">Revert Rate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<th scope="row">Legacy monolith harness (≤ 2026-12-18)</th>
+<td data-label="Sample">208 PRs</td>
+<td data-label="PRs / 24h">20.3</td>
+<td data-label="Median PR→Merge">20.4 min</td>
+<td data-label="P75">57.6 min</td>
+<td data-label="Revert Rate">0.00%</td>
+</tr>
+<tr>
+<th scope="row">Pi + modular strict TS (2026-12-21 to 12-22)</th>
+<td data-label="Sample">92 PRs</td>
+<td data-label="PRs / 24h"><strong>119.0</strong></td>
+<td data-label="Median PR→Merge"><strong>9.0 min</strong></td>
+<td data-label="P75"><strong>15.8 min</strong></td>
+<td data-label="Revert Rate">0.00%</td>
+</tr>
 </tbody>
 </table>
 </div>

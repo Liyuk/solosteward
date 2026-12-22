@@ -89,5 +89,5 @@ test('package, lockfile and skill versions agree', () => {
   const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8')).version;
   const skill = readFileSync(join(root, '.agents/skills/roundtable-work/SKILL.md'), 'utf8').match(/^metadata:\n\s+version: "([^"]+)"/m)[1];
   const primarySkill = readFileSync(join(root, '.agents/skills/solosteward/SKILL.md'), 'utf8').match(/^metadata:\n\s+version: "([^"]+)"/m)[1];
-  assert.deepEqual([pkg, lock, skill, primarySkill], ['0.3.0', '0.3.0', '0.3.0', '0.3.0']);
+  assert.deepEqual([pkg, lock, skill, primarySkill], ['0.4.0', '0.4.0', '0.4.0', '0.4.0']);
 });

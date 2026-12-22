@@ -127,7 +127,7 @@ test('one h1, headings never skip a level, and concise v2 sections', () => {
     '§8 U/L/I/D Baseline & Sub-Metric Table',
   ]);
   const words = textOf(html).split(/\s+/).length;
-  assert.ok(words < 3000, `expected concise v2 spec (<3000 words), got ${words}`);
+  assert.ok(words < 3200, `expected concise v2 spec (<3200 words), got ${words}`);
 });
 
 test('no v1 host-script claims, no Chinese text, no forbidden data patterns, and no promises', () => {

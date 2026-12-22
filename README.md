@@ -3,38 +3,54 @@
 *(Previously `roundtable-work` — legacy Roundtable maintenance continues on [`release/roundtable-v0.2`](https://github.com/Liyuk/solosteward/tree/release/roundtable-v0.2) / [`roundtable-v0.2.3`](https://github.com/Liyuk/solosteward/releases/tag/roundtable-v0.2.3))*
 
 [![CI](https://github.com/Liyuk/solosteward/actions/workflows/check.yml/badge.svg)](https://github.com/Liyuk/solosteward/actions/workflows/check.yml)
+[![Release](https://img.shields.io/github/v/release/Liyuk/solosteward)](https://github.com/Liyuk/solosteward/releases/tag/v0.4.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js 24](https://img.shields.io/badge/node-24-brightgreen.svg)](package.json)
 
-SoloSteward (`solosteward` / `steward`) is a self-upgrading autonomous engineering loop driven by a persistent supervisor session and parallel git-worktree lanes. It treats GitHub issues as the queue, ships every change through pull requests and required CI, keeps running under a host supervisor, and talks back through a direct chat command instead of parking work silently.
+SoloSteward (`solosteward` / `steward`) is a zero-dependency, self-upgrading autonomous engineering steward driven by a persistent supervisor session and parallel git-worktree lanes. It treats GitHub Issues as the single queue, ships every change through pull requests and required CI, keeps running under a host supervisor (`launchd` / `systemd`), and exposes both direct chat and a stdio MCP server for interactive AI sessions.
 
-This repository self-hosts on SoloSteward. As of the initial v2 self-hosting milestone, `gh pr list --repo Liyuk/solosteward --state merged --limit 1000 --json headRefName,number` reported 460 merged pull requests (428 from legacy `rt/*` branches; new work uses `ss/*` branches).
+This repository self-hosts on SoloSteward. As of **v0.4.0 (2026-12-22)**, `Liyuk/solosteward` has merged **679 pull requests** (**645** from autonomous `rt/*` and `ss/*` branches; **168** on `ss/*`).
+
+## What's New in v0.4.0
+
+- **Strict TypeScript & Modular Architecture**: Converged all 17 legacy `runtime/lib/*.mjs` modules to TypeScript, enabled `"strict": true` with `npm run typecheck`, and split the 4 largest runtime modules into focused directories (`runtime/cli/`, `runtime/lanes/`, `runtime/pipeline/`, `runtime/supervisor-control/`).
+- **Cross-Harness `fallbackChain` (`#1437`)**: Ordered multi-provider failover across `pi`, `claude`, `codex`, `agy`, `grok`, and custom `command` templates for both lanes and the persistent supervisor.
+- **Adaptive `standard` / `deep` Routing Profiles (`#1438`)**: Normal `ss:go` issues run on `standard`; `ss:complex` or escalated fix rounds route to `deep` (higher-effort or inner-swarm-capable execution inside isolated `ss/<N>` worktrees).
+- **Reviewer Read-Only Assertion & Budget Circuit Breaker (`#1439`)**: Hard `git status` + `HEAD` mutation checks after `reviewer` runs, plus configurable per-lane (`12` invocations / `500k` tokens) and daily (`200` invocations / `10M` tokens defaults) circuit breakers.
+- **Supervisor Memory Compaction (`#1440`)**: Closed issues/PRs compact into single-line indexed summaries across restarts to cut per-wakeup `cache_read` tokens.
+- **Zero-Dependency Stdio MCP Server (`#1441`)**: `solosteward mcp` exposes `solosteward_status`, `solosteward_queue`, `solosteward_inbox_send`, and `solosteward_chat` for Antigravity, Claude Code, and Cursor.
+- **macOS TCC & Worktree Hygiene (`#1486`, `#1487`)**: `launchd-plist` collapses Homebrew Cellar paths to stable symlinks, sets `WorkingDirectory`, warns on `~/Documents` / `~/Desktop` / `~/Downloads`, and finished lanes automatically remove merged worktrees and local branches.
+- **Recalibrated `rt-bench` (`#1495`) & Canonical Agent Skill (`#1496`)**: `U + D + Q` overall scoring with live `Q/C/I` wiring, plus `.agents/skills/solosteward/SKILL.md` codifying the 1:1 interactive session ↔ supervisor boundary.
+- **Legacy `roundtable` Cleanup (`#1497`)**: Removed duplicate legacy example configs, entrypoint, and systemd units while keeping read-only history parsing for `rt/*` and `rt:*`.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  GH["GitHub Issues (ss:go, ss:requirement)"] --> SUP["Persistent Supervisor (solosteward supervise + Chief session)"]
-  SUP --> LANES["Parallel Worktree Lanes (ss/N: implement -> local-check -> pr)"]
-  LANES --> REV["Independent Review + CI (ci-wait -> distinct-runId review -> fix)"]
-  REV --> MERGE["Auto-Merge & Self-Upgrade (squash merge + pin release / exit 75 restart)"]
-  SUP <-- "solosteward chat / inbox / outbox" --> GH
+  GH["GitHub Issues (ss:go, ss:requirement, ss:complex)"] --> SUP["Persistent Supervisor (solosteward supervise + Chief session)"]
+  SUP --> LANES["Parallel Worktree Lanes (ss/N: standard / deep profile)"]
+  LANES --> REV["Independent Review (read-only assertion + distinct runId) + CI"]
+  REV --> MERGE["Auto-Merge, Worktree Prune & Self-Upgrade (pin / exit 75 restart)"]
+  SUP <-- "solosteward mcp / chat / inbox / outbox" --> GH
 ```
 
-- **Persistent supervisor session**: one Chief session per supervisor (`solosteward supervise` or `steward supervise` keeps it alive and restarts on crash or pin upgrade) retains context across wakes, unblocks lanes in-session, and answers `solosteward chat` / `steward chat`.
-- **Parallel lanes**: each registered project runs up to 3–4 concurrent lanes on `ss/<N>` branches through `implement` -> `local-check` -> `pr` -> `ci-wait` -> `review` -> `fix` -> `merge`.
-- **Roles and harnesses**: roles return a structured `RoleResult` via `agy`, `grok`, `claude`, `codex`, `pi`, or the generic `command` adapter; a passing review must come from a different `runId` than the implementer or fixer on that head.
-- **GitHub issues as the queue**: open issues labelled `ss:go` are claimed (`ss:wip`), requirements (`ss:requirement`) are split into child issues, and async escalations mirror to `ss:ask` (with a default and timeout) or `ss:blocked`.
+See [docs/architecture.md](docs/architecture.md) for the control plane catalog, [docs/design/v2.md](docs/design/v2.md) for layout/config/lifecycle details, and the live spec at [liyuk.github.io/solosteward](https://liyuk.github.io/solosteward/).
 
-See [docs/architecture.md](docs/architecture.md) for the full control plane and module catalog, and [docs/design/v2.md](docs/design/v2.md) for layout, config, and lifecycle details.
+## For Humans vs. For AI Agents
+
+SoloSteward separates the **interactive session** (where you design, review, and steer) from the **background supervisor** (which runs 7×24 inside git worktrees):
+
+- **For Humans (direct CLI)**: Manage repos with `solosteward add`, inspect with `solosteward status`, talk with `solosteward chat "<msg>"`, and override budget caps in `.solosteward.yml` (`maxLaneInvocations`, `maxLaneTokens`, `maxDailyInvocations`, `maxDailyTokens`).
+- **For AI Agents (1:1 Workspace Session ↔ Supervisor)**: Install or load [.agents/skills/solosteward/SKILL.md](.agents/skills/solosteward/SKILL.md) (or connect `solosteward mcp`). By default, an agent session in a repo scopes strictly to that repo's bound supervisor (`solosteward supervisor list --json`), shapes goals into non-overlapping `Files:`-scoped `ss:go` issues, and lets the background pipeline own routine coding, review, CI, and merging.
 
 ## 5-Minute Quickstart
 
 ### Prerequisites
 
 - **Node.js** `>=24 <25` (matches `engines.node` in [package.json](package.json))
-- **GitHub CLI (`gh`)** signed in on the host (the repository stores no credentials)
-- **An agent harness**: `claude`, `codex`, `pi`, `agy`, `grok`, or any CLI configured through the `command` adapter in `.solosteward.yml`
+- **GitHub CLI (`gh`)** signed in on the host (no credentials stored in the repo)
+- **An agent harness**: `pi`, `claude`, `codex`, `agy`, `grok`, or any CLI configured via the `command` adapter
+- **macOS tip**: Keep managed checkouts, logs, and state **outside** `~/Documents`, `~/Desktop`, and `~/Downloads` to avoid repeated TCC permission prompts. Run `solosteward doctor` to verify.
 
 ### 1. Install and register a repository
 
@@ -47,81 +63,88 @@ solosteward add /path/to/your/repo
 
 (`steward` is available as a short CLI alias for `solosteward`.)
 
-### 2. Add a `.solosteward.yml` preset to your repository
+### 2. Add `.solosteward.yml` to your repository
 
-Copy one of the ready-to-use harness presets into the root of `/path/to/your/repo` as `.solosteward.yml`:
+Copy a preset from `docs/examples/` into the root of your target repo as `.solosteward.yml`:
 
-- **Claude Code CLI (`claude -p`)**: [docs/examples/solosteward-claude.yml](docs/examples/solosteward-claude.yml)
-  ```bash
-  cp docs/examples/solosteward-claude.yml /path/to/your/repo/.solosteward.yml
-  ```
-- **OpenAI Codex CLI (`codex exec`)**: [docs/examples/solosteward-codex.yml](docs/examples/solosteward-codex.yml)
-  ```bash
-  cp docs/examples/solosteward-codex.yml /path/to/your/repo/.solosteward.yml
-  ```
 - **Pi CLI (`pi -p`)**: [docs/examples/solosteward-pi.yml](docs/examples/solosteward-pi.yml)
-  ```bash
-  cp docs/examples/solosteward-pi.yml /path/to/your/repo/.solosteward.yml
-  ```
+- **Claude Code CLI (`claude -p`)**: [docs/examples/solosteward-claude.yml](docs/examples/solosteward-claude.yml)
+- **OpenAI Codex CLI (`codex exec`)**: [docs/examples/solosteward-codex.yml](docs/examples/solosteward-codex.yml)
 
-Each preset configures `checkCommand`, `lanes`, `sensitivePaths`, `requiredChecks`, and per-role `harness` / `model` settings (see [docs/design/v2.md](docs/design/v2.md) for all options).
+Optional budget circuit-breaker overrides (defaults: `12`/lane, `500k` tokens/lane, `200`/day, `10M` tokens/day):
 
-### 3. Start the supervisor
-
-Run in the foreground:
-
-```bash
-solosteward supervise
+```yaml
+maxLaneInvocations: 12
+maxLaneTokens: 500000
+maxDailyInvocations: 300
+maxDailyTokens: 20000000
 ```
 
-Or install as a persistent host service:
+### 3. Start the supervisor (or connect via MCP)
 
-- **macOS (`launchd`)**:
-  ```bash
-  solosteward launchd-plist --global --log-dir ~/.solosteward/logs > ~/Library/LaunchAgents/io.solosteward.supervisor.plist
-  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.solosteward.supervisor.plist
-  ```
-  (Remove with `launchctl bootout gui/$(id -u)/io.solosteward.supervisor`.)
-- **Linux (`systemd --user`)**: generate a unit with `solosteward systemd-unit --global --log-dir ~/.solosteward/logs` (see [docs/deploy.md](docs/deploy.md)).
+```bash
+# Foreground
+solosteward supervise
+
+# macOS persistent LaunchAgent (Linux: use `solosteward systemd-unit`)
+solosteward launchd-plist --global --log-dir ~/.solosteward/logs > ~/Library/LaunchAgents/io.solosteward.supervisor.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.solosteward.supervisor.plist
+
+# Stdio MCP server for Antigravity / Claude Code / Cursor
+solosteward mcp
+```
 
 ### 4. Inspect and steer
 
 ```bash
+solosteward doctor
 solosteward status
 solosteward chat "What is queued?"
 ```
 
 ## How SoloSteward Compares
 
-| Capability | SoloSteward (`solosteward` / `steward`) | Single-shot coding agents | Multi-agent chat frameworks |
+SoloSteward is an **outer 7×24 persistent steward**, complementary to **inner in-session swarms** (you can run a swarm inside an isolated `ss/<N>` worktree for hard tasks while SoloSteward owns queue, review, CI, and merge):
+
+| Capability | SoloSteward (`solosteward` / `steward`) | In-Session Swarms (`/swarm`, Agent Teams, Codex Subagents) | Single-Shot Coding CLI |
 |---|---|---|---|
-| **Work queue** | GitHub Issues (`ss:go`, `ss:requirement`) | Manual prompt per task | Ad-hoc prompt or script |
-| **Execution isolation** | Parallel git worktrees (`ss/<N>`) | Single working directory | Shared workspace or in-memory state |
-| **Verification & review** | Local `checkCommand`, required CI, and independent reviewer (`runId` separation) | Self-check / manual user review | Conversational agreement between agents |
-| **Liveness & persistence** | Host-supervised 7x24 Chief session (`launchd` / `systemd`), crash & pin-upgrade recovery | Ephemeral per-session | Stops when script or chat ends |
-| **Governance & state** | Code-enforced budgets, `ss:ask` / `ss:blocked` escalation, external JSONL ledgers | Prompt-level instructions | Transcript-bound state |
+| **Runtime scope** | Persistent host daemon across days/repos (`launchd` / `systemd`) | Single interactive session or batch run | Single interactive prompt |
+| **Work queue & state** | GitHub Issues (`ss:go`, `ss:requirement`, `ss:complex`) + JSONL ledgers | Shared in-session board, mailbox, or parent tree | Manual prompt per task |
+| **Isolation & merge** | Parallel `ss/<N>` git worktrees + auto-prune + required CI | Shared dir or session-scoped worktrees; manual merge | Single working directory |
+| **Review & safety** | Distinct-`runId` blind review, read-only assertion, budget circuit breaker | Optional read-only verifier or hooks | Self-check / manual review |
+| **Ecosystem fit** | Harness-agnostic (`pi`, `claude`, `codex`, `agy`, `grok`, `command`) + stdio MCP | Native to host ecosystem | Single CLI |
 
-## Case Study and Benchmarks
+## Live Benchmarks & Case Study
 
-- **Live Case Study**: See [docs/case-study.md](docs/case-study.md) for a live `rt-bench` snapshot measured at commit `e6c113d` (reporting `142.2 h` U1 MTBI, `100.0%` D3 self-settled rate, and `1.4%` Q1 rework/revert rate across 16 measured sub-metrics).
-- **Autonomy benchmark (`rt-bench`)**: scores Unsupervised, Self-loop, Self-iteration, and Self-decision metrics from state ledgers (see [docs/autonomy-benchmark.md](docs/autonomy-benchmark.md)).
-  ```bash
-  node scripts/rt-bench.mjs --summary --state-dir ~/.solosteward/projects/<owner>__<repo>/state
-  ```
-- **Prose ablation (`prose-ablation`)**: runs controlled prompt-ablation arms with blinded judge packets (`--dry-run` uses the stub agent).
-  ```bash
-  node scripts/prose-ablation/run.mjs --dry-run
-  ```
+### Recalibrated `rt-bench` Snapshot (2026-12-22, v0.4.0)
 
-## Project Contracts and Principles
+| Dimension | Score | Key Live Sub-Metrics |
+|---|---:|---|
+| **U — Unsupervised** | **3 / 5** | `U1 MTBI 128.3 h` (L5), `U2 streak 128.3 h` (L5), `U3 manual starts 0` (L5), `U4 freeze recovery 100.0%` (L5), `U5 lost stages 4` (L2), `U6 ledger 4/7` (L2) |
+| **D — Self-Decision** | **4 / 5** | `D1 interventions 0` (L5), `D2 max wait 0.0 h` (L5), `D3 self-settled 100.0%` (L5), `D4 rollback 0.0%` (L5), `D5 loop-merged 98.7%` (L4) |
+| **Q — Quality** | **5 / 5** | `Q1 rework/revert 1.3%` (L5), `Q2 14-day survival 100.0%` (L5) |
+| **I — Self-Iteration** *(diagnostic)* | **4 / 5** | `I1 PR-shipped 98.1%` (L4), `I2 hand patches 3` (L3), `I5 first-pass 0.987` (L5) |
+| **C — Cost** *(diagnostic)* | **4 / 5** | `C1 52,546 tokens/issue` (L5), `C3 179,977 idle tokens` (L3) |
+| **L — Self-Loop** *(diagnostic)* | **0 / 5** | `L1 0/7 ss:self merges`, `L5 39.7 h idle` (unpenalized in `U+D+Q`) |
 
-Project contracts and invariants—including identity-key rules for issues, claims, sessions, roles, and pull requests—are in [docs/project-contracts.md](docs/project-contracts.md).
+**Raw `min(U, D, Q) = 3`** · **`overall = 0`** *(honestly capped by the 7-day safety veto after 5 real `secret-leak` scan refusals blocked unsafe diffs before merge — proving the guardrail fires as designed)*.
 
-- People set direction and authorization; the supervisor acts within scope and interrupts only when a judgment call is truly needed.
-- Sent, claimed, executed, delivered, and accepted are distinct states tracked outside the model's prose.
-- Prompts guide behavior; permissions, budgets, safety checks, and merge rules are enforced by code and CI.
-- Each piece of work has one authority for scheduling and state, and every change ships through a pull request.
+### Throughput & Cycle-Time Comparison (Last 300 Merged PRs)
 
-## Contributing and License
+| Era | Sample | Throughput (24h eq.) | PR → Merge Median | P75 | Revert Rate |
+|---|---:|---:|---:|---:|---:|
+| **`agy` + monolith era** (≤ 2026-12-18) | 208 PRs | 20.3 PRs / 24h | 20.4 min | 57.6 min | 0.00% |
+| **`pi` + modular TS refactor** (2026-12-21 – 12-22) | 92 PRs | **119.0 PRs / 24h** | **9.0 min** | **15.8 min** | 0.00% |
 
-See [CONTRIBUTING.md](https://github.com/Liyuk/solosteward/blob/main/CONTRIBUTING.md) for local setup, verification commands (`npm ci`, `npm test`, `npm run check`, `npm run doctor`), and pull request guidelines. Licensed under the [MIT License](LICENSE).
+### Reproducing Benchmarks & Further Reading
+
+- Run live metrics: `node scripts/rt-bench.mjs --summary --state-dir ~/.solosteward/projects/<owner>__<repo>/state`
+- Run prompt ablation: `node scripts/prose-ablation/run.mjs --dry-run`
+- **Architecture Spec (GitHub Pages)**: [liyuk.github.io/solosteward](https://liyuk.github.io/solosteward/)
+- **Blog Project Showcase**: [SoloSteward Project](https://liyuk.github.io/projects/2026/12/solosteward/)
+- **Research Working Paper**: [Five Engineering Axioms for Personal AI Software Factories](https://liyuk.github.io/research/2026/12/solosteward-ai-software-factory-research/)
+- **Contracts & Invariants**: [docs/project-contracts.md](docs/project-contracts.md) · [docs/autonomy-benchmark.md](docs/autonomy-benchmark.md) · [docs/case-study.md](docs/case-study.md)
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

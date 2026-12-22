@@ -2,7 +2,7 @@
 name: solosteward
 description: SoloSteward setup, steering, inspection, and triage for a git repository. Defines the 1:1 boundary between the interactive agent session and the background supervisor, 4 standard playbooks, and the v0.4 CLI/MCP reference.
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # SoloSteward
