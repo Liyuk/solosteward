@@ -121,8 +121,13 @@ export async function saveSupervisorInboxCursor(
   const path = supervisorInboxCursorPath(home, supervisor);
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(cursor, null, 2)}\n`);
-  await rename(tmp, path);
+  try {
+    await writeFile(tmp, `${JSON.stringify(cursor, null, 2)}\n`);
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function clearSupervisorInboxCursor(home: string, supervisor?: string): Promise<void> {
@@ -176,16 +181,17 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
   for (const line of initial) applyRecord(line);
 
   const appendRecord = (record: JournalLine) => {
-    applyRecord(record);
-    if (!file) return;
-    mkdirSync(dirname(file), { recursive: true });
-    const fd = openSync(file, 'a');
-    try {
-      writeSync(fd, `${JSON.stringify(record)}\n`);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+    if (file) {
+      mkdirSync(dirname(file), { recursive: true });
+      const fd = openSync(file, 'a');
+      try {
+        writeSync(fd, `${JSON.stringify(record)}\n`);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     }
+    applyRecord(record);
   };
 
   const list = (filter: NoticeFilter = {}): SupervisorNotice[] => {

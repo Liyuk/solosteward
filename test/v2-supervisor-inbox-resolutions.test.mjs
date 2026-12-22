@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 
 import { defaultProjectConfig, writeProjectConfig } from '../runtime/project-config.ts';
@@ -15,6 +15,9 @@ import {
   createInMemorySupervisorInbox,
   openSupervisorInbox,
   resolveClosedIssueNotices,
+  saveSupervisorInboxCursor,
+  supervisorInboxCursorPath,
+  supervisorInboxPath,
 } from '../runtime/supervisor-inbox.ts';
 
 function mockForge(initialIssues, options = {}) {
@@ -542,4 +545,65 @@ test('applyInboxResolutions preserves unscoped absent notices when input.slug is
   assert.ok(inbox.get(unscopedBlock.id)?.appliedAt);
   assert.ok(inbox.get(unscopedAsk.id)?.appliedAt);
   assert.deepEqual(inbox.list({ status: 'resolved', unappliedOnly: true }), []);
+});
+
+test('failed journal write during enqueue, reply, and markApplied throws without mutating in-memory state', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-write-fail-'));
+  try {
+    let now = 1_700_000_000_000;
+    const inbox = openSupervisorInbox(home, { now: () => now++ });
+    const first = inbox.enqueue({ kind: 'ask', issue: 300, slug: 'acme__widget', reason: 'Pending ask' });
+    const second = inbox.enqueue({ kind: 'block', issue: 301, slug: 'acme__widget', reason: 'Resolved block' });
+    inbox.reply(second.id, { by: 'owner', reply: 'Proceed', action: 'resume' });
+
+    // Replace inbox.jsonl with a directory so subsequent openSync(file, 'a') fails with EISDIR
+    const file = supervisorInboxPath(home);
+    rmSync(file, { force: true });
+    mkdirSync(file, { recursive: true });
+
+    assert.throws(() => {
+      inbox.enqueue({ kind: 'block', issue: 302, slug: 'acme__widget', reason: 'Should fail' });
+    });
+    assert.equal(inbox.list().length, 2);
+    assert.deepEqual(inbox.pending().map((entry) => entry.id), [first.id]);
+    assert.equal(inbox.get('block:acme__widget:302:3'), undefined);
+
+    assert.throws(() => {
+      inbox.reply(first.id, { by: 'owner', reply: 'Should fail' });
+    });
+    assert.equal(inbox.get(first.id)?.status, 'pending');
+    assert.equal(inbox.get(first.id)?.resolution, undefined);
+    assert.deepEqual(inbox.pending().map((entry) => entry.id), [first.id]);
+    assert.deepEqual(inbox.list({ status: 'resolved' }).map((entry) => entry.id), [second.id]);
+
+    assert.throws(() => {
+      inbox.markApplied(second.id);
+    });
+    assert.equal(inbox.get(second.id)?.appliedAt, undefined);
+    assert.deepEqual(inbox.list({ status: 'resolved', unappliedOnly: true }).map((entry) => entry.id), [second.id]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('saveSupervisorInboxCursor removes temp file and rejects when rename fails', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-cursor-fail-'));
+  try {
+    const cursorPath = supervisorInboxCursorPath(home);
+    // Make target cursor path a directory so writeFile(tmp) succeeds and rename(tmp, cursorPath) fails
+    mkdirSync(cursorPath, { recursive: true });
+
+    await assert.rejects(() =>
+      saveSupervisorInboxCursor(home, {
+        lastId: 'ask:acme__widget:1:1',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }),
+    );
+
+    const entries = readdirSync(dirname(cursorPath));
+    assert.deepEqual(entries.filter((name) => name.endsWith('.tmp')), []);
+    assert.deepEqual(entries, ['inbox-cursor.json']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
