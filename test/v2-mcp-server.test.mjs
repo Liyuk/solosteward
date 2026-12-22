@@ -14,6 +14,7 @@ import {
   JSONRPC_PARSE_ERROR,
   MCP_PROTOCOL_VERSION,
   createMcpRequestHandler,
+  runMcpServer,
 } from '../runtime/mcp-server.ts';
 import { addProject } from '../runtime/registry.ts';
 import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
@@ -292,6 +293,135 @@ test('MCP request handler returns JSON-RPC errors and tool isError results on in
     }));
     assert.equal(unknownSupChat?.result?.isError, true);
     assert.match(unknownSupChat?.result?.content?.[0]?.text ?? '', /unknown supervisor/);
+  });
+});
+
+test('MCP request handler rejects malformed objects without id and non-object params on standard methods', async () => {
+  await withTempHome(async ({ home }) => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const handle = createMcpRequestHandler({ home, stdin, stdout });
+
+    for (const badObj of [
+      {},
+      { jsonrpc: '1.0', method: 'ping' },
+      { jsonrpc: '2.0', method: 123 },
+      { jsonrpc: '2.0', method: '   ' },
+    ]) {
+      const res = await handle(JSON.stringify(badObj));
+      assert.equal(res?.id, null);
+      assert.equal(res?.error?.code, JSONRPC_INVALID_REQUEST);
+    }
+
+    const badNotifParams = await handle(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+      params: 'bad',
+    }));
+    assert.equal(badNotifParams?.id, null);
+    assert.equal(badNotifParams?.error?.code, JSONRPC_INVALID_PARAMS);
+
+    const validNotifWithParams = await handle(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+      params: {},
+    }));
+    assert.equal(validNotifWithParams, null);
+
+    for (const [idx, method, params] of [
+      [1, 'initialize', 'bad'],
+      [2, 'initialize', []],
+      [3, 'ping', 42],
+      [4, 'tools/list', null],
+    ]) {
+      const res = await handle(JSON.stringify({ jsonrpc: '2.0', id: idx, method, params }));
+      assert.equal(res?.id, idx);
+      assert.equal(res?.error?.code, JSONRPC_INVALID_PARAMS);
+    }
+  });
+});
+
+test('MCP tools reject unknown arguments per additionalProperties: false and guard empty home redaction', async () => {
+  await withTempHome(async ({ home }) => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const handle = createMcpRequestHandler({ home, stdin, stdout });
+
+    const cases = [
+      ['solosteward_status', { extra: 1 }, ['extra']],
+      ['solosteward_queue', { foo: 'bar', baz: 2 }, ['foo', 'baz']],
+      ['solosteward_inbox_send', { text: 'hello', unknownKey: true }, ['unknownKey']],
+      ['solosteward_chat', { message: 'hello', bogus: 'val' }, ['bogus']],
+    ];
+    for (const [idx, [name, args, expectedKeys]] of cases.entries()) {
+      const res = await handle(JSON.stringify({
+        jsonrpc: '2.0',
+        id: idx + 1,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      }));
+      assert.equal(res?.result?.isError, true);
+      const text = res?.result?.content?.[0]?.text ?? '';
+      for (const key of expectedKeys) {
+        assert.match(text, new RegExp(key));
+      }
+    }
+
+    // Empty home must not insert '~' between every character in error or status strings.
+    const emptyHomeHandle = createMcpRequestHandler({ home: '', stdin, stdout });
+    const errRes = await emptyHomeHandle(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'solosteward_inbox_send', arguments: { text: '' } },
+    }));
+    assert.equal(errRes?.result?.isError, true);
+    assert.equal(errRes?.result?.content?.[0]?.text, 'text must be a non-empty string');
+  });
+});
+
+test('runMcpServer bounds line buffer and recovers cleanly after oversized lines', async () => {
+  await withTempHome(async ({ home }) => {
+    const stdin = new PassThrough();
+    const stdout = makeStreamWriter();
+    const stderr = makeStreamWriter();
+
+    const exitPromise = runMcpServer({
+      home,
+      stdin,
+      stdout: stdout.stream,
+      stderr: stderr.stream,
+      maxLineBytes: 128,
+    });
+
+    // 1. Oversized line split across two chunks without newline until the end.
+    stdin.write('x'.repeat(80));
+    stdin.write('y'.repeat(80));
+    stdin.write('\n');
+    // 2. Valid request immediately after oversized line.
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`);
+    // 3. Single-chunk oversized line with newline.
+    stdin.write(`${'z'.repeat(200)}\n`);
+    // 4. Valid request after single-chunk oversized line.
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`);
+    // 5. Oversized line without trailing newline before EOF.
+    stdin.write('w'.repeat(150));
+    stdin.end();
+
+    const code = await exitPromise;
+    assert.equal(code, 0);
+    assert.equal(stderr.text(), '');
+
+    const responses = stdout.lines();
+    assert.equal(responses.length, 5);
+    assert.equal(responses[0].id, null);
+    assert.equal(responses[0].error.code, JSONRPC_INVALID_REQUEST);
+    assert.deepEqual(responses[1], { jsonrpc: '2.0', id: 1, result: {} });
+    assert.equal(responses[2].id, null);
+    assert.equal(responses[2].error.code, JSONRPC_INVALID_REQUEST);
+    assert.deepEqual(responses[3], { jsonrpc: '2.0', id: 2, result: {} });
+    assert.equal(responses[4].id, null);
+    assert.equal(responses[4].error.code, JSONRPC_INVALID_REQUEST);
   });
 });
 

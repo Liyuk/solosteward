@@ -15,6 +15,7 @@ export const JSONRPC_INVALID_REQUEST = -32600;
 export const JSONRPC_METHOD_NOT_FOUND = -32601;
 export const JSONRPC_INVALID_PARAMS = -32602;
 export const JSONRPC_INTERNAL_ERROR = -32603;
+export const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
 
 export type JsonRpcId = string | number | null;
 
@@ -58,6 +59,7 @@ export type McpServerOptions = {
   supervisorAdapter?: HarnessAdapter;
   outbox?: OutboxSink;
   fetch?: WebhookFetch;
+  maxLineBytes?: number;
 };
 
 export const MCP_TOOLS: McpToolDefinition[] = [
@@ -167,9 +169,19 @@ export const MCP_TOOLS: McpToolDefinition[] = [
 ];
 
 const TOOL_NAMES = new Set(MCP_TOOLS.map((tool) => tool.name));
+const TOOL_ALLOWED_ARGS = new Map<string, Set<string>>(
+  MCP_TOOLS.map((tool) => {
+    const props = isRecord(tool.inputSchema.properties) ? Object.keys(tool.inputSchema.properties) : [];
+    return [tool.name, new Set(props)];
+  }),
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function redactHome(text: string, home: string): string {
+  return home ? text.replaceAll(home, '~') : text;
 }
 
 function optionalNonEmptyString(args: Record<string, unknown>, key: string): string | undefined {
@@ -248,7 +260,7 @@ async function callStatusTool(
     env: opts.env,
     ...(supervisor !== undefined ? { supervisor } : {}),
   });
-  return textResult(status.replaceAll(opts.home, '~'));
+  return textResult(redactHome(status, opts.home));
 }
 
 async function callQueueTool(
@@ -409,6 +421,16 @@ async function executeToolCall(
   opts: McpServerOptions,
 ): Promise<McpToolResult> {
   try {
+    const allowedKeys = TOOL_ALLOWED_ARGS.get(name);
+    if (allowedKeys) {
+      const unknownKeys = Object.keys(args).filter((key) => !allowedKeys.has(key));
+      if (unknownKeys.length > 0) {
+        return textResult(
+          `Unknown argument${unknownKeys.length === 1 ? '' : 's'} for ${name}: ${unknownKeys.join(', ')}`,
+          true,
+        );
+      }
+    }
     switch (name) {
       case 'solosteward_status':
         return await callStatusTool(args, opts);
@@ -422,7 +444,7 @@ async function executeToolCall(
         return textResult(`Unknown tool: ${name}`, true);
     }
   } catch (err) {
-    const message = (err instanceof Error ? err.message : String(err)).replaceAll(opts.home, '~');
+    const message = redactHome(err instanceof Error ? err.message : String(err), opts.home);
     return textResult(message, true);
   }
 }
@@ -452,7 +474,11 @@ export function createMcpRequestHandler(opts: McpServerOptions) {
     const id: JsonRpcId = idValid ? (rawId as JsonRpcId) : null;
 
     if (parsed.jsonrpc !== '2.0' || typeof parsed.method !== 'string' || !parsed.method.trim() || (hasId && !idValid)) {
-      return hasId ? errorResponse(id, JSONRPC_INVALID_REQUEST, 'Invalid Request') : null;
+      return errorResponse(id, JSONRPC_INVALID_REQUEST, 'Invalid Request');
+    }
+
+    if (parsed.params !== undefined && !isRecord(parsed.params)) {
+      return errorResponse(id, JSONRPC_INVALID_PARAMS, 'Invalid params: params must be an object');
     }
 
     const method = parsed.method;
@@ -527,11 +553,25 @@ export async function runMcpServer(opts: McpServerOptions): Promise<number> {
   const handleMessage = createMcpRequestHandler(opts);
   const stdin = opts.stdin;
   const stdout = opts.stdout;
+  const maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
+  if (!Number.isFinite(maxLineBytes) || maxLineBytes <= 0) {
+    throw new RangeError('maxLineBytes must be a positive finite number');
+  }
 
   if (opts.abortSignal?.aborted) return 0;
 
   let buffer = '';
+  let discardingOversized = false;
   let queue: Promise<void> = Promise.resolve();
+
+  const enqueueResponse = (response: JsonRpcResponse) => {
+    queue = queue.then(() => {
+      stdout.write(`${JSON.stringify(response)}\n`);
+    }).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      opts.stderr?.write(`solosteward mcp: ${message}\n`);
+    });
+  };
 
   const enqueueLine = (line: string) => {
     const trimmed = line.replace(/\r$/, '');
@@ -561,21 +601,51 @@ export async function runMcpServer(opts: McpServerOptions): Promise<number> {
     };
 
     const onData = (chunk: string | Buffer) => {
-      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      for (;;) {
-        const nl = buffer.indexOf('\n');
-        if (nl === -1) break;
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        enqueueLine(line);
+      let remaining = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      while (remaining.length > 0) {
+        if (discardingOversized) {
+          const nl = remaining.indexOf('\n');
+          if (nl === -1) {
+            return;
+          }
+          discardingOversized = false;
+          remaining = remaining.slice(nl + 1);
+          continue;
+        }
+
+        const nl = remaining.indexOf('\n');
+        if (nl === -1) {
+          const nextBytes = Buffer.byteLength(buffer, 'utf8') + Buffer.byteLength(remaining, 'utf8');
+          if (nextBytes > maxLineBytes) {
+            buffer = '';
+            discardingOversized = true;
+            enqueueResponse(errorResponse(null, JSONRPC_INVALID_REQUEST, 'Invalid Request'));
+            return;
+          }
+          buffer += remaining;
+          return;
+        }
+
+        const segment = remaining.slice(0, nl);
+        const lineBytes = Buffer.byteLength(buffer, 'utf8') + Buffer.byteLength(segment, 'utf8');
+        if (lineBytes > maxLineBytes) {
+          buffer = '';
+          enqueueResponse(errorResponse(null, JSONRPC_INVALID_REQUEST, 'Invalid Request'));
+        } else {
+          const line = buffer + segment;
+          buffer = '';
+          enqueueLine(line);
+        }
+        remaining = remaining.slice(nl + 1);
       }
     };
 
     const onEnd = () => {
-      if (buffer.trim()) {
+      if (!discardingOversized && buffer.trim()) {
         enqueueLine(buffer);
-        buffer = '';
       }
+      buffer = '';
+      discardingOversized = false;
       finish();
     };
 
