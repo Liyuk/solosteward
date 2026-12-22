@@ -51,3 +51,16 @@ test('rollup groups by issue, harness, model and role with cache read/write tota
     reviewer: { calls: 1, inputTokens: 20, outputTokens: 2, cacheReadTokens: 50, cacheWriteTokens: 0, wallMs: 6, cost: 0.2 },
   });
 });
+
+test('rollup guards non-finite numeric fields and preserves unknown defaults for explicit undefined/null', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 800, role: 'developer', harness: undefined, mode: null, model: 'a', inputTokens: 10, outputTokens: 5, cacheReadTokens: null, cacheWriteTokens: undefined, wallMs: 20, cost: 0.5, at: 1 });
+  recordUsage(ledger, { issue: 800, role: 'developer', harness: null, mode: undefined, model: 'a', inputTokens: NaN, outputTokens: Infinity, cacheReadTokens: -Infinity, cacheWriteTokens: '7', wallMs: null, cost: undefined, at: 2 });
+
+  assert.deepEqual(rollup(ledger, 'harness'), {
+    unknown: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 20, cost: 0.5 },
+  });
+  assert.deepEqual(rollup(ledger, 'issue'), {
+    800: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 20, cost: 0.5 },
+  });
+});
