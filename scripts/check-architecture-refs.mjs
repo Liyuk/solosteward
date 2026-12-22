@@ -27,26 +27,72 @@ export async function checkArchitectureRefs({ doc, root, issueExists }) {
   return problems;
 }
 
+const MAX_RETRY_AFTER_MS = 10_000;
+
+function getHeader(res, name) {
+  const h = res?.headers;
+  if (!h) return null;
+  if (typeof h.get === 'function') return h.get(name);
+  const key = Object.keys(h).find((k) => k.toLowerCase() === name.toLowerCase());
+  return key ? h[key] : null;
+}
+
+async function isRateLimited(res) {
+  if (res.status === 429) return true;
+  if (res.status !== 403) return false;
+  const retryAfter = getHeader(res, 'retry-after');
+  if (retryAfter !== null && String(retryAfter).trim() !== '') return true;
+  if (String(getHeader(res, 'x-ratelimit-remaining') ?? '').trim() === '0') return true;
+  if (typeof res.text === 'function') {
+    try {
+      if (/rate limit/i.test(await res.text())) return true;
+    } catch {
+      // ignore body read failures
+    }
+  }
+  return false;
+}
+
+function retryDelayMs(res, fallbackMs) {
+  const raw = getHeader(res, 'retry-after');
+  if (raw !== null && String(raw).trim() !== '') {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  }
+  return fallbackMs;
+}
+
 /**
- * True when `#n` exists in `repo`. A 404 is false; any other HTTP error throws. A network-level failure (fetch rejects)
- * is retried after 1 s and 2 s, at most 3 attempts in total, then rethrown, so an outage is never read as a pass.
+ * True when `#n` exists in `repo`. A 404 is false; any other non-rate-limit HTTP error throws. Network-level failures
+ * (fetch rejects), HTTP 429, and rate-limited HTTP 403 responses are retried using Retry-After (capped) or a 1 s / 2 s
+ * backoff, at most 3 attempts in total, then rethrown, so an outage or rate limit is never read as a pass.
  */
 export async function githubIssueExists(repo, n, token = process.env.GITHUB_TOKEN, fetchFn = fetch, wait = (ms) => new Promise((r) => setTimeout(r, ms))) {
-  const init = { headers: { Accept: 'application/vnd.github+json', ...(token && { Authorization: `Bearer ${token}` }) } };
+  const init = {
+    headers: {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'solosteward',
+      ...(token && { Authorization: `Bearer ${token}` }),
+    },
+  };
   const backoff = [1000, 2000];
-  let res;
   for (let i = 0; ; i++) {
+    let res;
     try {
       res = await fetchFn(`https://api.github.com/repos/${repo}/issues/${n}`, init);
-      break;
     } catch (err) {
       if (i === backoff.length) throw err;
       await wait(backoff[i]);
+      continue;
     }
+    if (res.status === 404) return false;
+    if (res.ok) return true;
+    if (i < backoff.length && (await isRateLimited(res))) {
+      await wait(retryDelayMs(res, backoff[i]));
+      continue;
+    }
+    throw new Error(`issue #${n}: GitHub answered ${res.status}`);
   }
-  if (res.status === 404) return false;
-  if (!res.ok) throw new Error(`issue #${n}: GitHub answered ${res.status}`);
-  return true;
 }
 
 async function main() {
