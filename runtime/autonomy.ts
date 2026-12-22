@@ -35,6 +35,12 @@ export interface AutonomyTierResult {
   approver?: string;
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+
 // Errors name only the key or the file path, never host values or file content.
 async function readHost(path: string): Promise<Record<string, unknown>> {
   let text: string;
@@ -43,8 +49,8 @@ async function readHost(path: string): Promise<Record<string, unknown>> {
   let host: unknown;
   try { host = JSON.parse(text); }
   catch { throw new Error(`Host autonomy file is not valid JSON: ${path}`); }
-  if (host === null || typeof host !== 'object' || Array.isArray(host)) throw new Error(`Host autonomy file must contain a JSON object: ${path}`);
-  return host as Record<string, unknown>;
+  if (!isPlainObject(host)) throw new Error(`Host autonomy file must contain a JSON object: ${path}`);
+  return host;
 }
 
 // Tighten-only merge: lists intersect with the defaults, the TTL takes the minimum, and the approver may only move to owner.
@@ -53,8 +59,12 @@ export async function loadAutonomy({
   defaultsPath = DEFAULTS_PATH,
   hostPath = HOST_PATH,
 }: { defaultsPath?: string; hostPath?: string } = {}): Promise<{ autonomy: AutonomyConfig; ignored: string[] }> {
-  const defaults = JSON.parse(await readFile(defaultsPath, 'utf8')) as AutonomyConfig;
-  return mergeAutonomy(defaults, await readHost(hostPath));
+  const text = await readFile(defaultsPath, 'utf8');
+  let defaults: unknown;
+  try { defaults = JSON.parse(text); }
+  catch { throw new Error(`Defaults autonomy file is not valid JSON: ${defaultsPath}`); }
+  if (!isPlainObject(defaults)) throw new Error(`Defaults autonomy file must contain a JSON object: ${defaultsPath}`);
+  return mergeAutonomy(defaults as AutonomyConfig, await readHost(hostPath));
 }
 
 /** The tighten-only merge itself, shared with `roundtable init` so written overrides follow the same rules. */
@@ -62,8 +72,15 @@ export function mergeAutonomy(
   defaults: AutonomyConfig,
   host: Record<string, unknown>,
 ): { autonomy: AutonomyConfig; ignored: string[] } {
-  const autonomy: AutonomyConfig = { ...defaults };
-  const ignored: string[] = [];
+  if (!isPlainObject(defaults)) throw new Error('Defaults autonomy config must be a plain object');
+  if (!isPlainObject(host)) throw new Error('Host autonomy config must be a plain object');
+  const autonomy: AutonomyConfig = {
+    ...defaults,
+    kinds: [...defaults.kinds],
+    silentKinds: [...defaults.silentKinds],
+    silentPaths: [...defaults.silentPaths],
+  };
+  const ignored = new Set<string>();
   for (const [key, value] of Object.entries(host)) {
     if ((LIST_KEYS as readonly string[]).includes(key)) {
       if (!Array.isArray(value) || !value.every((entry): entry is string => typeof entry === 'string')) {
@@ -71,32 +88,68 @@ export function mergeAutonomy(
       }
       const defaultList = defaults[key] as string[];
       autonomy[key] = defaultList.filter((entry) => value.includes(entry));
-      ignored.push(...value.filter((entry) => !defaultList.includes(entry)).map((entry) => `${key}:${entry}`));
+      for (const entry of value) {
+        if (!defaultList.includes(entry)) ignored.add(`${key}:${entry}`);
+      }
     } else if (key === 'notifyTtlDays') {
       if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error(`Host autonomy value must be a number >= 0: ${key}`);
       autonomy[key] = Math.min(defaults[key], value);
     } else if (key === 'safetyApprover') {
       if (typeof value !== 'string') throw new Error(`Host autonomy value must be a string: ${key}`);
       if (value === 'owner' && defaults[key] === 'decider') autonomy[key] = value;
-      else ignored.push(key);
+      else ignored.add(key);
     } else {
-      ignored.push(key);
+      ignored.add(key);
     }
   }
-  return { autonomy, ignored };
+  return { autonomy, ignored: [...ignored] };
 }
 
 // Glob segments: `**` matches any depth (including zero segments), `*` matches within one segment.
-const segmentMatches = (pattern: string, segment: string): boolean =>
-  new RegExp(`^${pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')}$`).test(segment);
+const segmentMatches = (pattern: string, segment: string): boolean => {
+  const collapsed = pattern.replace(/\*+/g, '*');
+  return new RegExp(`^${collapsed.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')}$`).test(segment);
+};
 
-function matchSegments(patterns: string[], segments: string[]): boolean {
-  if (patterns.length === 0) return segments.length === 0;
-  if (patterns[0] === '**') return matchSegments(patterns.slice(1), segments) || (segments.length > 0 && matchSegments(patterns, segments.slice(1)));
-  return segments.length > 0 && segmentMatches(patterns[0], segments[0]) && matchSegments(patterns.slice(1), segments.slice(1));
+function normalizeSegments(raw: string, collapseDoubleStar = false): string[] | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0')) return null;
+  const unified = raw.replace(/\\/g, '/');
+  if (unified.startsWith('/') || /^[A-Za-z]:/.test(unified)) return null;
+  const segments: string[] = [];
+  for (const part of unified.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') return null;
+    if (collapseDoubleStar && part === '**' && segments[segments.length - 1] === '**') continue;
+    segments.push(part);
+  }
+  return segments.length > 0 ? segments : null;
 }
 
-const globMatches = (path: string, glob: string): boolean => matchSegments(glob.split('/'), path.split('/'));
+function matchSegments(patterns: string[], segments: string[]): boolean {
+  let dp = new Array<boolean>(segments.length + 1).fill(false);
+  dp[0] = true;
+  for (const pattern of patterns) {
+    const next = new Array<boolean>(segments.length + 1).fill(false);
+    if (pattern === '**') {
+      for (let j = 0; j <= segments.length; j++) {
+        next[j] = dp[j] || (j > 0 && next[j - 1]);
+      }
+    } else {
+      for (let j = 1; j <= segments.length; j++) {
+        next[j] = dp[j - 1] && segmentMatches(pattern, segments[j - 1]);
+      }
+    }
+    dp = next;
+  }
+  return dp[segments.length];
+}
+
+export function globMatches(path: string, glob: string): boolean {
+  const pathSegments = normalizeSegments(path, false);
+  const globSegments = normalizeSegments(glob, true);
+  if (!pathSegments || !globSegments) return false;
+  return matchSegments(globSegments, pathSegments);
+}
 
 const approve = (reasons: string[]): AutonomyTierResult => ({ tier: 'approve-first', reasons });
 
