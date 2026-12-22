@@ -13,10 +13,22 @@ import type { LaneState, ProjectState, TokenUse } from './registry.ts';
 /** Files whose change requires recorded escalation-model approval before auto-merge. */
 export const SAFETY_FILE = /^(?:\.githooks\/|.*(?:^|\/)(?:pre-push|limits|policy)(?:\.|$)|bin\/gh$|runtime\/lib\/guard[^/]*|\.github\/workflows\/|scripts\/check\.mjs$|runtime\/goals\.json$)/i;
 
+function normalizeSafetyPath(path: string): string {
+  return path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+}
+
 /** De-duplicated, sorted safety-file paths from a list of changed paths. */
 export function safetyFiles(paths: unknown): string[] {
   if (!Array.isArray(paths)) throw new TypeError('Changed file paths must be an array');
-  return [...new Set(paths.filter((path): path is string => typeof path === 'string' && SAFETY_FILE.test(path)))].sort();
+  const matched = new Set<string>();
+  for (const path of paths) {
+    if (typeof path !== 'string') continue;
+    const normalized = normalizeSafetyPath(path);
+    if (SAFETY_FILE.test(normalized)) {
+      matched.add(normalized);
+    }
+  }
+  return [...matched].sort();
 }
 
 export type BudgetLimits = {
@@ -107,12 +119,23 @@ export function sumLaneTokens(tokens: readonly TokenUse[]): number {
   return sum;
 }
 
+function nonNegativeFinite(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  return 0;
+}
+
+function finiteTimestampMs(nowMs: number): number {
+  return typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+}
+
 export function utcDateString(nowMs: number): string {
-  return new Date(nowMs).toISOString().slice(0, 10);
+  return new Date(finiteTimestampMs(nowMs)).toISOString().slice(0, 10);
 }
 
 export function nextUtcMidnightIso(nowMs: number): string {
-  const d = new Date(nowMs);
+  const d = new Date(finiteTimestampMs(nowMs));
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0)).toISOString();
 }
 
@@ -134,12 +157,14 @@ export function checkDailyBudgetExhausted(
 ): string | null {
   const limits = resolveBudgetLimits(config);
   const today = utcDateString(nowMs);
-  const daily = state.dailyBudget?.date === today ? state.dailyBudget : { date: today, invocations: 0, tokens: 0 };
-  if (daily.invocations >= limits.maxDailyInvocations) {
-    return `budget circuit breaker tripped (daily invocations ${daily.invocations}/${limits.maxDailyInvocations} on ${today})`;
+  const daily = state.dailyBudget?.date === today ? state.dailyBudget : null;
+  const invocations = nonNegativeFinite(daily?.invocations);
+  const tokens = nonNegativeFinite(daily?.tokens);
+  if (invocations >= limits.maxDailyInvocations) {
+    return `budget circuit breaker tripped (daily invocations ${invocations}/${limits.maxDailyInvocations} on ${today})`;
   }
-  if (daily.tokens >= limits.maxDailyTokens) {
-    return `budget circuit breaker tripped (daily tokens ${daily.tokens}/${limits.maxDailyTokens} on ${today})`;
+  if (tokens >= limits.maxDailyTokens) {
+    return `budget circuit breaker tripped (daily tokens ${tokens}/${limits.maxDailyTokens} on ${today})`;
   }
   return null;
 }
@@ -174,27 +199,27 @@ export function checkBudgetLimits(input: {
     };
   }
   const today = utcDateString(input.nowMs);
-  const daily = input.state.dailyBudget?.date === today
-    ? input.state.dailyBudget
-    : { date: today, invocations: 0, tokens: 0 };
-  if (daily.invocations >= limits.maxDailyInvocations) {
+  const daily = input.state.dailyBudget?.date === today ? input.state.dailyBudget : null;
+  const dailyInvocations = nonNegativeFinite(daily?.invocations);
+  const dailyTokens = nonNegativeFinite(daily?.tokens);
+  if (dailyInvocations >= limits.maxDailyInvocations) {
     return {
       tripped: true,
       scope: 'daily',
       metric: 'invocations',
-      used: daily.invocations,
+      used: dailyInvocations,
       limit: limits.maxDailyInvocations,
-      reason: `budget circuit breaker tripped (daily invocations ${daily.invocations}/${limits.maxDailyInvocations} on ${today})`,
+      reason: `budget circuit breaker tripped (daily invocations ${dailyInvocations}/${limits.maxDailyInvocations} on ${today})`,
     };
   }
-  if (daily.tokens >= limits.maxDailyTokens) {
+  if (dailyTokens >= limits.maxDailyTokens) {
     return {
       tripped: true,
       scope: 'daily',
       metric: 'tokens',
-      used: daily.tokens,
+      used: dailyTokens,
       limit: limits.maxDailyTokens,
-      reason: `budget circuit breaker tripped (daily tokens ${daily.tokens}/${limits.maxDailyTokens} on ${today})`,
+      reason: `budget circuit breaker tripped (daily tokens ${dailyTokens}/${limits.maxDailyTokens} on ${today})`,
     };
   }
   return { tripped: false };
@@ -206,11 +231,12 @@ export function recordDailyBudgetUsage(
   nowMs: number,
 ): void {
   const today = utcDateString(nowMs);
-  if (state.dailyBudget?.date !== today) {
-    state.dailyBudget = { date: today, invocations: 0, tokens: 0 };
-  }
-  state.dailyBudget.invocations += 1;
-  state.dailyBudget.tokens += tokenCount(tokens);
+  const prev = state.dailyBudget?.date === today ? state.dailyBudget : null;
+  state.dailyBudget = {
+    date: today,
+    invocations: nonNegativeFinite(prev?.invocations) + 1,
+    tokens: nonNegativeFinite(prev?.tokens) + tokenCount(tokens),
+  };
 }
 
 export type WorktreeSnapshot = {
@@ -242,12 +268,13 @@ export function detectWorktreeMutation(before: WorktreeSnapshot, after: Worktree
   const beforeLines = normalizeStatusLines(before.status);
   const afterLines = normalizeStatusLines(after.status);
   const beforeSet = new Set(beforeLines);
+  const afterSet = new Set(afterLines);
   const statusChanged =
     beforeLines.length !== afterLines.length
     || beforeLines.some((line, index) => line !== afterLines[index]);
-  const mutatedLines = statusChanged
-    ? afterLines.filter((line) => !beforeSet.has(line))
-    : [];
+  const addedLines = afterLines.filter((line) => !beforeSet.has(line));
+  const removedLines = beforeLines.filter((line) => !afterSet.has(line));
+  const mutatedLines = statusChanged ? [...addedLines, ...removedLines] : [];
   const effectiveLines = mutatedLines.length > 0 ? mutatedLines : (statusChanged ? afterLines : []);
   const changedPaths = [...new Set(effectiveLines.map(extractPorcelainPath).filter(Boolean))];
   const mutated = headChanged || statusChanged;
