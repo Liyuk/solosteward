@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { boundReviewDiff, MAX_REVIEW_DIFF_BYTES, runLaneCycle } from '../../runtime/lanes.ts';
+import { boundReviewDiff, MAX_REVIEW_DIFF_BYTES, runLaneCycle, summarizeDiffStat } from '../../runtime/lanes.ts';
 import { defaultProjectConfig } from '../../runtime/project-config.ts';
 import { emptyState } from '../../runtime/registry.ts';
 
@@ -61,6 +61,98 @@ test('boundReviewDiff truncates oversized non-deleted diffs and multi-byte UTF-8
   const bounded = boundReviewDiff(bigAdded);
   assert.ok(Buffer.byteLength(bounded, 'utf8') <= MAX_REVIEW_DIFF_BYTES);
   assert.match(bounded, /\[diff truncated: \d+ bytes exceeded \d+ byte inline limit\. Inspect the full diff in the worktree via `git diff`\.\]/);
+});
+
+test('boundReviewDiff does not collapse modified files adding ++ /dev/null and counts --- hunk lines in deleted files', () => {
+  const deletedSql = [
+    'diff --git a/legacy/old.sql b/legacy/old.sql',
+    'deleted file mode 100644',
+    'index 1111111..0000000',
+    '--- a/legacy/old.sql',
+    '+++ /dev/null',
+    '@@ -1,3 +0,0 @@',
+    '--- header comment',
+    '-SELECT 1;',
+    '--- trailing comment',
+    '',
+  ].join('\n');
+  const modifiedPlusPlus = [
+    'diff --git a/docs/notes.txt b/docs/notes.txt',
+    'index 1111111..2222222 100644',
+    '--- a/docs/notes.txt',
+    '+++ b/docs/notes.txt',
+    '@@ -1,1 +1,3 @@',
+    ' existing',
+    '+++ /dev/null',
+    '+deleted file mode 100644',
+    '',
+  ].join('\n');
+  const combined = deletedSql + modifiedPlusPlus;
+  const maxBytes = Buffer.byteLength(combined, 'utf8') - 1;
+
+  const bounded = boundReviewDiff(combined, maxBytes);
+  assert.ok(Buffer.byteLength(bounded, 'utf8') <= maxBytes);
+  assert.match(bounded, /deleted file hunk collapsed \(3 deleted lines\)/);
+  assert.ok(bounded.includes('diff --git a/docs/notes.txt b/docs/notes.txt'));
+  assert.ok(bounded.includes('+++ /dev/null'));
+  assert.ok(bounded.includes('+deleted file mode 100644'));
+});
+
+test('summarizeDiffStat counts +++ / --- hunk lines accurately and parses git-quoted headers', () => {
+  const diff = [
+    'diff --git "a/path with spaces.txt" "b/path with spaces.txt"',
+    'index 1111111..2222222 100644',
+    '--- "a/path with spaces.txt"',
+    '+++ "b/path with spaces.txt"',
+    '@@ -1,2 +1,2 @@',
+    '--- old SQL comment',
+    '+++ ++ new marker',
+    '+normal addition',
+    'diff --git "a/dir/\\"quoted\\"\\\\file.txt" "b/dir/\\"quoted\\"\\\\file.txt"',
+    'index 1111111..2222222 100644',
+    '--- "a/dir/\\"quoted\\"\\\\file.txt"',
+    '+++ "b/dir/\\"quoted\\"\\\\file.txt"',
+    '@@ -1,0 +1,1 @@',
+    '+hello',
+    'diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"',
+    'index 1111111..2222222 100644',
+    '--- "a/caf\\303\\251.txt"',
+    '+++ "b/caf\\303\\251.txt"',
+    '@@ -1,1 +1,0 @@',
+    '-bye',
+    'diff --git a/plain.txt "b/with\\"quote.txt"',
+    'similarity index 100%',
+    'rename from plain.txt',
+    'rename to "with\\"quote.txt"',
+    'diff --git "a/with\\"quote.txt" b/plain2.txt',
+    'similarity index 100%',
+    'rename from "with\\"quote.txt"',
+    'rename to plain2.txt',
+    '',
+  ].join('\n');
+
+  const stat = summarizeDiffStat(diff);
+  assert.equal(stat, [
+    ' path with spaces.txt | 3 (+2/-1)',
+    ' dir/"quoted"\\file.txt | 1 (+1/-0)',
+    ' café.txt | 1 (+0/-1)',
+    ' with"quote.txt | 0 (+0/-0)',
+    ' plain2.txt | 0 (+0/-0)',
+    ' 5 files changed, 3 insertions(+), 2 deletions(-)',
+  ].join('\n'));
+});
+
+test('boundReviewDiff does not split UTF-16 surrogate pairs when truncating without newline fallback', () => {
+  const emojiDiff = '😀'.repeat(100);
+  const originalBytes = Buffer.byteLength(emojiDiff, 'utf8');
+  for (let offset = 0; offset < 4; offset += 1) {
+    const maxBytes = 200 + offset;
+    const bounded = boundReviewDiff(emojiDiff, maxBytes);
+    assert.ok(Buffer.byteLength(bounded, 'utf8') <= maxBytes);
+    assert.equal(Buffer.from(bounded, 'utf8').toString('utf8'), bounded);
+    assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(bounded));
+    assert.match(bounded, new RegExp(`\\[diff truncated: ${originalBytes} bytes exceeded ${maxBytes} byte inline limit\\.`));
+  }
 });
 
 test('review() bounds a >1.6 MB PR diff before spawning agy reviewer', async () => {

@@ -112,7 +112,7 @@ function setupReviewScenario(t, onHarness) {
     async defaultBranch() { return 'main'; },
     async defaultHead() { return 'sha-main'; },
     async createIssue() { throw new Error('unexpected createIssue'); },
-    async diff() { return 'diff --git a/runtime/lanes.ts b/runtime/lanes.ts\n+ok\n'; },
+    async diff() { return 'diff --git a/runtime/lanes.ts b/runtime/lanes.ts\n@@ -1,0 +1,1 @@\n+ok\n'; },
   };
 
   let headSeq = 1;
@@ -126,7 +126,7 @@ function setupReviewScenario(t, onHarness) {
       pr.headSha = `sha-head-${headSeq}`;
       return pr.headSha;
     },
-    async diff() { return 'diff --git a/runtime/lanes.ts b/runtime/lanes.ts\n+ok\n'; },
+    async diff() { return 'diff --git a/runtime/lanes.ts b/runtime/lanes.ts\n@@ -1,0 +1,1 @@\n+ok\n'; },
     async pushLane() {},
     async updateFromDefault() { return { status: 'clean', head: pr.headSha }; },
   };
