@@ -319,14 +319,14 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-async function atomicWriteFile(path: string, content: string): Promise<void> {
+async function writeJsonAtomic(path: string, content: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
-  const tmpPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  const tmp = `${path}.${randomUUID()}.tmp`;
   try {
-    await writeFile(tmpPath, content, 'utf8');
-    await rename(tmpPath, path);
+    await writeFile(tmp, content, 'utf8');
+    await rename(tmp, path);
   } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    await rm(tmp, { force: true }).catch(() => undefined);
     throw err;
   }
 }
@@ -342,7 +342,7 @@ export async function loadRegistry(home: string): Promise<RegistryFile> {
 }
 
 export async function saveRegistry(home: string, registry: RegistryFile): Promise<void> {
-  await atomicWriteFile(registryPath(home), `${JSON.stringify(registry, null, 2)}\n`);
+  await writeJsonAtomic(registryPath(home), `${JSON.stringify(registry, null, 2)}\n`);
 }
 
 export async function addProject(home: string, record: Omit<ProjectRecord, 'addedAt'> & { addedAt?: string }): Promise<ProjectRecord> {
@@ -505,7 +505,7 @@ export async function loadState(home: string, slug: string, config?: ProjectConf
 }
 
 export async function saveState(home: string, slug: string, state: ProjectState): Promise<void> {
-  await atomicWriteFile(join(projectDir(home, slug), 'state.json'), `${JSON.stringify(state, null, 2)}\n`);
+  await writeJsonAtomic(join(projectDir(home, slug), 'state.json'), `${JSON.stringify(state, null, 2)}\n`);
 }
 
 export async function appendProjectLog(home: string, slug: string, line: string): Promise<void> {
@@ -605,7 +605,7 @@ export async function readPendingPin(home: string): Promise<PendingPin | null> {
 }
 
 export async function writePendingPin(home: string, pending: PendingPin | null): Promise<void> {
-  await atomicWriteFile(pendingPinPath(home), pending ? `${JSON.stringify(pending)}\n` : '{}\n');
+  await writeJsonAtomic(pendingPinPath(home), pending ? `${JSON.stringify(pending)}\n` : '{}\n');
 }
 
 const VALID_SESSION_STATUSES = new Set<SupervisorSessionStatus>(['idle', 'running', 'stopped', 'error']);
@@ -634,7 +634,7 @@ export async function loadSupervisorSession(home: string, supervisor?: string): 
 }
 
 export async function saveSupervisorSession(home: string, session: SupervisorSession, supervisor?: string): Promise<void> {
-  await atomicWriteFile(supervisorSessionPath(home, supervisor), `${JSON.stringify(session, null, 2)}\n`);
+  await writeJsonAtomic(supervisorSessionPath(home, supervisor), `${JSON.stringify(session, null, 2)}\n`);
 }
 
 export async function clearSupervisorSession(home: string, supervisor?: string): Promise<void> {
