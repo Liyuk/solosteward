@@ -57,8 +57,9 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
   );
   let saving: Promise<void> = Promise.resolve();
   const save = () => {
-    saving = saving.then(() => deps.save());
-    return saving;
+    const next = saving.catch(() => undefined).then(() => deps.save());
+    saving = next;
+    return next;
   };
   const excerpts = new Map<string, string>();
   const safeHead = async (worktree: string, fallback: string | null): Promise<string | null> => {
