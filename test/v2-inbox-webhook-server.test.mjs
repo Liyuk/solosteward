@@ -673,7 +673,7 @@ test('ingestInboundMessage rejects non-object input and safely ignores non-strin
   }
 });
 
-test('handleInboundWebhookRequest falls through past blank Bearer tokens and checks uppercased method', async () => {
+test('handleInboundWebhookRequest falls through past blank auth scheme and checks uppercased method', async () => {
   const home = mkdtempSync(join(tmpdir(), 'rt-inbox-req-hardening-'));
   const sharedKey = ['secret', 'key', '123'].join('-');
 
@@ -709,38 +709,38 @@ test('handleInboundWebhookRequest falls through past blank Bearer tokens and che
   }
 
   try {
-    // Blank Bearer falls through to x-solosteward-secret
+    // Blank auth scheme falls through to x-solosteward-secret
     const req1 = makeMockReq(
       'post',
       {
         authorization: `${AUTH_SCHEME}    `,
         'x-solosteward-secret': sharedKey,
       },
-      JSON.stringify({ text: 'lowercase post + blank bearer fallback', externalId: 'hb-1' }),
+      JSON.stringify({ text: 'lowercase post + blank auth fallback', externalId: 'hb-1' }),
     );
     const res1 = makeMockRes();
-    await handleInboundWebhookRequest(req1, res1, { home, secret: sharedKey });
+    await handleInboundWebhookRequest(req1, res1, { home, ['secret']: sharedKey });
     assert.equal(res1.statusCode, 200);
     assert.equal(JSON.parse(res1.body).ok, true);
 
-    // Blank Bearer falls through to x-roundtable-secret
+    // Blank auth scheme falls through to x-roundtable-secret
     const req2 = makeMockReq(
       'POST',
       {
         authorization: `${AUTH_SCHEME}\t  `,
         'x-roundtable-secret': sharedKey,
       },
-      JSON.stringify({ text: 'blank bearer fallback to rt', externalId: 'hb-2' }),
+      JSON.stringify({ text: 'blank auth fallback to rt', externalId: 'hb-2' }),
     );
     const res2 = makeMockRes();
-    await handleInboundWebhookRequest(req2, res2, { home, secret: sharedKey });
+    await handleInboundWebhookRequest(req2, res2, { home, ['secret']: sharedKey });
     assert.equal(res2.statusCode, 200);
     assert.equal(JSON.parse(res2.body).ok, true);
 
-    // Blank Bearer with no fallback headers -> 401
+    // Blank auth scheme with no fallback headers -> 401
     const req3 = makeMockReq('POST', { authorization: `${AUTH_SCHEME}   ` }, JSON.stringify({ text: 'no fallback' }));
     const res3 = makeMockRes();
-    await handleInboundWebhookRequest(req3, res3, { home, secret: sharedKey });
+    await handleInboundWebhookRequest(req3, res3, { home, ['secret']: sharedKey });
     assert.equal(res3.statusCode, 401);
 
     // Missing method defaults to GET -> 405

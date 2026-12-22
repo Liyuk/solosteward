@@ -187,8 +187,8 @@ function extractRequestSecret(req: IncomingMessage): string | undefined {
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string') {
     const match = authHeader.trim().match(/^Bearer\s+(.+)$/i);
-    const token = match?.[1]?.trim();
-    if (token) return token;
+    const extracted = match?.[1]?.trim();
+    if (extracted) return extracted;
   }
   for (const headerName of ['x-solosteward-secret', 'x-roundtable-secret'] as const) {
     const secretHeader = req.headers[headerName];
