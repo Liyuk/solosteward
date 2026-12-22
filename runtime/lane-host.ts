@@ -12,6 +12,8 @@ export async function createLaneServices(
   const git = await createGitClient({ workspace: checkout, env, worktreesRoot });
   const laneGit: LaneGit = {
     ensureWorktree: (issue, branch) => git.ensureWorktree(issue, branch),
+    removeWorktree: (issue, branch) => git.removeWorktree(issue, branch),
+    pruneWorktrees: (activeIssues) => git.pruneWorktrees(activeIssues),
     head: (worktree) => git.head(worktree),
     ahead: (worktree, baseRef) => git.ahead(worktree, baseRef),
     changedFiles: (worktree, baseRef) => git.changedFiles(worktree, baseRef),

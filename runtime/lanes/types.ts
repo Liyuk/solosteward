@@ -56,6 +56,8 @@ export type LaneForge = {
 
 export type LaneGit = {
   ensureWorktree(issue: number, branch: string): Promise<string>;
+  removeWorktree?(issue: number, branch?: string): Promise<void>;
+  pruneWorktrees?(activeIssues: Set<number>): Promise<number>;
   head(worktree: string): Promise<string>;
   ahead(worktree: string, baseRef: string): Promise<boolean>;
   changedFiles(worktree: string, baseRef: string): Promise<string[]>;
