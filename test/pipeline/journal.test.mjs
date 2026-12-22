@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -146,10 +153,29 @@ test('parseInboxLine rejects malformed row and applied records with TypeError', 
   }
 });
 
-test('markApplied throws TypeError for empty or non-string ids', () => {
+test('markApplied throws TypeError for empty or non-string ids without writing to disk', () => {
   const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
   const inbox = openInbox(root);
   for (const bad of ['', null, undefined, 123, {}]) {
     assert.throws(() => inbox.markApplied(bad), TypeError);
   }
+  assert.equal(existsSync(inbox.path), false);
+});
+
+test('openInbox preserves first row on reload when duplicate row ids appear in the journal', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const first = { type: 'row', id: 'dup:1', kind: 'poll', body: { seq: 1 }, at: 10 };
+  const middle = { type: 'row', id: 'mid:1', kind: 'timer', body: { seq: 'mid' }, at: 15 };
+  const duplicate = { type: 'row', id: 'dup:1', kind: 'fix', body: { seq: 2 }, at: 20 };
+  mkdirSync(defaultStateDir(root), { recursive: true });
+  writeFileSync(
+    inboxPath(root),
+    `${JSON.stringify(first)}\n${JSON.stringify(middle)}\n${JSON.stringify(duplicate)}\n`,
+  );
+  const inbox = openInbox(root);
+  assert.deepEqual(inbox.row('dup:1'), { id: 'dup:1', kind: 'poll', body: { seq: 1 } });
+  assert.deepEqual(inbox.rows(), [
+    { id: 'dup:1', kind: 'poll', body: { seq: 1 } },
+    { id: 'mid:1', kind: 'timer', body: { seq: 'mid' } },
+  ]);
 });
