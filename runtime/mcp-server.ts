@@ -205,7 +205,7 @@ function requiredNonEmptyString(args: Record<string, unknown>, key: string): str
 function optionalNonNegativeInt(args: Record<string, unknown>, key: string): number | undefined {
   const value = args[key];
   if (value === undefined) return undefined;
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
     throw new TypeError(`${key} must be a non-negative integer`);
   }
   return value;
@@ -566,6 +566,7 @@ export async function runMcpServer(opts: McpServerOptions): Promise<number> {
 
   const enqueueResponse = (response: JsonRpcResponse) => {
     queue = queue.then(() => {
+      if (opts.abortSignal?.aborted) return;
       stdout.write(`${JSON.stringify(response)}\n`);
     }).catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
@@ -577,7 +578,9 @@ export async function runMcpServer(opts: McpServerOptions): Promise<number> {
     const trimmed = line.replace(/\r$/, '');
     if (!trimmed.trim()) return;
     queue = queue.then(async () => {
+      if (opts.abortSignal?.aborted) return;
       const response = await handleMessage(trimmed);
+      if (opts.abortSignal?.aborted) return;
       if (response) {
         stdout.write(`${JSON.stringify(response)}\n`);
       }
