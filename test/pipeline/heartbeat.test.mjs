@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -211,6 +211,102 @@ test('heartbeat throttles to once per 15 minutes except always writes on first c
   // 15 minutes later: writes again.
   await runLoop({ ...baseCtx, usagePauseAt: new Date(t0.getTime() + 15 * 60_000) });
   assert.equal(forge.updates.length, 2);
+});
+
+test('first-cycle heartbeat failure retries on next cycle even with recent heartbeat.json', async (t) => {
+  const layout = makeLayout(t);
+  const t0 = new Date('2026-12-08T03:30:00.000Z');
+  const prevTs = new Date(t0.getTime() - 2 * 60_000).toISOString();
+  const hbPath = join(layout.workspace, '.roundtable', 'state', 'heartbeat.json');
+  writeFileSync(hbPath, JSON.stringify({ timestamp: prevTs }));
+
+  let remainingFailures = 1;
+  const updates = [];
+  const forge = {
+    async listOpenIssues() { return []; },
+    async getIssue() { return null; },
+    async addComment() {},
+    async findPullRequestForBranch() { return null; },
+    async createPullRequest() { return { number: 1 }; },
+    async updateIssueBody(number, body) {
+      if (remainingFailures > 0) {
+        remainingFailures -= 1;
+        throw new Error('transient failure');
+      }
+      updates.push({ number, body });
+    },
+  };
+  const stderr = captureStream();
+  const baseCtx = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: baseSettings({ heartbeat: { issue: 11 } }),
+    pathEntries: layout.pathEntries,
+    forge,
+    usagePercent: async () => 10,
+    stdout: captureStream().stream,
+    stderr: stderr.stream,
+  };
+
+  // First cycle fails: workspace must not be marked seen, heartbeat.json untouched.
+  assert.equal(await runLoop({ ...baseCtx, usagePauseAt: t0 }), 0);
+  assert.equal(updates.length, 0);
+  assert.match(stderr.text(), /solosteward: heartbeat edit failed: transient failure/);
+  assert.equal(JSON.parse(readFileSync(hbPath, 'utf8')).timestamp, prevTs);
+
+  // Next cycle 1 minute later (within throttle window): retried because first cycle did not succeed.
+  const t1 = new Date(t0.getTime() + 60_000);
+  assert.equal(await runLoop({ ...baseCtx, usagePauseAt: t1 }), 0);
+  assert.equal(updates.length, 1);
+  assert.equal(JSON.parse(readFileSync(hbPath, 'utf8')).timestamp, t1.toISOString());
+
+  // Subsequent cycle 4 minutes later: now throttled.
+  const t2 = new Date(t1.getTime() + 4 * 60_000);
+  assert.equal(await runLoop({ ...baseCtx, usagePauseAt: t2 }), 0);
+  assert.equal(updates.length, 1);
+});
+
+test('heartbeat writes timestamp atomically without leaving stray temp files on success or rename error', async (t) => {
+  const layout = makeLayout(t);
+  const stateDir = join(layout.workspace, '.roundtable', 'state');
+  const forge = makeForge();
+  const code = await runLoop({
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: baseSettings({ heartbeat: { issue: 12 } }),
+    pathEntries: layout.pathEntries,
+    forge,
+    usagePercent: async () => 10,
+    usagePauseAt: new Date('2026-12-08T05:00:00.000Z'),
+    stdout: captureStream().stream,
+    stderr: captureStream().stream,
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(readdirSync(stateDir), ['heartbeat.json']);
+  assert.equal(
+    JSON.parse(readFileSync(join(stateDir, 'heartbeat.json'), 'utf8')).timestamp,
+    '2026-12-08T05:00:00.000Z',
+  );
+
+  // Simulate rename failure by making heartbeat.json a directory in a fresh workspace.
+  const failLayout = makeLayout(t);
+  const failStateDir = join(failLayout.workspace, '.roundtable', 'state');
+  mkdirSync(join(failStateDir, 'heartbeat.json'));
+  const failStderr = captureStream();
+  const failCode = await runLoop({
+    workspace: failLayout.workspace,
+    entryPath: failLayout.entryPath,
+    settings: baseSettings({ heartbeat: { issue: 13 } }),
+    pathEntries: failLayout.pathEntries,
+    forge: makeForge(),
+    usagePercent: async () => 10,
+    usagePauseAt: new Date('2026-12-08T05:05:00.000Z'),
+    stdout: captureStream().stream,
+    stderr: failStderr.stream,
+  });
+  assert.equal(failCode, 0);
+  assert.match(failStderr.text(), /solosteward: heartbeat edit failed:/);
+  assert.deepEqual(readdirSync(failStateDir), ['heartbeat.json']);
 });
 
 test('failed heartbeat edit logs one stderr line and never stops the loop or journals', async (t) => {
