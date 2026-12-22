@@ -26,6 +26,13 @@ export type ControlWakeResult = {
   skippedActions?: Array<{ type: SupervisorAction['type']; issue?: number; reason: string }>;
 };
 
+export type SupervisorFallbackCandidate = {
+  adapter: HarnessAdapter;
+  harness: string;
+  model: string;
+  effort?: string;
+};
+
 export type SupervisorBinding = {
   adapter: HarnessAdapter;
   model: string;
@@ -33,6 +40,7 @@ export type SupervisorBinding = {
   worktree: string;
   timeoutSec?: number;
   contextThresholdTokens?: number;
+  fallbackChain?: SupervisorFallbackCandidate[];
 };
 
 export interface OutboxSink {

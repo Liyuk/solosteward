@@ -1,9 +1,8 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { runWithPolicy } from '../harness.ts';
 import { clipRedacted, failureSignature, oneLine, redactDiff } from '../redact.ts';
 import type { LaneState } from '../registry.ts';
-import { failureCause, isTestPath, promptFor, remember, resumeContext, runSpawn } from './helpers.ts';
+import { failureCause, isTestPath, promptFor, remember, resumeContext, runLaneHarness, runSpawn } from './helpers.ts';
 import { blockOrRecover, needIssue, worktreeFor } from './reconcile.ts';
 import type { LaneRuntime, Step } from './types.ts';
 
@@ -19,7 +18,7 @@ export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step>
   ].filter(Boolean).join('\n\n');
   const headBefore = await rt.safeHead(worktree, lane.head);
   const started = rt.nowMs();
-  const outcome = await runWithPolicy(rt.harnessFor('implementer'), {
+  const { outcome, model } = await runLaneHarness(rt, lane, 'implement', 'implementer', {
     role: 'implementer',
     prompt: promptFor('implementer', issue, extra),
     worktree,
@@ -27,9 +26,8 @@ export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step>
     model: rt.config.roles.implementer.model,
     effort: rt.config.roles.implementer.effort,
     timeoutSec,
-  }, { fallbackModel: rt.config.fallbackModel, escalationModel: rt.config.escalationModel, failedRounds: lane.failedRounds });
+  });
   const durationMs = Math.max(0, rt.nowMs() - started);
-  const model = rt.effectiveModel('implementer', lane.failedRounds);
   await remember(lane, 'implement', outcome);
   if (outcome.result.status !== 'ok') {
     const headAfter = await rt.safeHead(worktree, headBefore);
@@ -181,7 +179,7 @@ export async function fix(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   ].filter(Boolean).join('\n\n');
   const headBefore = await rt.safeHead(worktree, lane.head);
   const started = rt.nowMs();
-  const outcome = await runWithPolicy(rt.harnessFor('fixer'), {
+  const { outcome, model } = await runLaneHarness(rt, lane, 'fix', 'fixer', {
     role: 'fixer',
     prompt: promptFor('fixer', issue, extra),
     worktree,
@@ -189,9 +187,8 @@ export async function fix(rt: LaneRuntime, lane: LaneState): Promise<Step> {
     model: rt.config.roles.fixer.model,
     effort: rt.config.roles.fixer.effort,
     timeoutSec,
-  }, { fallbackModel: rt.config.fallbackModel, escalationModel: rt.config.escalationModel, failedRounds: lane.failedRounds });
+  });
   const durationMs = Math.max(0, rt.nowMs() - started);
-  const model = rt.effectiveModel('fixer', lane.failedRounds);
   await remember(lane, 'fix', outcome);
   if (outcome.result.status !== 'ok') {
     const headAfter = await rt.safeHead(worktree, headBefore);

@@ -1,5 +1,5 @@
 /** One superagent call turns an rt:requirement + rt:go issue into child issues. */
-import { runWithPolicy, type HarnessAdapter } from './harness.ts';
+import { runWithPolicy, type FallbackCandidate, type HarnessAdapter } from './harness.ts';
 import { issueHasLabel } from './intake.ts';
 import { listedPaths, type IssueCard, type LaneForge } from './lanes.ts';
 import type { ProjectConfig } from './project-config.ts';
@@ -61,6 +61,7 @@ export async function splitOpenRequirements(input: {
   worktree: string;
   inbox?: SupervisorInbox;
   slug?: string;
+  fallbackChain?: FallbackCandidate[];
 }): Promise<number> {
   let filed = 0;
   const issues = await input.forge.listIssues();
@@ -81,6 +82,7 @@ export async function splitOpenRequirements(input: {
       fallbackModel: input.config.fallbackModel,
       escalationModel: input.config.escalationModel,
       failedRounds: 0,
+      fallbackChain: input.fallbackChain,
     });
     if (outcome.result.status !== 'ok') continue;
     const payload = parseSplitPayload(outcome.result);

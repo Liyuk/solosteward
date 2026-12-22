@@ -23,6 +23,8 @@ export type RoleConfig = {
   jsonSchema?: boolean;
 };
 
+export type FallbackChainEntry = RoleConfig;
+
 /**
  * Built-in CLI harness presets that expand to `harness: 'command'` with a
  * default command template using `{model}`, `{worktree}`, `{promptFile}`, and
@@ -46,6 +48,7 @@ export type ProjectConfig = {
   roles: Record<LaneRoleName, RoleConfig> & { supervisor?: RoleConfig };
   fallbackModel?: string;
   escalationModel?: string;
+  fallbackChain?: FallbackChainEntry[];
   pinAfterMerge: boolean;
   quotaFiveHourMin: number;
   quotaWeeklyMin: number;
@@ -56,6 +59,7 @@ export type ProjectConfig = {
 
 export type GlobalConfig = {
   supervisor?: RoleConfig;
+  fallbackChain?: FallbackChainEntry[];
 };
 
 const CONFIG_FILES = [
@@ -166,14 +170,64 @@ function parseScalar(scalar: string): Yaml {
   return scalar;
 }
 
+function isUnquotedMapEntry(text: string): { key: string; rest: string } | null {
+  if (!text || text.startsWith('"') || text.startsWith("'")) return null;
+  const colon = text.indexOf(':');
+  if (colon <= 0) return null;
+  if (colon !== text.length - 1 && text[colon + 1] !== ' ') return null;
+  const key = text.slice(0, colon).trim();
+  if (!key) return null;
+  const rest = text.slice(colon + 1).trim();
+  return { key, rest };
+}
+
 function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value: Yaml; next: number } {
   if (index >= lines.length || lines[index].indent < indent) return { value: {}, next: index };
-  if (lines[index].text.startsWith('- ')) {
+  if (lines[index].text === '-' || lines[index].text.startsWith('- ')) {
     const list: Yaml[] = [];
     let cursor = index;
-    while (cursor < lines.length && lines[cursor].indent === indent && lines[cursor].text.startsWith('- ')) {
-      list.push(parseScalar(lines[cursor].text.slice(2).trim()));
-      cursor += 1;
+    while (
+      cursor < lines.length
+      && lines[cursor].indent === indent
+      && (lines[cursor].text === '-' || lines[cursor].text.startsWith('- '))
+    ) {
+      const afterDash = lines[cursor].text === '-' ? '' : lines[cursor].text.slice(2).trim();
+      const entry = isUnquotedMapEntry(afterDash);
+      if (entry) {
+        const item: { [key: string]: Yaml } = {};
+        cursor += 1;
+        if (!entry.rest) {
+          if (cursor < lines.length && lines[cursor].indent > indent + 2) {
+            const nested = parseYamlAt(lines, cursor, lines[cursor].indent);
+            item[entry.key] = nested.value;
+            cursor = nested.next;
+          } else {
+            item[entry.key] = {};
+          }
+        } else {
+          item[entry.key] = parseScalar(entry.rest);
+        }
+        if (cursor < lines.length && lines[cursor].indent > indent) {
+          const restMap = parseYamlAt(lines, cursor, lines[cursor].indent);
+          if (restMap.value && typeof restMap.value === 'object' && !Array.isArray(restMap.value)) {
+            Object.assign(item, restMap.value);
+          }
+          cursor = restMap.next;
+        }
+        list.push(item);
+      } else if (!afterDash) {
+        cursor += 1;
+        if (cursor < lines.length && lines[cursor].indent > indent) {
+          const nested = parseYamlAt(lines, cursor, lines[cursor].indent);
+          list.push(nested.value);
+          cursor = nested.next;
+        } else {
+          list.push(null);
+        }
+      } else {
+        list.push(parseScalar(afterDash));
+        cursor += 1;
+      }
     }
     return { value: list, next: cursor };
   }
@@ -226,7 +280,7 @@ function asStringList(value: Yaml | undefined): string[] {
   return value.map((item) => asString(item)).filter(Boolean);
 }
 
-function applyHarnessPreset(role: RoleConfig): RoleConfig {
+export function applyHarnessPreset(role: RoleConfig): RoleConfig {
   if (!Object.hasOwn(HARNESS_PRESETS, role.harness)) return role;
   const preset = HARNESS_PRESETS[role.harness];
   return {
@@ -234,6 +288,18 @@ function applyHarnessPreset(role: RoleConfig): RoleConfig {
     harness: 'command',
     command: role.command || preset,
   };
+}
+
+export function parseFallbackChain(raw: unknown): FallbackChainEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const chain: FallbackChainEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const role = readRole(item as { [key: string]: Yaml });
+    if (!role.harness || !role.model) continue;
+    chain.push(role);
+  }
+  return chain.length ? chain : undefined;
 }
 
 function readRole(map: { [key: string]: Yaml } | undefined): RoleConfig {
@@ -276,6 +342,8 @@ export function projectConfigFromDocument(value: Yaml): ProjectConfig {
   if (fallback) config.fallbackModel = fallback;
   const escalation = asString(root.escalationModel);
   if (escalation) config.escalationModel = escalation;
+  const fallbackChain = parseFallbackChain(root.fallbackChain);
+  if (fallbackChain) config.fallbackChain = fallbackChain;
   config.pinAfterMerge = root.pinAfterMerge === true;
   if (typeof root.quotaFiveHourMin === 'number' && Number.isFinite(root.quotaFiveHourMin) && root.quotaFiveHourMin >= 0) {
     config.quotaFiveHourMin = root.quotaFiveHourMin;
@@ -334,7 +402,11 @@ export function globalConfigFromDocument(value: Yaml): GlobalConfig {
   const root = asMap(value, 'global config');
   const roles = asMapOrEmpty(root.roles);
   const supervisor = readRole(asMapOrEmpty(roles?.supervisor) ?? asMapOrEmpty(root.supervisor));
-  return hasRoleConfig(supervisor) ? { supervisor } : {};
+  const fallbackChain = parseFallbackChain(root.fallbackChain);
+  const out: GlobalConfig = {};
+  if (hasRoleConfig(supervisor)) out.supervisor = supervisor;
+  if (fallbackChain) out.fallbackChain = fallbackChain;
+  return out;
 }
 
 export async function loadGlobalConfig(home: string): Promise<GlobalConfig> {
@@ -399,6 +471,16 @@ export function formatProjectConfig(config: ProjectConfig): string {
   }
   if (config.fallbackModel) lines.push(`fallbackModel: ${yamlQuote(config.fallbackModel)}`);
   if (config.escalationModel) lines.push(`escalationModel: ${yamlQuote(config.escalationModel)}`);
+  if (config.fallbackChain?.length) {
+    lines.push('fallbackChain:');
+    for (const entry of config.fallbackChain) {
+      lines.push(`  - harness: ${yamlQuote(entry.harness)}`);
+      lines.push(`    model: ${yamlQuote(entry.model)}`);
+      if (entry.effort) lines.push(`    effort: ${yamlQuote(entry.effort)}`);
+      if (entry.command) lines.push(`    command: ${yamlQuote(entry.command)}`);
+      if (entry.jsonSchema) lines.push('    jsonSchema: true');
+    }
+  }
   lines.push('roles:');
   for (const name of ['implementer', 'reviewer', 'fixer', 'splitter'] as const) {
     lines.push(...emitRole(name, config.roles[name]));

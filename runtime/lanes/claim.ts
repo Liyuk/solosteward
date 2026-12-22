@@ -150,6 +150,33 @@ export async function applyQuota(deps: LaneCycleDeps, nowMs: () => number, log: 
     state.pauseUntil = null;
     return false;
   }
+  if (config.fallbackChain?.length) {
+    const makeHarness = deps.createHarness ?? createHarness;
+    for (const entry of config.fallbackChain) {
+      try {
+        const fbAdapter = makeHarness({
+          role: entry,
+          spawn: deps.spawn,
+          sensitivePaths: config.sensitivePaths,
+          env: deps.env,
+        });
+        const fbProbe = fbAdapter.usage ? await fbAdapter.usage() : null;
+        const fbDecision = quotaDecision(
+          fbProbe,
+          { fiveHourMin: config.quotaFiveHourMin, weeklyMin: config.quotaWeeklyMin },
+          now,
+        );
+        if (!fbDecision.pause) {
+          log(`quota pause bypassed via fallbackChain (${decision.reason})`);
+          state.pauseReason = null;
+          state.pauseUntil = null;
+          return false;
+        }
+      } catch {
+        // Ignore broken fallback probe and check next candidate.
+      }
+    }
+  }
   const reason = `quota pause: ${decision.reason}`;
   if (state.pauseReason !== reason) log(reason);
   state.pauseReason = reason;

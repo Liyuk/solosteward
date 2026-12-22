@@ -1,9 +1,19 @@
-import type { HarnessOutcome } from '../harness.ts';
+import { appendFile, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  createHarness,
+  runWithPolicy,
+  type FallbackCandidate,
+  type FallbackSwitch,
+  type HarnessOutcome,
+  type HarnessRequest,
+} from '../harness.ts';
 import { stripHtmlComments } from '../intake.ts';
+import type { LaneRoleName, ProjectConfig } from '../project-config.ts';
 import { oneLine } from '../redact.ts';
-import type { LaneState } from '../registry.ts';
+import { appendProjectLog, projectDir, type LaneState } from '../registry.ts';
 import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn } from '../types.ts';
-import type { IssueCard, LaneForge, LaneGit, PullCard } from './types.ts';
+import type { IssueCard, LaneForge, LaneGit, LaneRuntime, PullCard } from './types.ts';
 
 export function prSignOff(env: NodeJS.ProcessEnv = process.env): string {
   return (env.RT_PR_SIGN_OFF ?? '').trim();
@@ -133,6 +143,93 @@ export async function resumeContext(
 
 export function roleWrites(stage: string): boolean {
   return stage === 'implement' || stage === 'fix';
+}
+
+export function buildFallbackCandidates(input: {
+  config: ProjectConfig;
+  spawn: ProcessSpawn;
+  env?: NodeJS.ProcessEnv;
+  makeHarness?: typeof createHarness;
+}): FallbackCandidate[] {
+  const makeHarness = input.makeHarness ?? createHarness;
+  return (input.config.fallbackChain ?? []).map((entry) => ({
+    adapter: makeHarness({
+      role: entry,
+      spawn: input.spawn,
+      sensitivePaths: input.config.sensitivePaths,
+      env: input.env,
+    }),
+    harness: entry.harness,
+    model: entry.model,
+    effort: entry.effort,
+  }));
+}
+
+export async function recordLaneFallbackSwitch(
+  rt: LaneRuntime,
+  lane: LaneState,
+  stage: string,
+  role: LaneRoleName,
+  sw: FallbackSwitch,
+): Promise<void> {
+  const note = `lane ${lane.id} ${stage} fallback switch: ${sw.fromHarness}/${sw.fromModel} -> ${sw.toHarness}/${sw.toModel} (${oneLine(sw.reason, 120)})`;
+  rt.log(note);
+  if (!rt.deps.home || !rt.deps.slug) return;
+  const at = new Date(rt.nowMs()).toISOString();
+  try {
+    await appendProjectLog(rt.deps.home, rt.deps.slug, note);
+  } catch {
+    // Best-effort journal logging.
+  }
+  try {
+    const dir = join(projectDir(rt.deps.home, rt.deps.slug), 'state');
+    await mkdir(dir, { recursive: true });
+    const row = {
+      at,
+      scope: 'lane',
+      slug: rt.deps.slug,
+      issue: lane.issue,
+      lane: lane.id,
+      stage,
+      role,
+      fromHarness: sw.fromHarness,
+      fromModel: sw.fromModel,
+      toHarness: sw.toHarness,
+      toModel: sw.toModel,
+      reason: oneLine(sw.reason, 200),
+    };
+    await appendFile(join(dir, 'fallback-switches.jsonl'), `${JSON.stringify(row)}\n`);
+  } catch {
+    // Best-effort journal logging.
+  }
+}
+
+export async function runLaneHarness(
+  rt: LaneRuntime,
+  lane: LaneState,
+  stage: string,
+  role: LaneRoleName,
+  request: HarnessRequest,
+): Promise<{ outcome: HarnessOutcome; model: string }> {
+  const fallbackChain = buildFallbackCandidates({
+    config: rt.config,
+    spawn: rt.deps.spawn,
+    env: rt.deps.env,
+    makeHarness: rt.deps.createHarness,
+  });
+  let model = rt.effectiveModel(role, lane.failedRounds);
+  const outcome = await runWithPolicy(rt.harnessFor(role), request, {
+    fallbackModel: rt.config.fallbackModel,
+    escalationModel: rt.config.escalationModel,
+    failedRounds: lane.failedRounds,
+    fallbackChain,
+    onSwitch: async (sw) => {
+      model = sw.toModel;
+      await recordLaneFallbackSwitch(rt, lane, stage, role, sw);
+    },
+  });
+  if (outcome.effectiveModel) model = outcome.effectiveModel;
+  return { outcome, model };
 }
 
 export async function remember(lane: LaneState, stage: string, outcome: HarnessOutcome): Promise<void> {
