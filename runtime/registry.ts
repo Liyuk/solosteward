@@ -267,16 +267,42 @@ export function slugFor(owner: string, repo: string): string {
   return `${clean(owner)}__${clean(repo)}`;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 /** Parse an origin URL into owner and repo. Filesystem paths are refused. */
 export function slugFromRemote(url: string): { owner: string; repo: string } | null {
-  const trimmed = url.trim().replace(/\.git$/, '');
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim().replace(/\/+$/, '').replace(/\.git$/, '');
   if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('.')) return null;
-  const scp = trimmed.match(/:([^/:]+)\/([^/]+)$/);
-  if (scp) return { owner: scp[1], repo: scp[2] };
-  const parts = trimmed.split(/[/:]/).filter(Boolean);
-  if (parts.length < 2) return null;
-  const repo = parts[parts.length - 1];
-  const owner = parts[parts.length - 2];
+  if (/^file:/i.test(trimmed) || /^[A-Za-z]:/.test(trimmed)) return null;
+
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (!parsed.hostname) return null;
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (segments.length < 2) return null;
+      const repo = segments[segments.length - 1];
+      const owner = segments[segments.length - 2];
+      if (!owner || !repo || owner.includes('@')) return null;
+      return { owner, repo };
+    } catch {
+      return null;
+    }
+  }
+
+  const scp = trimmed.match(/^([^\s/:\\]+):(.+)$/);
+  if (!scp) return null;
+  const segments = scp[2].split('/').filter(Boolean);
+  if (segments.length < 2) return null;
+  const repo = segments[segments.length - 1];
+  const owner = segments[segments.length - 2];
   if (!owner || !repo || owner.includes('@')) return null;
   return { owner, repo };
 }
@@ -314,8 +340,9 @@ export function emptyState(lanes = DEFAULT_LANES): ProjectState {
 }
 
 export function resizeLanes(state: ProjectState, lanes: number): ProjectState {
-  const next = state.lanes.slice(0, lanes);
-  while (next.length < lanes) next.push(emptyLane(String(next.length + 1)));
+  const target = !Number.isFinite(lanes) ? DEFAULT_LANES : Math.max(0, Math.floor(lanes));
+  const next = state.lanes.slice(0, target);
+  while (next.length < target) next.push(emptyLane(String(next.length + 1)));
   return { ...state, lanes: next };
 }
 
@@ -340,11 +367,38 @@ async function writeJsonAtomic(path: string, content: string): Promise<void> {
   }
 }
 
+function isValidProjectRecord(value: unknown): value is ProjectRecord {
+  if (!isPlainObject(value)) return false;
+  if (
+    !isNonEmptyString(value.slug) ||
+    !isNonEmptyString(value.owner) ||
+    !isNonEmptyString(value.repo) ||
+    !isNonEmptyString(value.checkout)
+  ) {
+    return false;
+  }
+  if (value.supervisor !== undefined && typeof value.supervisor !== 'string') {
+    return false;
+  }
+  return true;
+}
+
+function isValidSupervisorRecord(value: unknown): value is SupervisorRecord {
+  return isPlainObject(value) && isNonEmptyString(value.name);
+}
+
 export async function loadRegistry(home: string): Promise<RegistryFile> {
   try {
-    const parsed = JSON.parse(await readFile(registryPath(home), 'utf8')) as RegistryFile;
-    if (!parsed || !Array.isArray(parsed.projects)) return { projects: [] };
-    return parsed;
+    const parsed: unknown = JSON.parse(await readFile(registryPath(home), 'utf8'));
+    if (!isPlainObject(parsed) || !Array.isArray(parsed.projects)) return { projects: [] };
+    const projects = parsed.projects.filter(isValidProjectRecord);
+    if (Array.isArray(parsed.supervisors)) {
+      return {
+        projects,
+        supervisors: parsed.supervisors.filter(isValidSupervisorRecord),
+      };
+    }
+    return { projects };
   } catch {
     return { projects: [] };
   }
@@ -605,9 +659,13 @@ export async function appendDecisionEvent(home: string, slug: string, event: Dec
 
 export async function readPendingPin(home: string): Promise<PendingPin | null> {
   try {
-    const parsed = JSON.parse(await readFile(pendingPinPath(home), 'utf8')) as PendingPin;
-    if (!parsed?.sha || !parsed.slug || typeof parsed.issue !== 'number') return null;
-    return parsed;
+    const parsed: unknown = JSON.parse(await readFile(pendingPinPath(home), 'utf8'));
+    if (!isPlainObject(parsed)) return null;
+    if (!isNonEmptyString(parsed.sha) || !isNonEmptyString(parsed.slug)) return null;
+    if (typeof parsed.issue !== 'number' || !Number.isSafeInteger(parsed.issue) || parsed.issue <= 0) {
+      return null;
+    }
+    return { sha: parsed.sha, slug: parsed.slug, issue: parsed.issue };
   } catch {
     return null;
   }
