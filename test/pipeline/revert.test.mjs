@@ -17,7 +17,13 @@ import {
 } from '../../runtime/completion.ts';
 import { openInbox } from '../../runtime/inbox.ts';
 import { issueBranchName, reviewJournalId } from '../../runtime/pipeline.ts';
-import { poll } from '../../runtime/intake.ts';
+import {
+  INBOX_KIND,
+  poll,
+  roleUsageTokens,
+  usageCapSpent,
+  usageTokensSpent,
+} from '../../runtime/intake.ts';
 
 const E2E = 'e2e';
 const REQ = 825;
@@ -510,4 +516,69 @@ test('after heal, a later red on a new merge reverts that merge', async (t) => {
   const after = openActions(workspace);
   assert.ok(after.row(revertJournalId(MERGE_SHA2)));
   assert.equal(after.state(redIncidentId(MERGE_SHA2)), 'settled');
+});
+
+test('defaultBranchPhase returns red when required checks are green but a non-required check fails or times out', () => {
+  for (const conclusion of ['failure', 'timed_out']) {
+    const checks = [
+      ...greenChecks(),
+      { name: 'lint', status: 'completed', conclusion },
+    ];
+    assert.equal(defaultBranchPhase(checks, ['ci', E2E]), 'red');
+  }
+
+  const stillPending = [
+    { name: 'ci', status: 'in_progress', conclusion: null },
+    { name: E2E, status: 'completed', conclusion: 'success' },
+    { name: 'lint', status: 'completed', conclusion: 'failure' },
+  ];
+  assert.equal(defaultBranchPhase(stillPending, ['ci', E2E]), 'pending');
+
+  const greenWithNonReqPending = [
+    ...greenChecks(),
+    { name: 'lint', status: 'in_progress', conclusion: null },
+  ];
+  assert.equal(defaultBranchPhase(greenWithNonReqPending, ['ci', E2E]), 'green');
+});
+
+test('roleUsageTokens rejects NaN, Infinity, and negative counts so usageCapSpent cannot be poisoned', (t) => {
+  const badUsages = [
+    { parseOk: true, input: NaN, output: 10 },
+    { parseOk: true, input: 10, output: NaN },
+    { parseOk: true, input: Infinity, output: 10 },
+    { parseOk: true, input: 10, output: -Infinity },
+    { parseOk: true, input: -1, output: 10 },
+    { parseOk: true, input: 10, output: -5 },
+  ];
+  for (const usage of badUsages) {
+    assert.equal(roleUsageTokens({ usage }), 0);
+  }
+  assert.equal(roleUsageTokens({ usage: { parseOk: true, input: 60, output: 40 } }), 100);
+
+  const workspace = pinWorkspace(t);
+  const inbox = openInbox(workspace);
+  inbox.append({
+    id: 'usage:bad-nan',
+    kind: INBOX_KIND.implementerRun,
+    body: { usage: { parseOk: true, input: NaN, output: 10 } },
+  });
+  inbox.append({
+    id: 'usage:bad-inf',
+    kind: INBOX_KIND.review,
+    body: { usage: { parseOk: true, input: Infinity, output: 10 } },
+  });
+  inbox.append({
+    id: 'usage:bad-neg',
+    kind: INBOX_KIND.fixerRun,
+    body: { usage: { parseOk: true, input: -500, output: 10 } },
+  });
+  inbox.append({
+    id: 'usage:good',
+    kind: INBOX_KIND.implementerRun,
+    body: { usage: { parseOk: true, input: 70, output: 30 } },
+  });
+
+  assert.equal(usageTokensSpent(inbox.rows()), 100);
+  assert.equal(usageCapSpent(inbox, 100), true);
+  assert.equal(usageCapSpent(inbox, 101), false);
 });
