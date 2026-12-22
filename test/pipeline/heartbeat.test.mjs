@@ -378,11 +378,13 @@ test('countStartsLastHour ignores whitespace-only lines, Infinity/-Infinity, fut
   writeFileSync(
     join(layout.workspace, '.roundtable', 'state', 'starts.jsonl'),
     [
+      '',
       '   ',
       '\t',
       'Infinity',
       '-Infinity',
       'NaN',
+      'not-a-number',
       String(nowMs + 1),
       String(nowMs + 60_000),
       `  ${nowMs - 5_000}  `,

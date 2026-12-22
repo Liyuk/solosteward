@@ -20,6 +20,21 @@ export const LAUNCHD_START_BURST = 5;
 export const DEFAULT_KEEP_RECENT_RELEASES = 5;
 const SHA_RELEASE_RE = /^[0-9a-f]{40}$/i;
 
+export function isSafeReleaseSha(sha: string): boolean {
+  if (typeof sha !== 'string' || sha.length === 0) return false;
+  if (sha === '.' || sha === '..' || sha === CURRENT_LINK) return false;
+  if (sha.startsWith('-')) return false;
+  if (/[\/\\\s\u0000-\u001f\u007f]/.test(sha)) return false;
+  return true;
+}
+
+function assertSafeReleaseSha(sha: string): string {
+  if (!isSafeReleaseSha(sha)) {
+    throw new Error(`unsafe release sha: ${JSON.stringify(sha)}`);
+  }
+  return sha;
+}
+
 export function upgradeJournalId(sha: string): string {
   return `upgrade:${sha}`;
 }
@@ -49,6 +64,7 @@ export function unitEntryPath(releasesRoot: string): string {
 }
 
 export function candidateInstallDir(releasesRoot: string, sha: string): string {
+  assertSafeReleaseSha(sha);
   return join(releasesRoot, sha);
 }
 
@@ -59,7 +75,7 @@ export function candidateEntryPath(releasesRoot: string, sha: string): string {
 export async function readActiveSha(releasesRoot: string): Promise<string | null> {
   try {
     const text = (await readFile(join(releasesRoot, 'active'), 'utf8')).trim();
-    return text || null;
+    return isSafeReleaseSha(text) ? text : null;
   } catch {
     return null;
   }
@@ -81,17 +97,19 @@ async function writeFileAtomic(filePath: string, content: string): Promise<void>
 }
 
 export async function writeActiveSha(releasesRoot: string, sha: string): Promise<void> {
+  assertSafeReleaseSha(sha);
   await writeFileAtomic(join(releasesRoot, 'active'), `${sha}\n`);
 }
 
 export async function writePreviousSha(releasesRoot: string, sha: string): Promise<void> {
+  assertSafeReleaseSha(sha);
   await writeFileAtomic(join(releasesRoot, 'previous'), `${sha}\n`);
 }
 
 export async function readPreviousSha(releasesRoot: string): Promise<string | null> {
   try {
     const text = (await readFile(join(releasesRoot, 'previous'), 'utf8')).trim();
-    return text || null;
+    return isSafeReleaseSha(text) ? text : null;
   } catch {
     return null;
   }
@@ -124,6 +142,7 @@ export async function resolveRunningPin(entryPath: string): Promise<string | nul
 }
 
 export async function swapCurrentSymlink(releasesRoot: string, sha: string): Promise<void> {
+  assertSafeReleaseSha(sha);
   await mkdir(releasesRoot, { recursive: true });
   const linkPath = join(releasesRoot, CURRENT_LINK);
   const tmp = join(releasesRoot, `.current.tmp-${process.pid}-${randomUUID()}`);
@@ -223,6 +242,7 @@ async function pruneOldReleasesBestEffort(releasesRoot: string): Promise<void> {
 }
 
 export async function activateInstalledPin(releasesRoot: string, sha: string): Promise<void> {
+  assertSafeReleaseSha(sha);
   const prior = await readActiveSha(releasesRoot);
   await swapCurrentSymlink(releasesRoot, sha);
   if (prior && prior !== sha) await writePreviousSha(releasesRoot, prior);
@@ -302,6 +322,7 @@ export async function extractPinFromGitArchive(
   spawnFn: ProcessSpawn,
   options?: { defaultBranch?: string },
 ): Promise<void> {
+  assertSafeReleaseSha(sha);
   await rm(destDir, { recursive: true, force: true });
   await ensureGitObject(repoRoot, sha, spawnFn, options?.defaultBranch);
   await mkdir(destDir, { recursive: true });
@@ -409,6 +430,7 @@ export async function runUpgradeOneShot(deps: UpgradeRunDeps): Promise<'upgraded
   } catch {
     return 'skipped';
   }
+  if (!isSafeReleaseSha(head)) return 'skipped';
   if (head === deps.pinnedSha) return 'skipped';
 
   const inbox = deps.inbox ?? openInbox(deps.workspace);
@@ -485,12 +507,20 @@ export function supervisedStartsPath(workspace: string): string {
 }
 
 export async function recordSupervisedStart(workspace: string, now = Date.now()): Promise<number> {
+  if (!Number.isFinite(now)) {
+    throw new Error(`recordSupervisedStart: non-finite timestamp: ${now}`);
+  }
   const path = supervisedStartsPath(workspace);
   await mkdir(dirname(path), { recursive: true });
   let prior: number[] = [];
   try {
     const text = await readFile(path, 'utf8');
-    prior = text.split(/\r?\n/).filter(Boolean).map((line) => Number(line)).filter((n) => !Number.isNaN(n));
+    prior = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => Number(line))
+      .filter((n) => Number.isFinite(n));
   } catch { /* first start */ }
   const kept = prior.filter((at) => now - at < START_LIMIT_HOUR_MS);
   kept.push(now);
