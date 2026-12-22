@@ -26,6 +26,7 @@ import {
   type ControlDeps,
   type LaneStageMap,
   type LaneStageRecord,
+  type OpenBlockerInfo,
   type StalledLane,
   type SupervisorSnapshot,
 } from './types.ts';
@@ -125,6 +126,9 @@ export async function collectSupervisorSnapshot(
   let stageMapDirty = false;
   const activeStageKeys = new Set<string>();
   const allOpenIssueNumbers = new Set<number>();
+  const closedIssueNumbers = new Set<number>();
+  const closedIssueTitles: Record<number, string> = {};
+  const activePrs = new Set<number>();
   let allProjectsListed = projects.length > 0;
   let allLanesIdle = true;
   let idleLanes = 0;
@@ -226,6 +230,12 @@ export async function collectSupervisorSnapshot(
         issues.filter((row) => row.state === 'open').map((row) => row.number),
       );
       for (const num of openIssueNumbers) allOpenIssueNumbers.add(num);
+      for (const row of issues) {
+        if (row.state === 'closed') {
+          closedIssueNumbers.add(row.number);
+          if (row.title?.trim()) closedIssueTitles[row.number] = row.title.trim();
+        }
+      }
       resolveClosedIssueNotices({
         inbox,
         openIssues: openIssueNumbers,
@@ -240,11 +250,17 @@ export async function collectSupervisorSnapshot(
     }
 
     const issueByNumber = new Map(issues.map((row) => [row.number, row]));
+    const laneStateById = new Map(laneStates.map((row) => [row.id, row]));
+    const stalledByLaneId = new Map(
+      stalledLanes.filter((row) => row.slug === project.slug).map((row) => [row.laneId, row.stalledMs]),
+    );
     const heldIssues = new Set<number>();
     for (const lane of state.lanes) {
       if (lane.issue == null) continue;
       heldIssues.add(lane.issue);
       const issue = issueByNumber.get(lane.issue);
+      const laneState = laneStateById.get(lane.id);
+      if (laneState?.pr != null) activePrs.add(laneState.pr);
       activeLanes.push({
         slug: project.slug,
         repo: `${project.owner}/${project.repo}`,
@@ -252,6 +268,11 @@ export async function collectSupervisorSnapshot(
         issue: lane.issue,
         ...(issue?.title ? { title: issue.title } : {}),
         files: issue ? listedPaths(issue.body) : [],
+        stage: lane.stage,
+        pr: laneState?.pr ?? lane.pr ?? null,
+        ciPhase: laneState?.ciPhase ?? null,
+        stalled: laneState?.stalled ?? false,
+        stalledMs: stalledByLaneId.get(lane.id) ?? 0,
       });
     }
 
@@ -335,6 +356,18 @@ export async function collectSupervisorSnapshot(
   }
 
   const pendingInbox = inbox.pending();
+  const openBlockers: OpenBlockerInfo[] = pendingInbox
+    .filter((entry): entry is typeof entry & { kind: 'block' | 'ask' } => entry.kind === 'block' || entry.kind === 'ask')
+    .map((entry) => ({
+      id: entry.id,
+      kind: entry.kind,
+      issue: entry.issue,
+      ...(entry.slug ? { slug: entry.slug } : {}),
+      ...(entry.reason ? { reason: entry.reason } : entry.title ? { reason: entry.title } : {}),
+      nextCheck: entry.kind === 'ask'
+        ? (entry.ask ? `await owner reply (default: ${entry.ask.defaultOption}) or escalate` : 'await owner reply or escalate')
+        : 'self-unblock if recoverable from logs/CI, else escalate to owner',
+    }));
   const fingerprint = JSON.stringify({
     projects: projectFingerprints,
     pending: pendingInbox.map((row) => `${row.id}:${row.kind}:${row.issue}`).sort(),
@@ -351,7 +384,25 @@ export async function collectSupervisorSnapshot(
     candidates,
     stalledLanes,
     queueSnapshots,
+    allProjectsListed,
+    openIssues: [...allOpenIssueNumbers].sort((a, b) => a - b),
+    closedIssues: [...closedIssueNumbers].sort((a, b) => a - b),
+    closedIssueTitles,
+    activePrs: [...activePrs].sort((a, b) => a - b),
+    openBlockers,
   };
+}
+
+export function formatActiveLaneNextCheck(lane: ActiveLaneInfo): string {
+  if (lane.stalled) {
+    const mins = Math.max(1, Math.round((lane.stalledMs ?? 0) / 60_000));
+    return `inspect stall (${mins}m) and escalate or unblock`;
+  }
+  if (lane.ciPhase === 'red') return 'check failing CI logs and fix';
+  if (lane.ciPhase === 'pending') return 'wait for CI checks';
+  if (lane.ciPhase === 'green') return lane.pr ? `review/merge PR #${lane.pr}` : 'review/merge PR';
+  if (lane.stage) return `monitor ${lane.stage}`;
+  return 'monitor lane progress';
 }
 
 export function formatQueueStatus(snapshot: SupervisorSnapshot): string | undefined {
@@ -373,7 +424,13 @@ export function formatQueueStatus(snapshot: SupervisorSnapshot): string | undefi
     for (const lane of activeLanes) {
       const title = lane.title ? ` ${oneLine(lane.title, 100)}` : '';
       const files = lane.files.length ? lane.files.join(', ') : '(none listed)';
-      lines.push(`${lane.repo} ${lane.laneId}: #${lane.issue}${title} | Files: ${files}`);
+      const details: string[] = [];
+      if (lane.stage) details.push(`stage=${lane.stage}`);
+      if (lane.pr != null) details.push(`pr=#${lane.pr}`);
+      if (lane.ciPhase) details.push(`ci=${lane.ciPhase}`);
+      if (lane.stalled) details.push('stalled=true');
+      const detailSuffix = details.length ? ` | ${details.join(' ')} | next: ${formatActiveLaneNextCheck(lane)}` : '';
+      lines.push(`${lane.repo} ${lane.laneId}: #${lane.issue}${title} | Files: ${files}${detailSuffix}`);
     }
   }
   lines.push('Candidate open issues:');

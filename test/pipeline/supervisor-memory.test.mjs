@@ -7,13 +7,17 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { clipRedacted } from '../../runtime/redact.ts';
-import { addProject, loadSupervisorSession } from '../../runtime/registry.ts';
+import { defaultProjectConfig, writeProjectConfig } from '../../runtime/project-config.ts';
+import { addProject, emptyState, loadSupervisorSession, saveState } from '../../runtime/registry.ts';
+import { openSupervisorInbox } from '../../runtime/supervisor-inbox.ts';
 import { atomicWriteFile } from '../../runtime/supervisor-control/memory.ts';
 import {
   MEMORY_MAX_CHARS,
   MEMORY_WARN_CHARS,
   appendSupervisorMemory,
   buildSupervisorPrompt,
+  compactSupervisorMemory,
+  compactSupervisorMemoryContent,
   deliverSupervisorWake,
   executeSupervisorActions,
   loadSupervisorRolePrompt,
@@ -488,6 +492,141 @@ test('replaceSupervisorMemory deduplicates notes ignoring [YYYY-MM-DD] date pref
       stored,
       '# Supervisor Memory\n\n- [2026-12-08] Shared rule\n- [2026-12-11] Undated first\n',
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('compactSupervisorMemoryContent compacts closed issues/PRs into single-line entries idempotently while keeping active lanes and blockers', () => {
+  const input = [
+    '# Supervisor Memory',
+    '',
+    '- [2026-12-08] Always hold releases on Fridays.',
+    '- [2026-12-08] Discussion #1430: reference message IDs instead of full history.',
+    '- [2026-12-09] #101 is blocked on flaky CI; waiting for rerun.',
+    '- [2026-12-10] #101 retry succeeded and PR merged.',
+    '- [2026-12-10] PR #102 merged for hotfix.',
+    '- [2026-12-10] #202 active lane in review (PR #203); next: check CI.',
+    '- [2026-12-10] #303 open blocker awaiting owner approval.',
+    '- [2026-12-10] #101 and #202 share a dependency.',
+  ].join('\n');
+
+  const ctx = {
+    openIssues: new Set([202, 303]),
+    closedIssues: new Set([101]),
+    closedIssueTitles: { 101: 'Fix auth token refresh' },
+    activeIssues: new Set([202]),
+    activePrs: new Set([203]),
+    openBlockerIssues: new Set([303]),
+    allProjectsListed: true,
+  };
+
+  const first = compactSupervisorMemoryContent(input, ctx, Date.UTC(2026, 11, 11));
+  assert.equal(first.changed, true);
+  assert.equal(first.compactedCount, 3);
+  assert.equal(
+    first.content,
+    [
+      '# Supervisor Memory',
+      '',
+      '- [2026-12-08] Always hold releases on Fridays.',
+      '- [2026-12-08] Discussion #1430: reference message IDs instead of full history.',
+      '- [2026-12-10] #101 [closed] Fix auth token refresh',
+      '- [2026-12-10] #102 [closed] merged for hotfix.',
+      '- [2026-12-10] #202 active lane in review (PR #203); next: check CI.',
+      '- [2026-12-10] #303 open blocker awaiting owner approval.',
+      '- [2026-12-10] #101 and #202 share a dependency.',
+      '',
+    ].join('\n'),
+  );
+
+  // Second run is strictly idempotent.
+  const second = compactSupervisorMemoryContent(first.content, ctx, Date.UTC(2026, 11, 11));
+  assert.equal(second.changed, false);
+  assert.equal(second.compactedCount, 0);
+  assert.equal(second.content, first.content);
+});
+
+test('compactSupervisorMemory persists across reloads and deliverSupervisorWake keeps active lanes and blockers structured', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-compact-'));
+  try {
+    const day1 = new Date(2026, 11, 9, 12, 0, 0).getTime();
+    const day2 = new Date(2026, 11, 10, 12, 0, 0).getTime();
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    cfg.requiredChecks = ['ci'];
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    const state = emptyState(1);
+    state.lanes[0].issue = 202;
+    state.lanes[0].stage = 'ci-wait';
+    state.lanes[0].pr = 203;
+    state.lanes[0].head = 'abc1234';
+    await saveState(home, 'acme__widget', state);
+
+    const inbox = openSupervisorInbox(home, { now: () => day1 });
+    inbox.enqueue({ kind: 'block', issue: 303, slug: 'acme__widget', reason: 'Needs deploy key' });
+
+    await appendSupervisorMemory(home, '#101 blocked on CI; waiting for rerun.', day1);
+    await appendSupervisorMemory(home, '#101 PR opened and merged.', day2);
+    await appendSupervisorMemory(home, '#202 lane-1 in ci-wait (PR #203).', day2);
+    await appendSupervisorMemory(home, '#303 blocked on deploy key.', day2);
+    await appendSupervisorMemory(home, 'Owner rule: always squash merge.', day1);
+
+    const forge = {
+      ...fakeForge(),
+      listIssues: async () => [
+        { number: 101, title: 'Fix login redirect', body: '', labels: [], state: 'closed' },
+        { number: 202, title: 'Add metrics endpoint', body: 'Files: runtime/metrics.ts\n', labels: ['ss:go', 'ss:wip'], state: 'open' },
+        { number: 303, title: 'Configure deploy key', body: '', labels: ['ss:blocked'], state: 'open' },
+      ],
+      checks: async () => [{ name: 'ci', status: 'in_progress', conclusion: null }],
+    };
+
+    const harness1 = makeHarness(() => fence([{ type: 'hold', reason: 'monitoring' }]));
+    await deliverSupervisorWake({
+      home,
+      events: [{ id: 'tick:1', kind: 'tick', body: {} }],
+      status: 'acme/widget lane 1: #202 ci-wait',
+      deps: { binding: harness1.binding, openForge: async () => forge, now: () => day2 },
+    });
+
+    // Prompt received compacted memory, structured active lane, and structured open blocker context.
+    assert.match(harness1.calls[0].prompt, /- \[2026-12-10\] #101 \[closed\] Fix login redirect/);
+    assert.doesNotMatch(harness1.calls[0].prompt, /#101 blocked on CI/);
+    assert.match(harness1.calls[0].prompt, /Active lanes:\nacme\/widget 1: #202 Add metrics endpoint \| stage=ci-wait pr=#203 ci=pending \| next: wait for CI checks/);
+    assert.match(harness1.calls[0].prompt, /#303 Needs deploy key \| next: self-unblock if recoverable from logs\/CI, else escalate to owner/);
+
+    // Compacted state is persisted on disk and survives a fresh reload / restart.
+    const persisted = await readSupervisorMemory(home);
+    assert.match(persisted, /- \[2026-12-10\] #101 \[closed\] Fix login redirect/);
+    assert.match(persisted, /- \[2026-12-10\] #202 lane-1 in ci-wait \(PR #203\)\./);
+    assert.match(persisted, /- \[2026-12-10\] #303 blocked on deploy key\./);
+    assert.match(persisted, /- \[2026-12-09\] Owner rule: always squash merge\./);
+    assert.equal(existsSync(supervisorMemoryBackupPath(home)), true);
+
+    // Re-running compaction directly is idempotent and does not rewrite memory.md.
+    const secondCompact = await compactSupervisorMemory(home, {
+      openIssues: new Set([202, 303]),
+      closedIssues: new Set([101]),
+      closedIssueTitles: { 101: 'Fix login redirect' },
+      activeIssues: new Set([202]),
+      activePrs: new Set([203]),
+      openBlockerIssues: new Set([303]),
+      allProjectsListed: true,
+    }, day2);
+    assert.equal(secondCompact.changed, false);
+    assert.equal(secondCompact.compactedCount, 0);
+
+    // Simulated supervisor restart (fresh harness / new wake): reads persisted compacted memory.
+    const harness2 = makeHarness(() => fence([{ type: 'hold', reason: 'still monitoring' }]));
+    await deliverSupervisorWake({
+      home,
+      events: [{ id: 'tick:2', kind: 'tick', body: {} }],
+      status: 'acme/widget lane 1: #202 ci-wait',
+      deps: { binding: harness2.binding, openForge: async () => forge, now: () => day2 + 60_000 },
+    });
+    assert.match(harness2.calls[0].prompt, /- \[2026-12-10\] #101 \[closed\] Fix login redirect/);
+    assert.equal(await readSupervisorMemory(home), persisted);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

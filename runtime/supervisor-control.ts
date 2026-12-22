@@ -20,7 +20,10 @@ export {
   type ControlWakeResult,
   type LaneStageMap,
   type LaneStageRecord,
+  type MemoryCompactionContext,
+  type MemoryCompactionResult,
   type MemoryWriteResult,
+  type OpenBlockerInfo,
   type OutboxEntry,
   type OutboxSink,
   type StalledLane,
@@ -31,6 +34,8 @@ export {
 export { loadSupervisorBinding } from './supervisor-control/binding.ts';
 export {
   appendSupervisorMemory,
+  compactSupervisorMemory,
+  compactSupervisorMemoryContent,
   formatChatHistory,
   readSupervisorMemory,
   readSupervisorMemoryFeedback,
@@ -48,6 +53,7 @@ export {
 export {
   collectSupervisorSnapshot,
   evaluateLaneStall,
+  formatActiveLaneNextCheck,
   formatQueueStatus,
   laneStagesPath,
   readLaneStages,
@@ -57,6 +63,7 @@ export { executeSupervisorActions } from './supervisor-control/actions.ts';
 export { resolveActionProjects } from './supervisor-control/decisions.ts';
 export {
   buildSupervisorPrompt,
+  compactionContextFromSnapshot,
   deliverSupervisorWake,
   formatChatResult,
   loadSupervisorRolePrompt,
