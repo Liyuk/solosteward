@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { deriveRepo, mergesFromGitHub, readGitHub } from '../scripts/rt-bench/github.mjs';
+import { dailyFromGitHub, deploysFromGitHub, deriveRepo, handPatchesFromGit, mergesFromGitHub, outcomesFromGitHub, readGitHub } from '../scripts/rt-bench/github.mjs';
 import { computeC } from '../scripts/rt-bench/metrics-cost.mjs';
 import { computeLI } from '../scripts/rt-bench/metrics-li.mjs';
 import { computeLSelf } from '../scripts/rt-bench/metrics-l-self.mjs';
@@ -128,13 +128,13 @@ test('readGitHub calls fixed gh commands and normalizes issues and PRs', async (
   });
 
   assert.deepEqual(calls, [
-    ['issue', 'list', '--repo', 'acme/widget', '--state', 'all', '--limit', '1000', '--json', 'number,createdAt,closedAt,stateReason,labels,body'],
+    ['issue', 'list', '--repo', 'acme/widget', '--state', 'all', '--limit', '1000', '--json', 'number,createdAt,closedAt,stateReason,labels,body,author'],
     ['pr', 'list', '--repo', 'acme/widget', '--state', 'merged', '--limit', '1000', '--json', 'number,title,mergedAt,closingIssuesReferences,body,headRefName,author'],
   ]);
   assert.equal(result.asOf, NOW);
   assert.deepEqual(result.issues, [
-    { number: 10, createdAt: '2026-11-15T10:00:00Z', closedAt: '2026-11-16T10:00:00Z', stateReason: 'completed', labels: ['rt:self', 'bug'], body: 'Self issue body' },
-    { number: 11, createdAt: '2026-11-15T12:00:00Z', closedAt: null, stateReason: null, labels: [], body: '' },
+    { number: 10, createdAt: '2026-11-15T10:00:00Z', closedAt: '2026-11-16T10:00:00Z', stateReason: 'completed', labels: ['rt:self', 'bug'], body: 'Self issue body', author: { login: null, isBot: false } },
+    { number: 11, createdAt: '2026-11-15T12:00:00Z', closedAt: null, stateReason: null, labels: [], body: '', author: { login: null, isBot: false } },
   ]);
   assert.deepEqual(result.prs, [
     { number: 20, title: 'Fix issue 10', mergedAt: '2026-11-16T10:00:00Z', headRefName: 'rt/issue-10', author: { login: 'loop-agent', isBot: false }, closes: [10], revertOf: undefined },
@@ -263,7 +263,7 @@ test('failing gh runner logs one stderr line and --summary still exits 0', async
   assert.equal(errLines.length, 1);
   assert.match(errLines[0], /github reader failed/);
   assert.match(io.out, /^\| Dim \| Sub-metric \| Current value \| Level \| Level-5 target \|/m);
-  assert.match(io.out, /Scores: U \d · L \d · I \d · D \d · overall \d/);
+  assert.match(io.out, /Scores: U (?:\d|n\/m) · L (?:\d|n\/m) · I (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)/);
 });
 
 test('--no-github skips the runner even when --repo is provided', async () => {
@@ -386,4 +386,80 @@ test('computeLSelf recognizes ss:self alongside legacy rt:self', () => {
   assert.equal(metrics.L7.value, 50);
   // L8: #2 closed as not_planned (1 of 2 -> 50%).
   assert.equal(metrics.L8.value, 50);
+});
+
+test('outcomesFromGitHub, deploysFromGitHub, handPatchesFromGit, and dailyFromGitHub wire Q/I sources', () => {
+  const github = {
+    asOf: NOW,
+    issues: [],
+    prs: [
+      { number: 10, title: 'feat: a (#10)', mergedAt: '2026-11-16T01:00:00Z', closes: [1] },
+      { number: 11, title: 'feat: b (#11)', mergedAt: '2026-11-16T02:00:00Z', closes: [2] },
+      { number: 12, title: 'Revert "feat: b"', mergedAt: '2026-11-16T03:00:00Z', closes: [], revertOf: 11 },
+    ],
+  };
+  const outcomes = outcomesFromGitHub(github, {
+    asOf: NOW - 48 * 3600 * 1000,
+    events: [{ at: '2026-11-15T00:00:00Z', pr: 9, kind: 'rework' }],
+  });
+  assert.equal(outcomes.asOf, NOW);
+  assert.equal(outcomes.events.length, 2);
+  assert.deepEqual(outcomes.events[1], { at: '2026-11-16T03:00:00Z', pr: 11, kind: 'revert', ref: 'pr#12' });
+
+  const commits = [
+    { sha: 'aaa', at: '2026-11-16T01:00:00Z', subject: 'feat: a (#10)' },
+    { sha: 'bbb', at: '2026-11-16T04:00:00Z', subject: 'chore: direct tweak' },
+    { sha: 'ccc', at: '2026-11-16T05:00:00Z', subject: 'Merge pull request #12 from x/y' },
+  ];
+  const deploys = deploysFromGitHub(github, commits);
+  assert.equal(deploys.events.filter((e) => e.kind === 'pr').length, 2);
+  assert.equal(deploys.events.filter((e) => e.kind === 'hand').length, 1);
+
+  const hand = handPatchesFromGit(commits, NOW);
+  assert.deepEqual(hand.events.map((e) => e.tag), ['bbb']);
+
+  const daily = dailyFromGitHub(github, outcomes);
+  assert.deepEqual(daily.events, [{ day: '2026-11-16', first_pass_n: 1, rework_n: 1 }]);
+});
+
+test('computeLI recognizes supervisor-authored defensive issues in L', () => {
+  const productionStart = NOW - 30 * 24 * 3600 * 1000;
+  const issues = [
+    {
+      number: 50,
+      createdAt: '2026-11-15T10:00:00Z',
+      closedAt: '2026-11-16T10:00:00Z',
+      labels: ['type:bug'],
+      body: 'Fingerprint: bench:U5\nDefensive fix',
+      author: { login: 'owner', isBot: false },
+    },
+    {
+      number: 51,
+      createdAt: '2026-11-15T11:00:00Z',
+      closedAt: '2026-11-16T11:00:00Z',
+      labels: ['ss:go'],
+      body: 'Regular feature',
+      author: { login: 'solosteward[bot]', isBot: true },
+    },
+    {
+      number: 52,
+      createdAt: '2026-11-15T12:00:00Z',
+      closedAt: null,
+      labels: ['ss:go'],
+      body: 'External issue',
+      author: { login: 'owner', isBot: false },
+    },
+  ];
+  const prs = [
+    { number: 60, title: 'Fix #50', mergedAt: '2026-11-16T10:00:00Z', closes: [50] },
+    { number: 61, title: 'Fix #51', mergedAt: '2026-11-16T11:00:00Z', closes: [51] },
+  ];
+  const metrics = Object.fromEntries(
+    computeLI({ now: NOW, productionStart, sources: { github: { asOf: NOW, issues, prs } } }).map((m) => [m.id, m]),
+  );
+  assert.equal(metrics.L1.value, 1);
+  assert.equal(metrics.L2.value, 100);
+  assert.equal(metrics.L3.value, 100);
+  assert.equal(metrics.L4.evidence.length, 1);
+  assert.equal(metrics.L4.evidence[0].number, 52);
 });

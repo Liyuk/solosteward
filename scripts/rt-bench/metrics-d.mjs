@@ -16,6 +16,7 @@ const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const WINDOW = 7 * DAY;
+const ESCALATION_LABELS = new Set(['ss:ask', 'rt:owner', 'rt:ask']);
 
 const t = (e, key = 'at') => Date.parse(e[key]);
 const iso = (ms) => new Date(ms).toISOString();
@@ -39,7 +40,7 @@ function result({ id, name, value, level, now, start, src, evidence, ok = true, 
 }
 
 export function computeD({ now, productionStart = PRODUCTION_START, sources = {} }) {
-  const S = { interventions: {}, waits: {}, decisions: {}, merges: {}, ...sources };
+  const S = { interventions: {}, waits: {}, decisions: {}, merges: {}, github: {}, ...sources };
   const start = Math.max(now - WINDOW, productionStart);
   const W = (events = [], key = 'at') => events.filter((e) => t(e, key) >= start && t(e, key) <= now);
 
@@ -47,10 +48,30 @@ export function computeD({ now, productionStart = PRODUCTION_START, sources = {}
   const d1Events = W(S.interventions.events).filter((e) => ['decision', 'decide', 'merge', 'close'].includes(e.kind));
   const d1 = d1Events.length;
 
-  // D2: longest non-red-line wait, clipped to W; an open wait runs to NOW.
-  const spans = (S.waits.spans ?? []).filter((s) => !s.redLine);
-  const waitHours = (s) => Math.max(0, Math.min(s.endedAt ? t(s, 'endedAt') : now, now) - Math.max(t(s, 'startedAt'), start)) / HOUR;
-  const d2 = Math.max(0, ...spans.map(waitHours));
+  // D2: longest non-red-line owner escalation wait in W; when GitHub issues are available, restrict to
+  // ss:ask / rt:owner / rt:ask issues and clamp open spans on already-closed issues to closedAt.
+  const ghIssues = Array.isArray(S.github?.issues) ? S.github.issues : [];
+  const issueByNumber = new Map(ghIssues.map((i) => [i.number, i]));
+  const hasGhIssues = issueByNumber.size > 0;
+  const spans = [];
+  for (const s of S.waits.spans ?? []) {
+    if (s.redLine || s.defaulted === true || s.resolved === true) continue;
+    const startedMs = t(s, 'startedAt');
+    if (!Number.isFinite(startedMs) || startedMs > now) continue;
+    let endedMs = s.endedAt ? t(s, 'endedAt') : null;
+    if (hasGhIssues && Number.isInteger(s.issue) && issueByNumber.has(s.issue)) {
+      const issue = issueByNumber.get(s.issue);
+      const isEscalation = Array.isArray(issue.labels) && issue.labels.some((l) => ESCALATION_LABELS.has(l));
+      if (!isEscalation) continue;
+      if (endedMs === null && issue.closedAt && Number.isFinite(Date.parse(issue.closedAt))) {
+        endedMs = Date.parse(issue.closedAt);
+      }
+    }
+    if (endedMs !== null && endedMs < start) continue;
+    spans.push({ ...s, _startedMs: startedMs, _endedMs: endedMs });
+  }
+  const waitHours = (s) => Math.max(0, Math.min(s._endedMs ?? now, now) - Math.max(s._startedMs, start)) / HOUR;
+  const d2 = spans.length ? Math.max(0, ...spans.map(waitHours)) : 0;
 
   // D3: share of resolved answers among resolve, ask-owner, stop and invalid.
   const decided = W(S.decisions.events).filter((e) => ['resolve', 'ask-owner', 'stop', 'invalid'].includes(e.verdict));

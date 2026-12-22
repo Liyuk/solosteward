@@ -7,11 +7,11 @@
 // - L8: an issue is invalid only when closed and (stateReason not_planned, or labelled duplicate or invalid).
 import { measure } from './score.mjs';
 import { PRODUCTION_START } from './metrics-u.mjs';
+import { isSelfIssue } from './metrics-li.mjs';
 
 const MIN = 60 * 1000;
 const DAY = 24 * 60 * MIN;
 const WINDOW = 7 * DAY;
-const SELF_LABELS = new Set(['ss:self', 'rt:self']);
 
 // Ascending bands: the level is the number of cutoffs reached.
 const up = (value, cuts) => cuts.filter((c) => value >= c).length;
@@ -34,7 +34,7 @@ export function computeLSelf({ now, productionStart = PRODUCTION_START, sources 
   const reverted = new Set(prs.filter((p) => p.mergedAt && p.revertOf !== undefined).map((p) => p.revertOf));
   const good = prs.filter((p) => p.mergedAt && !isRevert(p) && !reverted.has(p.number));
 
-  const self = issues.filter((i) => i.labels.some((l) => SELF_LABELS.has(l)) && !/^Parent: #\d+/m.test(i.body));
+  const self = issues.filter(isSelfIssue);
   const cohort6 = self.filter((i) => inW(Date.parse(i.createdAt)));
   const cohort = cohort6.filter((i) => Date.parse(i.createdAt) <= now - DAY);
 

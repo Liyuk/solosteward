@@ -362,6 +362,7 @@ export function readRunsUsage(text) {
       inTok: row.tokens.input,
       outTok: row.tokens.output,
       parseOk: row.status === 'ok',
+      ...(Number.isFinite(row.cost) ? { cost: row.cost } : {}),
       raw,
     });
   }
