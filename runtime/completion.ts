@@ -128,12 +128,51 @@ function actionsPath(root: string): string {
   return join(root, '.roundtable', 'state', ACTIONS_FILE);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function parseActionLine(slice: Buffer): ActionLine {
-  const line = JSON.parse(slice.toString('utf8')) as ActionLine;
-  if (line.type !== 'row' && line.type !== 'state') {
-    throw new TypeError(`unknown action record type: ${(line as { type?: string }).type}`);
+  const raw: unknown = JSON.parse(slice.toString('utf8'));
+  if (!isPlainObject(raw)) {
+    throw new TypeError('action record must be a plain object');
   }
-  return line;
+  if (raw.type === 'row') {
+    if (!isNonEmptyString(raw.id)) {
+      throw new TypeError('action row id must be a non-empty string');
+    }
+    if (!isNonEmptyString(raw.kind)) {
+      throw new TypeError('action row kind must be a non-empty string');
+    }
+    if (!isPlainObject(raw.body)) {
+      throw new TypeError('action row body must be a plain object');
+    }
+    if (!isFiniteNumber(raw.at)) {
+      throw new TypeError('action row at must be a finite number');
+    }
+    return { type: 'row', id: raw.id, kind: raw.kind, body: raw.body, at: raw.at };
+  }
+  if (raw.type === 'state') {
+    if (!isNonEmptyString(raw.id)) {
+      throw new TypeError('action state id must be a non-empty string');
+    }
+    if (!isNonEmptyString(raw.state)) {
+      throw new TypeError('action state must be a non-empty string');
+    }
+    if (!isFiniteNumber(raw.at)) {
+      throw new TypeError('action state at must be a finite number');
+    }
+    return { type: 'state', id: raw.id, state: raw.state, at: raw.at };
+  }
+  throw new TypeError(`unknown action record type: ${String(raw.type)}`);
 }
 
 export function openActions(root: string) {
@@ -142,8 +181,13 @@ export function openActions(root: string) {
   const states = new Map<string, string>();
 
   for (const line of readJsonlJournal(file, parseActionLine)) {
-    if (line.type === 'row') rows.set(line.id, { id: line.id, kind: line.kind, body: line.body });
-    else states.set(line.id, line.state);
+    if (line.type === 'row') {
+      if (!rows.has(line.id)) {
+        rows.set(line.id, { id: line.id, kind: line.kind, body: line.body });
+      }
+    } else {
+      states.set(line.id, line.state);
+    }
   }
 
   const appendLine = (record: ActionLine) => {
@@ -162,12 +206,31 @@ export function openActions(root: string) {
     row: (id: string) => rows.get(id),
     state: (id: string) => states.get(id),
     append(row: { id: string; kind: string; body: Record<string, unknown> }): boolean {
+      if (!isPlainObject(row)) {
+        throw new TypeError('row must be a plain object');
+      }
+      if (!isNonEmptyString(row.id)) {
+        throw new TypeError('id must be a non-empty string');
+      }
+      if (!isNonEmptyString(row.kind)) {
+        throw new TypeError('kind must be a non-empty string');
+      }
+      if (!isPlainObject(row.body)) {
+        throw new TypeError('body must be a plain object');
+      }
       if (rows.has(row.id)) return false;
-      appendLine({ type: 'row', ...row, at: Date.now() });
-      rows.set(row.id, row);
+      const stored = { id: row.id, kind: row.kind, body: row.body };
+      appendLine({ type: 'row', ...stored, at: Date.now() });
+      rows.set(stored.id, stored);
       return true;
     },
     setState(id: string, state: string) {
+      if (!isNonEmptyString(id)) {
+        throw new TypeError('id must be a non-empty string');
+      }
+      if (!isNonEmptyString(state)) {
+        throw new TypeError('state must be a non-empty string');
+      }
       if (states.get(id) === state) return;
       appendLine({ type: 'state', id, state, at: Date.now() });
       states.set(id, state);
