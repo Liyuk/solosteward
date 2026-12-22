@@ -54,7 +54,7 @@ export async function openPr(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   } else {
     lane.pr = pr.number;
   }
-  if (pr?.headSha) lane.head = pr.headSha;
+  if (!lane.head && pr?.headSha) lane.head = pr.headSha;
   lane.stage = 'ci-wait';
   lane.lastLog = `opened pull request for #${issue.number}`;
   return 'continue';
@@ -327,8 +327,12 @@ export async function merge(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   await rt.forge.merge(lane.pr);
   lane.lastLog = `merged #${issue}`;
   if (rt.config.pinAfterMerge) {
-    rt.state.pendingPin = await rt.forge.defaultHead();
-    rt.state.pendingPinIssue = issue;
+    try {
+      rt.state.pendingPin = await rt.forge.defaultHead();
+      rt.state.pendingPinIssue = issue;
+    } catch (err) {
+      rt.log(`lane ${lane.id} defaultHead() failed after merge #${issue}: ${oneLine(err instanceof Error ? err.message : String(err))}`);
+    }
   }
   await release(rt.forge, lane);
   return 'stop';
