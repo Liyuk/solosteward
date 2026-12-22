@@ -809,3 +809,108 @@ test('atomic writes leave no temp files on success or failure and concurrent swa
     [],
   );
 });
+
+test('unsafe release SHAs are rejected by release helpers and ignored on read', async (t) => {
+  const releases = mkdtempSync(join(tmpdir(), 'rt-unsafe-sha-'));
+  const destDir = join(releases, 'keep-me');
+  mkdirSync(destDir, { recursive: true });
+  t.after(() => rmSync(releases, { recursive: true, force: true }));
+
+  const unsafeShas = [
+    '',
+    '   ',
+    '.',
+    '..',
+    CURRENT_LINK,
+    'a/b',
+    'a\\b',
+    '../evil',
+    'sha\0nul',
+    'sha space',
+    'sha\nnewline',
+    '-u',
+    '--upload-pack=evil',
+  ];
+
+  let spawnCalled = false;
+  const neverSpawn = () => {
+    spawnCalled = true;
+    throw new Error('spawn should not be called');
+  };
+
+  for (const bad of unsafeShas) {
+    assert.throws(() => candidateInstallDir(releases, bad), /unsafe release sha/);
+    await assert.rejects(swapCurrentSymlink(releases, bad), /unsafe release sha/);
+    await assert.rejects(writeActiveSha(releases, bad), /unsafe release sha/);
+    await assert.rejects(writePreviousSha(releases, bad), /unsafe release sha/);
+    await assert.rejects(activateInstalledPin(releases, bad), /unsafe release sha/);
+    await assert.rejects(extractPinFromGitArchive(releases, bad, destDir, neverSpawn), /unsafe release sha/);
+
+    writeFileSync(join(releases, 'active'), `${bad}\n`);
+    writeFileSync(join(releases, 'previous'), `${bad}\n`);
+    assert.equal(await readActiveSha(releases), null);
+    assert.equal(await readPreviousSha(releases), null);
+  }
+
+  assert.equal(spawnCalled, false);
+  await access(destDir);
+});
+
+test('runUpgradeOneShot returns skipped on unsafe defaultBranchHead without mutating files or journal', async (t) => {
+  for (const badHead of ['', '   ', '.', '..', CURRENT_LINK, '../evil', 'a/b', 'a\\b', 'bad\0sha', 'bad sha', '-flag']) {
+    const layout = pinTree(t, { currentSha: 'good8888', previousSha: 'prev0000' });
+    const state = { head: badHead, doctorOk: true, smokeOk: true, installs: [], removed: [], issues: [] };
+    const inbox = openInbox(layout.workspace);
+
+    const outcome = await runUpgradeOneShot({
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: { ...VALID_SETTINGS, upgrade: { follow: true } },
+      releasesRoot: layout.releases,
+      pinnedSha: layout.currentSha,
+      forge: forgeStub(state),
+      hooks: hooksStub(state),
+      inbox,
+    });
+
+    assert.equal(outcome, 'skipped');
+    assert.equal(state.installs.length, 0);
+    assert.equal(state.removed.length, 0);
+    assert.equal(state.issues.length, 0);
+    assert.equal(inbox.rows().length, 0);
+    assert.equal(await readActiveSha(layout.releases), 'good8888');
+    assert.equal(await readPreviousSha(layout.releases), 'prev0000');
+    assert.equal(readlinkSync(join(layout.releases, CURRENT_LINK)), 'good8888');
+  }
+});
+
+test('recordSupervisedStart ignores whitespace-only and non-finite lines and rejects non-finite now', async (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'rt-starts-finite-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const startsFile = supervisedStartsPath(workspace);
+  mkdirSync(dirname(startsFile), { recursive: true });
+
+  const now = 1_000_000;
+  writeFileSync(
+    startsFile,
+    [
+      '',
+      '   ',
+      '\t',
+      'Infinity',
+      '-Infinity',
+      'NaN',
+      'not-a-number',
+      `  ${now - 10_000}  `,
+    ].join('\n'),
+  );
+
+  const count = await recordSupervisedStart(workspace, now);
+  assert.equal(count, 2);
+  assert.equal(readFileSync(startsFile, 'utf8'), `${now - 10_000}\n${now}\n`);
+
+  for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    await assert.rejects(recordSupervisedStart(workspace, badNow), /non-finite timestamp/);
+  }
+  assert.equal(readFileSync(startsFile, 'utf8'), `${now - 10_000}\n${now}\n`);
+});
