@@ -24,13 +24,23 @@ function formatLocalDate(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-async function atomicWriteFile(path: string, content: string): Promise<void> {
+type AtomicWriteOps = {
+  writeFile: typeof writeFile;
+  rename: typeof rename;
+  rm: typeof rm;
+};
+
+export async function atomicWriteFile(
+  path: string,
+  content: string,
+  ops: AtomicWriteOps = { writeFile, rename, rm },
+): Promise<void> {
   const tmpPath = `${path}.tmp-${process.pid}-${randomUUID()}`;
-  await writeFile(tmpPath, content, 'utf8');
   try {
-    await rename(tmpPath, path);
+    await ops.writeFile(tmpPath, content, 'utf8');
+    await ops.rename(tmpPath, path);
   } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
+    await ops.rm(tmpPath, { force: true }).catch(() => undefined);
     throw err;
   }
 }
@@ -113,10 +123,24 @@ export async function replaceSupervisorMemory(
     existing = '';
     existed = false;
   }
-  const cleanedNotes = notes
-    .map((entry) => cleanMemoryNote(entry))
-    .filter((entry) => entry.length > 0);
-  if (!cleanedNotes.length) {
+  const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
+  const defaultDate = formatLocalDate(ms);
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const entry of notes) {
+    const cleaned = cleanMemoryNote(entry);
+    if (!cleaned) continue;
+    const withoutBullet = cleaned.replace(/^-+\s*/, '').trim();
+    if (!withoutBullet) continue;
+    const dateMatch = withoutBullet.match(/^\[(\d{4}-\d{2}-\d{2})\](?:\s+(.*))?$/);
+    const entryDate = dateMatch ? dateMatch[1] : defaultDate;
+    const body = (dateMatch ? (dateMatch[2] ?? '') : withoutBullet).trim();
+    if (!body) continue;
+    if (seen.has(body)) continue;
+    seen.add(body);
+    lines.push(`- [${entryDate}] ${body}`);
+  }
+  if (!lines.length) {
     if (existing.trim()) {
       return {
         ok: false,
@@ -125,17 +149,6 @@ export async function replaceSupervisorMemory(
       };
     }
     return { ok: true };
-  }
-  const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
-  const date = formatLocalDate(ms);
-  const seen = new Set<string>();
-  const lines: string[] = [];
-  for (const raw of cleanedNotes) {
-    const body = raw.replace(/^-+\s*/, '');
-    const formatted = /^\[\d{4}-\d{2}-\d{2}\]\s+/.test(body) ? `- ${body}` : `- [${date}] ${body}`;
-    if (seen.has(formatted)) continue;
-    seen.add(formatted);
-    lines.push(formatted);
   }
   const nextContent = `# Supervisor Memory\n\n${lines.join('\n')}\n`;
   if (nextContent.length > MEMORY_MAX_CHARS) {
