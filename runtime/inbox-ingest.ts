@@ -207,7 +207,8 @@ function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
         settled = true;
-        req.destroy();
+        chunks.length = 0;
+        req.resume();
         rejectBody(new PayloadTooLargeError(maxBytes));
         return;
       }
@@ -218,6 +219,12 @@ function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer
       if (settled) return;
       settled = true;
       resolveBody(Buffer.concat(chunks));
+    });
+
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        fail(new Error('request aborted'));
+      }
     });
 
     req.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
@@ -275,7 +282,7 @@ export async function handleInboundWebhookRequest(
     rawBody = await readRequestBody(req, maxBytes);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
-      sendJson(res, 413, { ok: false, error: err.message });
+      sendJson(res, 413, { ok: false, error: err.message }, { connection: 'close' });
       return;
     }
     sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
