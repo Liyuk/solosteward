@@ -46,28 +46,39 @@ export function recordUsage(ledger: UsageLedger, row: UsageRow): void {
   ledger.rows.push({ ...row });
 }
 
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const finiteNumber = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
 // Event rows (e.g. a fallback switch) are kept for audit and never counted as calls.
-const callRows = (rows: UsageRow[]): UsageRow[] => rows.filter((r) => r.event === undefined);
+const callRows = (rows: UsageRow[]): UsageRow[] => rows.filter((r) => isPlainObject(r) && r.event === undefined);
 
 const totalsOf = (rows: UsageRow[]): UsageTotals => rows.reduce((sum, r) => ({
   calls: sum.calls + 1,
-  inputTokens: sum.inputTokens + r.inputTokens,
-  outputTokens: sum.outputTokens + r.outputTokens,
-  wallMs: sum.wallMs + r.wallMs,
-  cost: sum.cost + r.cost,
+  inputTokens: sum.inputTokens + finiteNumber(r.inputTokens),
+  outputTokens: sum.outputTokens + finiteNumber(r.outputTokens),
+  wallMs: sum.wallMs + finiteNumber(r.wallMs),
+  cost: sum.cost + finiteNumber(r.cost),
 }), { calls: 0, inputTokens: 0, outputTokens: 0, wallMs: 0, cost: 0 });
 
 // Session-level fields default on read, so legacy rows (no new fields) roll up as 'unknown'/0 and stored rows stay verbatim.
-const withDefaults = (r: UsageRow) => ({ harness: 'unknown', mode: 'unknown', cacheReadTokens: 0, cacheWriteTokens: 0, ...r });
+const withDefaults = (r: UsageRow) => ({
+  ...r,
+  harness: r.harness ?? 'unknown',
+  mode: r.mode ?? 'unknown',
+  cacheReadTokens: finiteNumber(r.cacheReadTokens),
+  cacheWriteTokens: finiteNumber(r.cacheWriteTokens),
+});
 
 const sumRows = (rows: ReturnType<typeof withDefaults>[]): RollupTotals => rows.reduce((sum, r) => ({
   calls: sum.calls + 1,
-  inputTokens: sum.inputTokens + r.inputTokens,
-  outputTokens: sum.outputTokens + r.outputTokens,
-  cacheReadTokens: sum.cacheReadTokens + r.cacheReadTokens,
-  cacheWriteTokens: sum.cacheWriteTokens + r.cacheWriteTokens,
-  wallMs: sum.wallMs + r.wallMs,
-  cost: sum.cost + r.cost,
+  inputTokens: sum.inputTokens + finiteNumber(r.inputTokens),
+  outputTokens: sum.outputTokens + finiteNumber(r.outputTokens),
+  cacheReadTokens: sum.cacheReadTokens + finiteNumber(r.cacheReadTokens),
+  cacheWriteTokens: sum.cacheWriteTokens + finiteNumber(r.cacheWriteTokens),
+  wallMs: sum.wallMs + finiteNumber(r.wallMs),
+  cost: sum.cost + finiteNumber(r.cost),
 }), { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 0, cost: 0 });
 
 /**
@@ -89,8 +100,8 @@ export const roleTotals = (ledger: UsageLedger, issue: string | number, role: st
 
 /** Input plus output tokens spent on an issue by rows recorded strictly after `afterAt`. */
 export const tokensSince = (ledger: UsageLedger, { issue, afterAt }: { issue: string | number; afterAt: number }): number => callRows(ledger.rows)
-  .filter((r) => r.issue === issue && r.at > afterAt)
-  .reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
+  .filter((r) => r.issue === issue && typeof r.at === 'number' && r.at > afterAt)
+  .reduce((sum, r) => sum + finiteNumber(r.inputTokens) + finiteNumber(r.outputTokens), 0);
 
 const usagePath = (issue: string | number): string => `state/usage/${assertSafeId(issue)}.json`;
 
@@ -98,10 +109,18 @@ const usagePath = (issue: string | number): string => `state/usage/${assertSafeI
 export async function loadUsageLedger(workRoot: string, issue: string | number): Promise<UsageLedger> {
   const confinement = await createConfinement(workRoot);
   const file = await confinement.resolve(usagePath(issue));
-  try { return { rows: JSON.parse(await readFile(file, 'utf8')) as UsageRow[] }; } catch (err: unknown) {
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return createLedger();
     throw err;
   }
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Invalid usage ledger for issue ${String(issue)}: expected a JSON array`);
+  }
+  return { rows: parsed.filter((entry): entry is UsageRow => isPlainObject(entry)) };
 }
 
 /** Append one row to its issue's persisted ledger. */

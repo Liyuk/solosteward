@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { mkdtemp, readdir, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -69,4 +69,39 @@ test('recordUsageRow persists atomically without leaving temp files', async (t) 
   assert.deepEqual(files, ['500.json']);
   const loaded = await loadUsageLedger(workRoot, '500');
   assert.equal(loaded.rows.length, 2);
+});
+
+test('issueTotals, roleTotals, and tokensSince treat missing, null, NaN, Infinity, and non-numeric fields as 0', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 600, role: 'fixer', model: 'a', inputTokens: 10, outputTokens: 5, wallMs: 100, cost: 0.25, at: 1 });
+  recordUsage(ledger, { issue: 600, role: 'fixer', model: 'a', usageKnown: false, inputTokens: null, outputTokens: undefined, wallMs: NaN, at: 2 });
+  recordUsage(ledger, { issue: 600, role: 'fixer', model: 'a', inputTokens: Infinity, outputTokens: -Infinity, wallMs: '50', cost: '0.5', at: 3 });
+
+  assert.deepEqual(issueTotals(ledger, 600), { calls: 3, inputTokens: 10, outputTokens: 5, wallMs: 100, cost: 0.25 });
+  assert.deepEqual(roleTotals(ledger, 600, 'fixer'), { calls: 3, inputTokens: 10, outputTokens: 5, wallMs: 100, cost: 0.25 });
+  assert.equal(tokensSince(ledger, { issue: 600, afterAt: 0 }), 15);
+  assert.equal(tokensSince(ledger, { issue: 600, afterAt: 1 }), 0);
+});
+
+test('loadUsageLedger rejects non-array JSON payloads and filters non-plain-object entries', async (t) => {
+  const workRoot = await mkdtemp(join(tmpdir(), 'rt-ledger-validate-'));
+  t.after(() => rm(workRoot, { recursive: true, force: true }));
+  await mkdir(join(workRoot, 'state', 'usage'), { recursive: true });
+
+  for (const [id, payload] of [['701', 'null'], ['702', '{}'], ['703', '42'], ['704', '"str"']]) {
+    await writeFile(join(workRoot, 'state', 'usage', `${id}.json`), payload);
+    await assert.rejects(loadUsageLedger(workRoot, id), /expected a JSON array/);
+  }
+
+  const valid = { issue: '705', role: 'fixer', model: 'm', inputTokens: 4, outputTokens: 6, wallMs: 10, cost: 0.1, at: 1 };
+  await writeFile(join(workRoot, 'state', 'usage', '705.json'), JSON.stringify([null, 123, 'bad', ['nested'], true, valid]));
+  const loaded = await loadUsageLedger(workRoot, '705');
+  assert.deepEqual(loaded.rows, [valid]);
+  assert.deepEqual(issueTotals(loaded, '705'), { calls: 1, inputTokens: 4, outputTokens: 6, wallMs: 10, cost: 0.1 });
+
+  const malformedInMemory = { rows: [null, undefined, 42, 'bad', ['arr'], valid] };
+  assert.deepEqual(issueTotals(malformedInMemory, '705'), { calls: 1, inputTokens: 4, outputTokens: 6, wallMs: 10, cost: 0.1 });
+  assert.deepEqual(roleTotals(malformedInMemory, '705', 'fixer'), { calls: 1, inputTokens: 4, outputTokens: 6, wallMs: 10, cost: 0.1 });
+  assert.equal(tokensSince(malformedInMemory, { issue: '705', afterAt: 0 }), 10);
+  assert.equal(rollup(malformedInMemory, 'issue')['705'].calls, 1);
 });
