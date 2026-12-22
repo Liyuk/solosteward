@@ -2,13 +2,16 @@ import type { LaneState } from '../registry.ts';
 import { selectLaneProfile } from '../routing.ts';
 import { checksPhase, describeFailedChecks } from './checks.ts';
 import { release } from './claim.ts';
-import { activeLaneBranch, findLanePull, isPullMergeable, laneBranch } from './helpers.ts';
+import { activeLaneBranch, cleanupLaneWorktree, findLanePull, isPullMergeable, laneBranch } from './helpers.ts';
 import type { IssueCard, LaneRuntime, Step } from './types.ts';
 
 export async function reconcile(rt: LaneRuntime, lane: LaneState): Promise<void> {
   if (lane.issue == null) return;
   const issue = (await rt.forge.listIssues()).find((row) => row.number === lane.issue);
   if (!issue || issue.state === 'closed') {
+    const closedIssue = lane.issue;
+    const branch = await activeLaneBranch(rt.forge, closedIssue).catch(() => laneBranch(closedIssue));
+    await cleanupLaneWorktree(rt, closedIssue, branch);
     await release(rt.forge, lane);
     return;
   }
@@ -20,6 +23,7 @@ export async function reconcile(rt: LaneRuntime, lane: LaneState): Promise<void>
   const pr = await findLanePull(rt.forge, lane.issue);
   const branch = pr?.branch || laneBranch(lane.issue);
   if (pr?.merged) {
+    await cleanupLaneWorktree(rt, lane.issue, branch);
     await release(rt.forge, lane);
     return;
   }
@@ -77,6 +81,7 @@ export async function tryRecoverGreenPull(rt: LaneRuntime, lane: LaneState): Pro
   const pr = await findLanePull(rt.forge, lane.issue);
   if (!pr) return null;
   if (pr.merged) {
+    await cleanupLaneWorktree(rt, lane.issue, pr.branch || laneBranch(lane.issue));
     await release(rt.forge, lane);
     return 'stop';
   }
@@ -111,6 +116,9 @@ export async function needIssue(rt: LaneRuntime, lane: LaneState): Promise<Issue
   if (lane.issue == null) return null;
   const issue = (await rt.forge.listIssues()).find((row) => row.number === lane.issue);
   if (!issue || issue.state === 'closed') {
+    const closedIssue = lane.issue;
+    const branch = await activeLaneBranch(rt.forge, closedIssue).catch(() => laneBranch(closedIssue));
+    await cleanupLaneWorktree(rt, closedIssue, branch);
     await release(rt.forge, lane);
     return null;
   }
