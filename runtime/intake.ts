@@ -46,7 +46,9 @@ function requiredChecksAllGreen(checks: DefaultBranchCheck[], required: readonly
   }
   for (const run of checks) {
     if (required.includes(run.name)) continue;
-    if (run.status === 'completed' && run.conclusion === 'failure') return false;
+    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) {
+      return false;
+    }
   }
   return true;
 }
@@ -68,6 +70,12 @@ export function defaultBranchPhase(
   for (const name of required) {
     const run = byName.get(name)!;
     if (run.conclusion === 'failure' || run.conclusion === 'timed_out') return 'red';
+  }
+  for (const run of checks) {
+    if (required.includes(run.name)) continue;
+    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) {
+      return 'red';
+    }
   }
   return 'pending';
 }
@@ -411,7 +419,9 @@ export function roleUsageTokens(body: Record<string, unknown>): number {
   const input = row.input;
   const output = row.output;
   if (typeof input !== 'number' || typeof output !== 'number') return 0;
-  return input + output;
+  if (!Number.isFinite(input) || !Number.isFinite(output)) return 0;
+  if (input < 0 || output < 0) return 0;
+  return input + output || 0;
 }
 
 /** Sum token usage from role journal rows with parseOk usage reports. */
