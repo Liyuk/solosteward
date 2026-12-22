@@ -50,7 +50,9 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
 
   for (const line of readJsonlJournal(file, parseInboxLine)) {
     if (line.type === 'row') {
-      rows.set(line.id, { id: line.id, kind: line.kind, body: line.body, at: line.at });
+      if (!rows.has(line.id)) {
+        rows.set(line.id, { id: line.id, kind: line.kind, body: line.body, at: line.at });
+      }
     } else {
       applied.add(line.id);
     }
