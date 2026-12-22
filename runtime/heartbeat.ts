@@ -1,4 +1,5 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import {
@@ -64,7 +65,14 @@ async function readHeartbeatTimestamp(workspace: string): Promise<number | null>
 async function writeHeartbeatTimestamp(workspace: string, at: Date): Promise<void> {
   const path = heartbeatStatePath(workspace);
   await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify({ timestamp: at.toISOString() })}\n`, 'utf8');
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, `${JSON.stringify({ timestamp: at.toISOString() })}\n`, 'utf8');
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 export function formatHeartbeatBody(input: {
@@ -97,7 +105,6 @@ export async function maybeWriteHeartbeat(
   if (issueNumber == null || !ctx.workspace || !ctx.forge?.updateIssueBody) return;
 
   const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(ctx.workspace);
-  seenWorkspaces.add(ctx.workspace);
 
   const nowMs = cycle.at.getTime();
   if (!firstCycle) {
@@ -120,6 +127,7 @@ export async function maybeWriteHeartbeat(
 
   try {
     await ctx.forge.updateIssueBody(issueNumber, body);
+    seenWorkspaces.add(ctx.workspace);
     await writeHeartbeatTimestamp(ctx.workspace, cycle.at);
   } catch (err) {
     const msg = String(err instanceof Error ? err.message : err).replace(/\r?\n+/g, ' ').trim();
