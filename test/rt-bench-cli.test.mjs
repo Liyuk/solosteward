@@ -71,12 +71,12 @@ test('summary table matches the doc section 9 format for the fixture', async () 
   assert.equal(lines[1], '|---|---|---|---|---|');
   const rows = lines.slice(2, 32);
   assert.equal(rows.length, 30);
-  rows.forEach((row, i) => assert.match(row, new RegExp(`^\\| ${IDS[i][0]} \\| ${IDS[i]} [^|]+ \\| [^|]+ \\| \\d \\| [^|]+ \\|$`)));
+  rows.forEach((row, i) => assert.match(row, new RegExp(`^\\| ${IDS[i][0]} \\| ${IDS[i]} [^|]+ \\| [^|]+ \\| (?:\\d|n/m) \\| [^|]+ \\|$`)));
   // Hand-derived: U1 = 136 h / 3 episodes; U3 = 3 live starts - 1 = 2; U5 = 1 timed-out stage.
   assert.equal(rows[0], '| U | U1 MTBI | 45.3 h | 4 | ≥72 h |');
   assert.equal(rows[2], '| U | U3 manual starts | 2 | 3 | 0 |');
   assert.equal(rows[4], '| U | U5 lost stages | 1 | 4 | 0 |');
-  assert.match(lines[32], /^Scores: U \d · L \d · I \d · D \d · overall \d$/);
+  assert.match(lines[32], /^Scores: U (?:\d|n\/m) · L (?:\d|n\/m) · I (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)$/);
   assert.equal(io.files[join(STATE, 'bench.jsonl')], undefined);
 });
 
@@ -109,7 +109,8 @@ test('empty state: all 30 ids not measurable at level 0 and shown as n/m', async
   await main(['--summary', '--workspace', WS, '--now', NOW], summary);
   const rows = summary.out.split('\n').slice(2, 32);
   assert.equal(rows.length, 30);
-  for (const row of rows) assert.match(row, /\| n\/m \| 0 \|/);
+  for (const row of rows) assert.match(row, /\| n\/m \| n\/m \|/);
+  assert.match(summary.out, /^Scores: U n\/m · L n\/m · I n\/m · D n\/m · Q n\/m · C n\/m · overall n\/m$/m);
 });
 
 test('--metrics-dir also appends one line to the metrics file', async () => {
@@ -578,7 +579,7 @@ test('invoking rt-bench.mjs and v2-exam-scorer.mjs through symlinks executes mai
 
     const benchRes = await execFileAsync(process.execPath, [rtBenchLink, '--summary', '--no-github', '--workspace', dir]);
     assert.match(benchRes.stdout, /^\| Dim \| Sub-metric \| Current value \| Level \| Level-5 target \|/m);
-    assert.match(benchRes.stdout, /^Scores: U \d/m);
+    assert.match(benchRes.stdout, /^Scores: U (?:\d|n\/m) · L (?:\d|n\/m) · I (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)$/m);
 
     const scorerTarget = fileURLToPath(new URL('../scripts/v2-exam-scorer.mjs', import.meta.url));
     const scorerLink = join(dir, 'v2-exam-scorer.mjs');

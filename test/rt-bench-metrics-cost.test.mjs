@@ -49,10 +49,12 @@ test('C1 cohort of 20 completed issues is uncapped: 3000 tokens each is level 5'
   assert.deepEqual(pick(run('C1', { github: gh(prs), usage: usage(rows) })), { value: 3000, level: 5, measurable: true });
 });
 
-test('C1 not measurable: unreliable row (parseOk not true), missing usage for a completed issue, empty cohort, missing or stale source', () => {
-  const unreliable = [...twoRows, { ...row(102, ago(1), 2000, 1000), parseOk: false }];
-  assert.deepEqual(pick(run('C1', { github: gh(two), usage: usage(unreliable) })), { value: null, level: 0, measurable: false });
-  assert.deepEqual(pick(run('C1', { github: gh(two), usage: usage(twoRows.slice(0, 2)) })), { value: null, level: 0, measurable: false });
+test('C1 counts finite-token rows even on partial coverage or retries; unmeasurable only when empty, missing, or stale', () => {
+  // Retry row with parseOk: false still burns tokens on the completed issue.
+  const withRetry = [...twoRows, { ...row(102, ago(1), 2000, 1000), parseOk: false }];
+  assert.deepEqual(pick(run('C1', { github: gh(two), usage: usage(withRetry) })), { value: 4500, level: 4, measurable: true });
+  // Partial coverage measures over the covered completed issue(s) (101 has 3000 tokens).
+  assert.deepEqual(pick(run('C1', { github: gh(two), usage: usage(twoRows.slice(0, 2)) })), { value: 3000, level: 4, measurable: true });
   assert.deepEqual(pick(run('C1', { github: gh([]), usage: usage(twoRows) })), { value: null, level: 0, measurable: false });
   assert.deepEqual(pick(run('C1', { github: gh(two) })), { value: null, level: 0, measurable: false });
   assert.deepEqual(pick(run('C1', { usage: usage(twoRows) })), { value: null, level: 0, measurable: false });
@@ -96,11 +98,12 @@ test('C3 is level 0 when idle overhead exceeds 1e6 tokens', () => {
   assert.deepEqual([r.value, r.level, r.measurable], [1100000, 0, true]);
 });
 
-test('C3 not measurable: no queue source, no usage source, stale queue, usage not covered by any snapshot, or idle row without cost', () => {
+test('C3 measures idle tokens without requiring cost; not measurable when queue/usage missing, stale, or uncovered', () => {
   const rows = [row(1, ago(3.5), 60, 40, 1)];
   assert.deepEqual(pick(run('C3', { usage: usage(rows) })), { value: null, level: 0, measurable: false });
   assert.deepEqual(pick(run('C3', { queueSnapshot: queue(queueRows) })), { value: null, level: 0, measurable: false });
   assert.deepEqual(pick(run('C3', { usage: usage(rows), queueSnapshot: queue(queueRows, NOW - 25 * HOUR) })), { value: null, level: 0, measurable: false });
   assert.deepEqual(pick(run('C3', { usage: usage([row(1, ago(0.5), 1, 1, 1)]), queueSnapshot: queue(queueRows) })), { value: null, level: 0, measurable: false });
-  assert.deepEqual(pick(run('C3', { usage: usage([row(1, ago(3.5), 60, 40)]), queueSnapshot: queue(queueRows) })), { value: null, level: 0, measurable: false });
+  // Cost is not required to count idle overhead tokens.
+  assert.deepEqual(pick(run('C3', { usage: usage([row(1, ago(3.5), 60, 40)]), queueSnapshot: queue(queueRows) })), { value: 100, level: 5, measurable: true });
 });

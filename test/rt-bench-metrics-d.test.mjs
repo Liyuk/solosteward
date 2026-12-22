@@ -75,6 +75,28 @@ test('D2 without a waits source is not measurable', () => {
   assert.equal(typeof r.evidence[0].reason, 'string');
 });
 
+test('D2 restricts waits to ss:ask / rt:owner / rt:ask when GitHub issues are present and clamps closed issues', () => {
+  const spans = [
+    { issue: 10, label: '#10', startedAt: iso(NOW - 200 * HOUR), endedAt: null, redLine: false }, // ss:blocked -> excluded
+    { issue: 11, label: '#11', startedAt: iso(NOW - 10 * HOUR), endedAt: null, redLine: false }, // ss:ask, closed 2 h after pause -> 2 h
+    { issue: 12, label: '#12', startedAt: iso(NOW - 200 * HOUR), endedAt: null, redLine: false }, // rt:owner, closed before window -> excluded
+    { issue: 13, label: '#13', startedAt: iso(NOW - 6 * HOUR), endedAt: null, redLine: false, defaulted: true }, // defaulted -> excluded
+  ];
+  const github = fresh({
+    issues: [
+      { number: 10, labels: ['ss:blocked'], closedAt: null },
+      { number: 11, labels: ['ss:ask'], closedAt: iso(NOW - 8 * HOUR) },
+      { number: 12, labels: ['rt:owner'], closedAt: iso(NOW - 180 * HOUR) },
+      { number: 13, labels: ['ss:ask'], closedAt: null },
+    ],
+  });
+  const r = run('D2', { waits: fresh({ spans }), github });
+  assert.equal(r.value, 2);
+  assert.equal(r.level, 5);
+  assert.equal(r.measurable, true);
+  assert.deepEqual(r.evidence.map((s) => s.issue), [11]);
+});
+
 // Verdicts in W, `counts` gives how many of each.
 const verdicts = (counts) => ({ events: Object.entries(counts).flatMap(([verdict, n]) => Array.from({ length: n }, () => ({ at: iso(NOW - MIN), verdict }))) });
 
