@@ -29,6 +29,7 @@ export const V2_COMMANDS = new Set([
   'supervisor',
   'inbox',
   'outbox',
+  'mcp',
 ]);
 
 export const USAGE = `usage: solosteward <command> [--workspace <path>]
@@ -70,6 +71,8 @@ export const USAGE = `usage: solosteward <command> [--workspace <path>]
   rollback [--workspace <path>]   restore the previous pin after a failed upgrade (oneshot)
   status [--supervisor <name>]    list every project and lane
   status [--workspace <path>]     print the pinned version, the last journal record, and counters (starts no role)
+  mcp [--supervisor <name>] [--workspace <path>]
+                                  run the stdio JSON-RPC 2.0 MCP server (status, queue, inbox, chat)
 `;
 
 export type CliDeps = {
