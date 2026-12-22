@@ -83,14 +83,28 @@ test('issueTotals, roleTotals, and tokensSince treat missing, null, NaN, Infinit
   assert.equal(tokensSince(ledger, { issue: 600, afterAt: 1 }), 0);
 });
 
-test('loadUsageLedger rejects non-array JSON payloads and filters non-plain-object entries', async (t) => {
+test('rollup preserves unknown harness/mode for undefined, null, and empty string and guards non-finite metrics', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 601, role: 'fixer', harness: undefined, mode: null, model: 'a', inputTokens: 10, outputTokens: 5, cacheReadTokens: undefined, cacheWriteTokens: null, wallMs: 20, cost: 0.5, at: 1 });
+  recordUsage(ledger, { issue: 601, role: 'fixer', harness: '', mode: '', model: 'a', inputTokens: NaN, outputTokens: Infinity, cacheReadTokens: -Infinity, cacheWriteTokens: '8', wallMs: null, cost: undefined, at: 2 });
+  recordUsage(ledger, { issue: 601, role: 'fixer', harness: null, mode: undefined, model: 'a', inputTokens: null, outputTokens: '3', cacheReadTokens: NaN, cacheWriteTokens: Infinity, wallMs: -Infinity, cost: NaN, at: 3 });
+
+  assert.deepEqual(rollup(ledger, 'harness'), {
+    unknown: { calls: 3, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 20, cost: 0.5 },
+  });
+  assert.deepEqual(rollup(ledger, 'issue'), {
+    601: { calls: 3, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 20, cost: 0.5 },
+  });
+});
+
+test('loadUsageLedger returns an empty ledger for non-array JSON payloads and filters non-plain-object entries', async (t) => {
   const workRoot = await mkdtemp(join(tmpdir(), 'rt-ledger-validate-'));
   t.after(() => rm(workRoot, { recursive: true, force: true }));
   await mkdir(join(workRoot, 'state', 'usage'), { recursive: true });
 
-  for (const [id, payload] of [['701', 'null'], ['702', '{}'], ['703', '42'], ['704', '"str"']]) {
+  for (const [id, payload] of [['701', 'null'], ['702', '{}'], ['703', '42'], ['704', '"str"'], ['706', 'true']]) {
     await writeFile(join(workRoot, 'state', 'usage', `${id}.json`), payload);
-    await assert.rejects(loadUsageLedger(workRoot, id), /expected a JSON array/);
+    assert.deepEqual(await loadUsageLedger(workRoot, id), { rows: [] });
   }
 
   const valid = { issue: '705', role: 'fixer', model: 'm', inputTokens: 4, outputTokens: 6, wallMs: 10, cost: 0.1, at: 1 };
