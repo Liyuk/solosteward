@@ -1,4 +1,5 @@
-import { lstat, realpath, rename, stat, symlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, realpath, rename, stat, symlink, unlink } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 
 export class ReleaseError extends Error {
@@ -42,11 +43,23 @@ export async function assertCurrentReplaceable(baseDir: string): Promise<void> {
 
 /** Atomically point `<baseDir>/current` at `releases/<sha>` and validate it. */
 export async function replaceCurrentLink(baseDir: string, sha: string): Promise<ResolvedRelease> {
+  if (typeof baseDir !== 'string' || baseDir === '') throw new TypeError('baseDir must be a non-empty string');
+  if (typeof sha !== 'string' || !SHA.test(sha)) fail('target sha is malformed');
   const base = resolve(baseDir);
+  const releases = await realpath(join(base, 'releases')).catch(() => fail('releases directory is missing'));
+  const releasePath = join(base, 'releases', sha);
+  const target = await realpath(releasePath).catch(() => fail('target release is missing'));
+  if (relative(releases, target) !== sha) fail('target release resolves outside releases');
+  if (!(await stat(target)).isDirectory()) fail('target release is not a directory');
   await assertCurrentReplaceable(base);
   const current = join(base, 'current');
-  const tmp = join(base, `current.tmp-${process.pid}`);
-  await symlink(join(base, 'releases', sha), tmp);
-  await rename(tmp, current);
+  const tmp = join(base, `current.tmp-${process.pid}-${randomUUID()}`);
+  await symlink(releasePath, tmp);
+  try {
+    await rename(tmp, current);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
   return resolveCurrentRelease(base);
 }
