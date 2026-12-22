@@ -86,6 +86,20 @@ export type ActiveLaneInfo = {
   issue: number;
   title?: string;
   files: string[];
+  stage?: string;
+  pr?: number | null;
+  ciPhase?: 'pending' | 'red' | 'green' | null;
+  stalled?: boolean;
+  stalledMs?: number;
+};
+
+export type OpenBlockerInfo = {
+  id: string;
+  kind: 'block' | 'ask';
+  issue: number;
+  slug?: string;
+  reason?: string;
+  nextCheck: string;
 };
 
 export type StalledLane = {
@@ -116,6 +130,28 @@ export type SupervisorSnapshot = {
   candidates: CandidateIssue[];
   stalledLanes: StalledLane[];
   queueSnapshots?: Array<{ slug: string; snapshot: QueueSnapshot }>;
+  allProjectsListed?: boolean;
+  openIssues?: number[];
+  closedIssues?: number[];
+  closedIssueTitles?: Record<number, string>;
+  activePrs?: number[];
+  openBlockers?: OpenBlockerInfo[];
+};
+
+export type MemoryCompactionContext = {
+  openIssues?: ReadonlySet<number>;
+  closedIssues?: ReadonlySet<number>;
+  closedIssueTitles?: ReadonlyMap<number, string> | Record<number, string>;
+  activeIssues?: ReadonlySet<number>;
+  activePrs?: ReadonlySet<number>;
+  openBlockerIssues?: ReadonlySet<number>;
+  allProjectsListed?: boolean;
+};
+
+export type MemoryCompactionResult = {
+  changed: boolean;
+  compactedCount: number;
+  content: string;
 };
 
 export type TranscriptLine = { at?: string; role: 'owner' | 'supervisor'; text: string };

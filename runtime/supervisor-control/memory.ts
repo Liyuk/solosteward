@@ -5,7 +5,13 @@ import { dirname, join } from 'node:path';
 import { oneLine, redactSecrets } from '../redact.ts';
 import { supervisorSessionDir } from '../registry.ts';
 import { cleanMemoryNote } from '../supervisor-directives.ts';
-import { MEMORY_MAX_CHARS, type MemoryWriteResult, type TranscriptLine } from './types.ts';
+import {
+  MEMORY_MAX_CHARS,
+  type MemoryCompactionContext,
+  type MemoryCompactionResult,
+  type MemoryWriteResult,
+  type TranscriptLine,
+} from './types.ts';
 
 const TRANSCRIPT_LIMIT = 12;
 
@@ -212,6 +218,194 @@ export async function appendSupervisorMemoryFeedback(
 
 export async function clearSupervisorMemoryFeedback(home: string, supervisor?: string): Promise<void> {
   await rm(supervisorMemoryFeedbackPath(home, supervisor), { force: true }).catch(() => undefined);
+}
+
+const COMPACTED_CLOSED_RE = /^#(\d+)\s+\[closed\](?:\s+(.*))?$/i;
+const NON_ISSUE_PREFIX_RE = /\b(?:discussion|step|item|lane|phase|rule|section|chapter|line|part|version|v)\s*$/i;
+const ISSUE_REF_RE = /(?:^|[\s(\[,;:])(?:(issue|pr|pull(?:\s+request)?)\s+)?#(\d+)\b/gi;
+const CLOSED_SUMMARY_MAX_CHARS = 120;
+
+function lookupClosedTitle(num: number, context: MemoryCompactionContext): string | undefined {
+  const titles = context.closedIssueTitles;
+  if (!titles) return undefined;
+  const raw = titles instanceof Map ? titles.get(num) : (titles as Record<number, string>)[num];
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+function isClosedRef(num: number, context: MemoryCompactionContext): boolean {
+  if (
+    context.activeIssues?.has(num)
+    || context.activePrs?.has(num)
+    || context.openBlockerIssues?.has(num)
+    || context.openIssues?.has(num)
+  ) {
+    return false;
+  }
+  if (context.closedIssues?.has(num)) return true;
+  if (context.allProjectsListed === true && context.openIssues !== undefined) return true;
+  return false;
+}
+
+function extractIssueRefs(body: string): Array<{ num: number; isPr: boolean }> {
+  const refs: Array<{ num: number; isPr: boolean }> = [];
+  const seen = new Set<number>();
+  ISSUE_REF_RE.lastIndex = 0;
+  for (const match of body.matchAll(ISSUE_REF_RE)) {
+    const kind = match[1]?.toLowerCase();
+    const num = Number(match[2]);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    if (!kind) {
+      const idx = match.index ?? 0;
+      const before = body.slice(0, idx + (match[0].length - match[2].length - 1));
+      if (NON_ISSUE_PREFIX_RE.test(before)) continue;
+    }
+    if (seen.has(num)) continue;
+    seen.add(num);
+    refs.push({ num, isPr: kind === 'pr' || (kind?.startsWith('pull') ?? false) });
+  }
+  return refs;
+}
+
+function deriveClosedSummary(num: number, body: string, context: MemoryCompactionContext): string {
+  const title = lookupClosedTitle(num, context);
+  if (title) {
+    return oneLine(redactSecrets(title), CLOSED_SUMMARY_MAX_CHARS) || 'closed';
+  }
+  const stripped = body
+    .replace(new RegExp(`^(?:(?:issue|pr|pull(?:\\s+request)?)\\s+)?#${num}\\b(?:\\s*[:\\-—,;]\\s*|\\s+)?`, 'i'), '')
+    .trim();
+  const summary = oneLine(redactSecrets(stripped || body), CLOSED_SUMMARY_MAX_CHARS);
+  return summary || 'closed';
+}
+
+export function compactSupervisorMemoryContent(
+  content: string,
+  context: MemoryCompactionContext = {},
+  now?: (() => number) | number,
+): MemoryCompactionResult {
+  if (!content.trim()) {
+    return { changed: false, compactedCount: 0, content: '' };
+  }
+  const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
+  const defaultDate = formatLocalDate(ms);
+
+  type OutputEntry =
+    | { kind: 'raw'; line: string }
+    | { kind: 'note'; line: string }
+    | { kind: 'closed'; num: number; date: string; summary: string; fromVerbose: boolean };
+
+  const entries: OutputEntry[] = [];
+  const closedIndexByNum = new Map<number, number>();
+  let compactedCount = 0;
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed === '# Supervisor Memory') continue;
+
+    const bareCompacted = trimmed.match(COMPACTED_CLOSED_RE);
+    const isBullet = trimmed.startsWith('-');
+    if (!isBullet && !bareCompacted) {
+      entries.push({ kind: 'raw', line: trimmed });
+      continue;
+    }
+
+    const withoutBullet = isBullet ? trimmed.replace(/^-+\s*/, '').trim() : trimmed;
+    if (!withoutBullet) continue;
+    const dateMatch = withoutBullet.match(/^\[(\d{4}-\d{2}-\d{2})\](?:\s+(.*))?$/);
+    const entryDate = dateMatch ? dateMatch[1] : defaultDate;
+    const body = (dateMatch ? (dateMatch[2] ?? '') : withoutBullet).trim();
+    if (!body) continue;
+
+    const alreadyCompacted = body.match(COMPACTED_CLOSED_RE);
+    if (alreadyCompacted) {
+      const num = Number(alreadyCompacted[1]);
+      const summary = oneLine(redactSecrets((alreadyCompacted[2] ?? '').trim() || 'closed'), CLOSED_SUMMARY_MAX_CHARS) || 'closed';
+      const existingIdx = closedIndexByNum.get(num);
+      if (existingIdx !== undefined) {
+        const existing = entries[existingIdx] as Extract<OutputEntry, { kind: 'closed' }>;
+        if (entryDate > existing.date) existing.date = entryDate;
+        if (!existing.summary || existing.summary === 'closed') existing.summary = summary;
+        compactedCount += 1;
+      } else {
+        closedIndexByNum.set(num, entries.length);
+        entries.push({ kind: 'closed', num, date: entryDate, summary, fromVerbose: false });
+      }
+      continue;
+    }
+
+    const refs = extractIssueRefs(body);
+    if (refs.length > 0 && refs.every((ref) => isClosedRef(ref.num, context))) {
+      const primary =
+        refs.find((ref) => lookupClosedTitle(ref.num, context) !== undefined)
+        ?? refs.find((ref) => !ref.isPr)
+        ?? refs[0]!;
+      const summary = deriveClosedSummary(primary.num, body, context);
+      const existingIdx = closedIndexByNum.get(primary.num);
+      compactedCount += 1;
+      if (existingIdx !== undefined) {
+        const existing = entries[existingIdx] as Extract<OutputEntry, { kind: 'closed' }>;
+        if (entryDate >= existing.date) {
+          existing.date = entryDate;
+          if (existing.fromVerbose || !existing.summary || existing.summary === 'closed') {
+            existing.summary = summary;
+          }
+        }
+      } else {
+        closedIndexByNum.set(primary.num, entries.length);
+        entries.push({ kind: 'closed', num: primary.num, date: entryDate, summary, fromVerbose: true });
+      }
+      continue;
+    }
+
+    entries.push({
+      kind: 'note',
+      line: dateMatch ? `- [${entryDate}] ${body}` : rawLine.trimEnd(),
+    });
+  }
+
+  if (!entries.length || compactedCount === 0) {
+    return { changed: false, compactedCount: 0, content };
+  }
+
+  const outLines = entries.map((entry) => {
+    if (entry.kind === 'closed') {
+      return `- [${entry.date}] #${entry.num} [closed] ${entry.summary}`;
+    }
+    return entry.line;
+  });
+  const nextContent = `# Supervisor Memory\n\n${outLines.join('\n')}\n`;
+  const normalizedInput = content.endsWith('\n') ? content : `${content}\n`;
+  const changed = nextContent !== normalizedInput;
+  return {
+    changed,
+    compactedCount: changed ? compactedCount : 0,
+    content: changed ? nextContent : content,
+  };
+}
+
+export async function compactSupervisorMemory(
+  home: string,
+  context: MemoryCompactionContext = {},
+  now?: (() => number) | number,
+  supervisor?: string,
+): Promise<MemoryCompactionResult> {
+  const path = supervisorMemoryPath(home, supervisor);
+  let existing = '';
+  try {
+    existing = await readFile(path, 'utf8');
+  } catch {
+    return { changed: false, compactedCount: 0, content: '' };
+  }
+  if (!existing.trim()) {
+    return { changed: false, compactedCount: 0, content: '' };
+  }
+  const result = compactSupervisorMemoryContent(existing, context, now);
+  if (!result.changed) {
+    return result;
+  }
+  await atomicWriteFile(supervisorMemoryBackupPath(home, supervisor), existing);
+  await atomicWriteFile(path, result.content);
+  return result;
 }
 
 export async function readTranscript(home: string, supervisor?: string): Promise<TranscriptLine[]> {
