@@ -175,18 +175,6 @@ function parseJsonObjectAt(text: string, start: number): { rec: Record<string, u
   return null;
 }
 
-function extractJsonObject(text: string): Record<string, unknown> | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    return asRecord(parsed);
-  } catch { /* fall through to the first object */ }
-  const start = trimmed.indexOf('{');
-  if (start < 0) return null;
-  return parseJsonObjectAt(trimmed, start)?.rec ?? null;
-}
-
 /** Collect JSON objects from stdout. A whole-document object is returned alone so nested fields stay nested. */
 function extractJsonObjects(text: string): Record<string, unknown>[] {
   const trimmed = text.trim();
@@ -255,8 +243,10 @@ function roleResultFromRecord(direct: Record<string, unknown>): RoleResult | nul
   const candidate = (structured && validateRoleResult(structured) ? structured : null)
     ?? (validateRoleResult(direct) ? direct : null)
     ?? (() => {
-      const nested = responseText ? extractJsonObject(responseText) : null;
-      return nested && validateRoleResult(nested) ? nested : null;
+      const nested = responseText
+        ? extractJsonObjects(responseText).find((obj) => validateRoleResult(obj)) ?? null
+        : null;
+      return nested;
     })();
   return candidate && validateRoleResult(candidate) ? candidate : null;
 }
@@ -300,6 +290,8 @@ export function parseHarnessStdout(stdout: string, stderr: string): HarnessOutco
   }
   for (const direct of objects) {
     if (roleResultFromRecord(direct)) return harnessOutcomeFromRecord(direct, stderr, retryableFlag);
+  }
+  for (const direct of objects) {
     if (isHarnessEnvelope(direct)) return harnessOutcomeFromRecord(direct, stderr, retryableFlag);
   }
   return harnessOutcomeFromRecord(objects[0], stderr, retryableFlag);
@@ -323,8 +315,7 @@ function extractSessionEnvelope(stdout: string): Record<string, unknown> | null 
   // Markdown replies may embed fenced JSON (directives, examples). That JSON is
   // not a CLI session envelope, so keep the full stdout as the turn text.
   if (hasMarkdownFence(trimmed)) return null;
-  const extracted = extractJsonObject(trimmed);
-  return extracted && isSessionEnvelope(extracted) ? extracted : null;
+  return extractJsonObjects(trimmed).find((obj) => isSessionEnvelope(obj)) ?? null;
 }
 
 /** Parse natural-language session turn output from a harness CLI. */
