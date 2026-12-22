@@ -71,8 +71,13 @@ test('in-memory mode enqueue is idempotent by id and isolates caller payload mut
   assert.equal(outbox.pending().length, 1);
 });
 
-test('enqueue validates required fields', () => {
+test('enqueue validates required fields and rejects non-object input', () => {
   const outbox = openOutbox(null);
+  assert.throws(() => outbox.enqueue(null), TypeError);
+  assert.throws(() => outbox.enqueue(undefined), TypeError);
+  assert.throws(() => outbox.enqueue(42), TypeError);
+  assert.throws(() => outbox.enqueue('bad'), TypeError);
+  assert.throws(() => outbox.enqueue([]), TypeError);
   assert.throws(
     () => outbox.enqueue({ id: '', channel: 'slack', kind: 'notify', payload: {} }),
     TypeError,
@@ -481,6 +486,15 @@ test('concurrent flush() delivers each pending entry once, skips in-flight dupli
 test('openOutbox rejects non-object JSONL rows and malformed enqueue/transition records with TypeError', async () => {
   await withTmpDir(async (dir) => {
     const file = join(dir, 'malformed.jsonl');
+    const validEntry = {
+      id: 'ok-1',
+      channel: 'slack',
+      kind: 'notify',
+      payload: { text: 'hi' },
+      status: 'pending',
+      attempts: 0,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
     const badRows = [
       'null',
       '42',
@@ -494,10 +508,30 @@ test('openOutbox rejects non-object JSONL rows and malformed enqueue/transition 
       '{"type":"enqueue","entry":{}}',
       '{"type":"enqueue","entry":{"id":""}}',
       '{"type":"enqueue","entry":{"id":123}}',
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, channel: '' } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, kind: '' } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, createdAt: '' } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, payload: null } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, payload: [] } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, status: 'unknown' } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, attempts: -1 } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, attempts: 1.5 } }),
+      JSON.stringify({ type: 'enqueue', entry: { ...validEntry, attempts: '0' } }),
       '{"type":"delivered"}',
       '{"type":"delivered","id":""}',
+      '{"type":"delivered","id":"1","attempts":-1,"at":"2026-01-01T00:00:00.000Z"}',
+      '{"type":"delivered","id":"1","attempts":1.5,"at":"2026-01-01T00:00:00.000Z"}',
+      '{"type":"delivered","id":"1","attempts":1,"at":""}',
+      '{"type":"delivered","id":"1","attempts":1,"at":"2026-01-01T00:00:00.000Z","externalId":123}',
       '{"type":"retry","id":null}',
+      '{"type":"retry","id":"1","attempts":-1,"at":"2026-01-01T00:00:00.000Z","nextAttemptAt":"2026-01-01T00:00:01.000Z","error":"err"}',
+      '{"type":"retry","id":"1","attempts":1,"at":"","nextAttemptAt":"2026-01-01T00:00:01.000Z","error":"err"}',
+      '{"type":"retry","id":"1","attempts":1,"at":"2026-01-01T00:00:00.000Z","nextAttemptAt":"","error":"err"}',
+      '{"type":"retry","id":"1","attempts":1,"at":"2026-01-01T00:00:00.000Z","nextAttemptAt":"2026-01-01T00:00:01.000Z","error":null}',
       '{"type":"dead_letter","id":[]}',
+      '{"type":"dead_letter","id":"1","attempts":-1,"at":"2026-01-01T00:00:00.000Z","error":"err"}',
+      '{"type":"dead_letter","id":"1","attempts":1,"at":"","error":"err"}',
+      '{"type":"dead_letter","id":"1","attempts":1,"at":"2026-01-01T00:00:00.000Z","error":42}',
     ];
 
     for (const row of badRows) {
@@ -505,6 +539,115 @@ test('openOutbox rejects non-object JSONL rows and malformed enqueue/transition 
       assert.throws(() => openOutbox(file), TypeError, `expected TypeError for row: ${row}`);
     }
   });
+});
+
+test('flush() treats non-object adapter.send() results as failed deliveries that retry and dead-letter', async () => {
+  let now = 1_700_000_000_000;
+  const outbox = openOutbox(null, { now: () => now, maxAttempts: 2, baseBackoffMs: 100 });
+  const badResults = [null, undefined, 'ok', 42, []];
+
+  for (let i = 0; i < badResults.length; i++) {
+    outbox.enqueue({
+      id: `bad-res-${i}`,
+      channel: 'slack',
+      kind: 'notify',
+      payload: { i },
+    });
+  }
+
+  let idx = 0;
+  const adapter = {
+    async send(entry) {
+      const i = Number(entry.id.replace('bad-res-', ''));
+      idx += 1;
+      return badResults[i % badResults.length];
+    },
+  };
+
+  const first = await outbox.flush({ slack: adapter }, { now });
+  assert.equal(first.retried.length, badResults.length);
+  assert.equal(first.delivered.length, 0);
+  assert.equal(first.deadLettered.length, 0);
+  for (let i = 0; i < badResults.length; i++) {
+    const entry = outbox.get(`bad-res-${i}`);
+    assert.equal(entry?.status, 'pending');
+    assert.equal(entry?.attempts, 1);
+    assert.equal(entry?.lastError, 'invalid adapter response');
+  }
+
+  now += 100;
+  const second = await outbox.flush({ slack: adapter }, { now });
+  assert.equal(second.deadLettered.length, badResults.length);
+  for (let i = 0; i < badResults.length; i++) {
+    const entry = outbox.get(`bad-res-${i}`);
+    assert.equal(entry?.status, 'dead_letter');
+    assert.equal(entry?.attempts, 2);
+    assert.equal(entry?.lastError, 'invalid adapter response');
+  }
+  assert.equal(idx, badResults.length * 2);
+});
+
+test('flush() handles non-finite or negative backoff options without NaN or RangeError', async () => {
+  const now = 1_700_000_000_000;
+  const cases = [
+    { baseBackoffMs: NaN, maxBackoffMs: 5000 },
+    { baseBackoffMs: Infinity, maxBackoffMs: 5000 },
+    { baseBackoffMs: -Infinity, maxBackoffMs: 5000 },
+    { baseBackoffMs: -100, maxBackoffMs: 5000 },
+    { baseBackoffMs: 1000, maxBackoffMs: NaN },
+    { baseBackoffMs: 1000, maxBackoffMs: Infinity },
+    { baseBackoffMs: 1000, maxBackoffMs: -1 },
+  ];
+
+  for (let i = 0; i < cases.length; i++) {
+    const outbox = openOutbox(null, { now: () => now, ...cases[i] });
+    outbox.enqueue({ id: `b-${i}`, channel: 'slack', kind: 'notify', payload: {} });
+    const res = await outbox.flush(
+      { slack: { send: async () => ({ ok: false, error: 'fail' }) } },
+      { now, ...cases[i] },
+    );
+    assert.deepEqual(res.retried, [`b-${i}`]);
+    const entry = outbox.get(`b-${i}`);
+    assert.equal(entry?.nextAttemptAt, new Date(now).toISOString());
+  }
+});
+
+test('createWebhookAdapter safely handles non-finite, negative, and out-of-range timeoutMs without throwing', async () => {
+  const entry = {
+    id: 'wh-timeout',
+    channel: 'slack',
+    kind: 'notify',
+    payload: { ok: true },
+    status: 'pending',
+    attempts: 0,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  for (const timeoutMs of [NaN, Infinity, -Infinity, -100, 0, 1e15]) {
+    let seenInit;
+    const adapter = createWebhookAdapter('https://example.test/hook', {
+      timeoutMs,
+      fetch: async (_url, init) => {
+        seenInit = init;
+        return { ok: true, status: 200 };
+      },
+    });
+    const res = await adapter.send(entry);
+    assert.deepEqual(res, { ok: true });
+    assert.equal(seenInit.signal, undefined);
+  }
+
+  let validInit;
+  const validAdapter = createWebhookAdapter('https://example.test/hook', {
+    timeoutMs: 2500,
+    fetch: async (_url, init) => {
+      validInit = init;
+      return { ok: true, status: 200 };
+    },
+  });
+  const validRes = await validAdapter.send(entry);
+  assert.deepEqual(validRes, { ok: true });
+  assert.ok(validInit.signal instanceof AbortSignal);
 });
 
 test('flush() skips Object.prototype channel names when not own properties on adapters', async () => {
