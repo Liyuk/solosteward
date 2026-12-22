@@ -8,7 +8,7 @@ const INTERNALIZED = ['yes', 'partial', 'no'] as const;
 const SOURCES = ['owner', 'external', 'self'] as const;
 const KINDS = ['pause', 'resume'] as const;
 const REF = /^(?:#\d+|patch:\S+|rt:\S+|none)$/;
-const AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+const AT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
 const ONE_LINE = /^[^\x00-\x1f\x7f]+$/;
 const SENSITIVE = [
   /\/home\/|\/Users\/|\/root\/|~\//,
@@ -44,15 +44,15 @@ export function openInterventions(root: string, { stateDir = legacyStateDir(root
     if (!existsSync(file)) return { entries: [], skipped: [] };
     const entries: InterventionRecord[] = [];
     const skipped: number[] = [];
-    readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
+    readFileSync(file, 'utf8').split(/\r?\n/).forEach((line, index) => {
       if (line === '') return;
       try {
         const parsed: unknown = JSON.parse(line);
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        if (!isValidRecord(parsed)) {
           skipped.push(index + 1);
           return;
         }
-        entries.push(parsed as InterventionRecord);
+        entries.push(parsed);
       } catch {
         skipped.push(index + 1);
       }
@@ -69,7 +69,7 @@ export function openInterventions(root: string, { stateDir = legacyStateDir(root
     },
     entries: read,
     view(): Record<string, string> {
-      const latest: Record<string, string> = {};
+      const latest: Record<string, string> = Object.create(null);
       for (const entry of read().entries) latest[entry.ref] = entry.internalized;
       return latest;
     },
@@ -77,9 +77,12 @@ export function openInterventions(root: string, { stateDir = legacyStateDir(root
 }
 
 function toRecord(entry: InterventionEntry, key: unknown): InterventionRecord {
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+    throw new TypeError('entry must be a non-null object');
+  }
   if (typeof key !== 'string' || key === '') throw new TypeError('key must be a non-empty string');
   const at = entry.at ?? new Date().toISOString();
-  if (typeof at !== 'string' || !AT.test(at)) throw new TypeError('at must be an ISO UTC timestamp');
+  if (!isValidIsoUtc(at)) throw new TypeError('at must be an ISO UTC timestamp');
   oneOf('category', entry.category, CATEGORIES);
   if (typeof entry.ref !== 'string' || !REF.test(entry.ref)) throw new TypeError('ref must be #<n>, patch:<tag>, rt:<command>, or none');
   if (typeof entry.reason !== 'string' || !ONE_LINE.test(entry.reason)) throw new TypeError('reason must be one line of text');
@@ -105,6 +108,45 @@ function toRecord(entry: InterventionEntry, key: unknown): InterventionRecord {
 
 function oneOf(field: string, value: unknown, allowed: readonly string[]): void {
   if (typeof value !== 'string' || !allowed.includes(value)) throw new TypeError(`${field} must be one of ${allowed.join(', ')}`);
+}
+
+function isValidIsoUtc(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const match = AT.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  date.setUTCFullYear(year, month - 1, day);
+  return (
+    !Number.isNaN(date.getTime()) &&
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() + 1 === month &&
+    date.getUTCDate() === day &&
+    date.getUTCHours() === hour &&
+    date.getUTCMinutes() === minute &&
+    date.getUTCSeconds() === second
+  );
+}
+
+function isValidRecord(value: unknown): value is InterventionRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record.v !== 1) return false;
+  if (typeof record.id !== 'string' || record.id === '') return false;
+  if (!isValidIsoUtc(record.at)) return false;
+  if (typeof record.category !== 'string' || !(CATEGORIES as readonly string[]).includes(record.category)) return false;
+  if (typeof record.ref !== 'string' || !REF.test(record.ref)) return false;
+  if (typeof record.reason !== 'string' || !ONE_LINE.test(record.reason)) return false;
+  if (typeof record.internalized !== 'string' || !(INTERNALIZED as readonly string[]).includes(record.internalized)) return false;
+  if (typeof record.source !== 'string' || !(SOURCES as readonly string[]).includes(record.source)) return false;
+  if (record.kind !== undefined && (typeof record.kind !== 'string' || !(KINDS as readonly string[]).includes(record.kind))) return false;
+  if (record.followUp !== undefined && typeof record.followUp !== 'string') return false;
+  return true;
 }
 
 function sanitizeReason(raw: unknown): string {
