@@ -4,7 +4,16 @@ import { settleAsks } from './ask.ts';
 import { createHarness, type HarnessAdapter } from './harness.ts';
 import type { LaneRoleName } from './project-config.ts';
 import { clipRedacted, failureSignature, failureSignatureLine, oneLine, redactDiff } from './redact.ts';
-import { appendRunReceipt, appendSchedLogEvent, projectDir, writePendingPin, type LaneState, type RunReceipt } from './registry.ts';
+import {
+  appendProjectLog,
+  appendRunReceipt,
+  appendSchedLogEvent,
+  projectDir,
+  writePendingPin,
+  type LaneState,
+  type RunReceipt,
+} from './registry.ts';
+import { BudgetCircuitBreakerError, checkDailyBudgetExhausted, nextUtcMidnightIso } from './safety.ts';
 import { splitOpenRequirements } from './split.ts';
 import { applyInboxResolutions } from './supervisor-inbox.ts';
 import { adoptOrphans, applyQuota, block, claimFree, resolveCycleInbox } from './lanes/claim.ts';
@@ -147,7 +156,13 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
   if (inbox) await applyInboxResolutions({ inbox, forge, slug: deps.slug, now: nowMs() });
   if (deps.beforeClaim) await deps.beforeClaim();
 
-  const pause = await applyQuota(deps, nowMs, log);
+  const quotaPause = await applyQuota(deps, nowMs, log);
+  const dailyBudgetPause = quotaPause ? null : checkDailyBudgetExhausted(state, config, nowMs());
+  if (dailyBudgetPause) {
+    state.pauseReason = dailyBudgetPause;
+    state.pauseUntil = nextUtcMidnightIso(nowMs());
+  }
+  const pause = quotaPause || Boolean(dailyBudgetPause);
   const issues = await forge.listIssues();
   const open = issues.filter((issue) => issue.state === 'open').sort(byAge);
   await adoptOrphans(forge, state, open, new Date(nowMs()).toISOString(), inbox, deps.slug);
@@ -221,20 +236,43 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
   async function advance(lane: LaneState): Promise<void> {
     lane.alive = true;
     await save();
-    await reconcile(rt, lane);
-    let guard = 0;
-    while (lane.issue != null && guard < 32) {
-      guard += 1;
-      const finished = lane.stage;
-      const next = await step(lane);
-      await save();
-      if (deps.crashAfter?.(lane, finished)) {
-        lane.alive = true;
-        lane.lastLog = 'lane process died';
+    try {
+      await reconcile(rt, lane);
+      let guard = 0;
+      while (lane.issue != null && guard < 32) {
+        guard += 1;
+        const finished = lane.stage;
+        const next = await step(lane);
         await save();
-        throw new LaneCrashed();
+        if (deps.crashAfter?.(lane, finished)) {
+          lane.alive = true;
+          lane.lastLog = 'lane process died';
+          await save();
+          throw new LaneCrashed();
+        }
+        if (next !== 'continue') break;
       }
-      if (next !== 'continue') break;
+    } catch (err) {
+      if (err instanceof BudgetCircuitBreakerError) {
+        rt.log(err.message);
+        rt.recordFailure(lane, lane.stage, 'budget', err.message);
+        if (deps.home && deps.slug) {
+          try {
+            await appendProjectLog(deps.home, deps.slug, err.message);
+          } catch {
+            // Best-effort journal logging.
+          }
+        }
+        if (err.scope === 'daily') {
+          state.pauseReason = err.message;
+          state.pauseUntil = nextUtcMidnightIso(nowMs());
+        }
+        await rt.blockLane(lane, err.message, 'liveness');
+        lane.alive = false;
+        await save();
+        return;
+      }
+      throw err;
     }
     lane.alive = false;
     await save();
