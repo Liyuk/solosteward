@@ -213,7 +213,8 @@ export async function handleAdd(ctx: CliContext): Promise<number> {
     stderr.write('solosteward add: origin remote is required\n');
     return 1;
   }
-  const { slugFromRemote, slugFor, addProject, hasSupervisor } = await import('../registry.ts');
+  const { slugFromRemote, slugFor, addProject, hasSupervisor, projectDir, supervisorConfigPath } = await import('../registry.ts');
+  const { checkMacosTccWarnings } = await import('../service-units.ts');
   if (supFlag.supervisor && !(await hasSupervisor(home, supFlag.supervisor))) {
     stderr.write(`solosteward add: unknown supervisor: ${supFlag.supervisor}\n`);
     return 1;
@@ -224,14 +225,33 @@ export async function handleAdd(ctx: CliContext): Promise<number> {
     stderr.write('solosteward add: origin must be owner/repo\n');
     return 1;
   }
+  const slug = slugFor(names.owner, names.repo);
   const migrated = await migrateWorkspaceSettings(checkout);
   await addProject(home, {
-    slug: slugFor(names.owner, names.repo),
+    slug,
     owner: names.owner,
     repo: names.repo,
     checkout,
     ...(supFlag.supervisor ? { supervisor: supFlag.supervisor } : {}),
   });
+  const pathsToCheck: Array<{ label: string; path: string }> = [
+    { label: 'repo checkout', path: checkout },
+    { label: 'supervisor worktree', path: join(projectDir(home, slug), 'worktrees') },
+  ];
+  try {
+    const supCfg = JSON.parse(await readFile(supervisorConfigPath(home, supFlag.supervisor), 'utf8'));
+    if (typeof supCfg?.worktree === 'string' && supCfg.worktree.trim()) {
+      pathsToCheck.push({ label: 'supervisor worktree', path: supCfg.worktree.trim() });
+    }
+  } catch { /* no supervisor.json or unreadable */ }
+  const tccWarnings = await checkMacosTccWarnings({
+    home,
+    platform: ctx.deps.platform,
+    paths: pathsToCheck,
+  });
+  for (const warning of tccWarnings) {
+    stderr.write(`${warning}\n`);
+  }
   if (migrated) stdout.write('wrote .solosteward.yml\n');
   stdout.write(`registered ${names.owner}/${names.repo}\n`);
   return 0;

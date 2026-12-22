@@ -1,6 +1,8 @@
 /** Pure launchd plist and systemd unit rendering and placeholder-validation helpers. */
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { unitEntryPath } from './upgrade.ts';
@@ -8,6 +10,10 @@ import { unitEntryPath } from './upgrade.ts';
 export const LAUNCHD_SUPERVISOR = 'launchd';
 export const LAUNCHD_SUPERVISOR_LABEL = 'io.solosteward.supervisor';
 export const SYSTEMD_UNIT_NAME = 'solosteward.service';
+export const TCC_PROTECTED_DIRS = ['Documents', 'Desktop', 'Downloads'] as const;
+export const TCC_DIAGNOSTIC_COMMAND = 'log show --predicate \'subsystem == "com.apple.TCC"\' --last 10m';
+
+const HOMEBREW_CELLAR_NODE_RE = /^(\/opt\/homebrew|\/usr\/local)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/;
 
 const UNIT_TEMPLATE_URL = new URL('../deploy/systemd/user/solosteward.service', import.meta.url);
 const LEGACY_UNIT_TEMPLATE_URL = new URL('../deploy/systemd/user/roundtable.service', import.meta.url);
@@ -18,7 +24,12 @@ export type UnitInput = { workspace: string; entry: string };
 
 export type LaunchdPlistInput = { workspace: string; releasesRoot: string; nodePath?: string };
 
-export type GlobalServiceUnitInput = { releasesRoot: string; logDir: string; nodePath?: string };
+export type GlobalServiceUnitInput = {
+  releasesRoot: string;
+  logDir: string;
+  nodePath?: string;
+  workingDirectory?: string;
+};
 
 const INVALID_XML_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
 
@@ -165,16 +176,127 @@ export function renderGlobalSystemdUnit(input: GlobalServiceUnitInput): string {
   return content;
 }
 
+/** Collapse Homebrew Cellar node paths to stable `/opt/<pkg>/bin/node` or `/bin/node` symlinks. */
+export function collapseHomebrewNodePath(
+  nodePath: string,
+  exists: (path: string) => boolean = existsSync,
+): string {
+  const match = HOMEBREW_CELLAR_NODE_RE.exec(nodePath);
+  if (!match) return nodePath;
+  const [, prefix, pkg] = match;
+  const optCandidate = `${prefix}/opt/${pkg}/bin/node`;
+  if (exists(optCandidate)) return optCandidate;
+  const binCandidate = `${prefix}/bin/node`;
+  if (exists(binCandidate)) return binCandidate;
+  return optCandidate;
+}
+
+/** Return true if `nodePath` points into a versioned Homebrew Cellar directory. */
+export function isHomebrewCellarNodePath(nodePath: string): boolean {
+  return HOMEBREW_CELLAR_NODE_RE.test(nodePath);
+}
+
+/** Return `~/Documents`, `~/Desktop`, or `~/Downloads` when `targetPath` is inside one, else null. */
+export function findTccProtectedFolder(targetPath: string, home: string = homedir()): string | null {
+  const resolvedTarget = resolve(targetPath);
+  for (const dir of TCC_PROTECTED_DIRS) {
+    const protectedRoot = resolve(home, dir);
+    if (resolvedTarget === protectedRoot || resolvedTarget.startsWith(`${protectedRoot}${sep}`)) {
+      return `~/${dir}`;
+    }
+  }
+  return null;
+}
+
+export function installedSupervisorPlistPath(home: string = homedir()): string {
+  return join(home, 'Library', 'LaunchAgents', `${LAUNCHD_SUPERVISOR_LABEL}.plist`);
+}
+
+function decodeBasicXmlEntities(value: string): string {
+  return value
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&');
+}
+
+export function extractPlistProgramArguments(plistXml: string): string[] {
+  const match = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plistXml);
+  if (!match) return [];
+  const args: string[] = [];
+  for (const item of match[1].matchAll(/<string>([\s\S]*?)<\/string>/g)) {
+    args.push(decodeBasicXmlEntities(item[1].trim()));
+  }
+  return args;
+}
+
+export async function checkMacosTccWarnings(options: {
+  home?: string;
+  platform?: NodeJS.Platform;
+  paths?: Array<{ label: string; path: string }>;
+  plistPath?: string;
+}): Promise<string[]> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin') return [];
+  const home = options.home ?? homedir();
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of options.paths ?? []) {
+    if (!entry.path) continue;
+    const resolved = resolve(entry.path);
+    const key = `${entry.label}:${resolved}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const folder = findTccProtectedFolder(resolved, home);
+    if (folder) {
+      warnings.push(
+        `warning: ${entry.label} (${resolved}) is inside TCC-protected ${folder}; macOS may block background launchd access or prompt repeatedly. Move it outside ${folder} (e.g. ~/src or ~/.solosteward). To inspect TCC denials: ${TCC_DIAGNOSTIC_COMMAND}`,
+      );
+    }
+  }
+  const plistPath = options.plistPath ?? installedSupervisorPlistPath(home);
+  try {
+    const plistXml = await readFile(plistPath, 'utf8');
+    const args = extractPlistProgramArguments(plistXml);
+    const nodeArg = args[0];
+    if (nodeArg && isHomebrewCellarNodePath(nodeArg)) {
+      warnings.push(
+        `warning: ${plistPath} points to a versioned Homebrew Cellar node path (${nodeArg}); brew upgrade will invalidate macOS TCC grants. Re-render with "solosteward launchd-plist --global --log-dir ...". To inspect TCC denials: ${TCC_DIAGNOSTIC_COMMAND}`,
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      warnings.push(
+        `warning: could not read ${plistPath} (${(err as Error).message}). To inspect TCC denials: ${TCC_DIAGNOSTIC_COMMAND}`,
+      );
+    }
+  }
+  return warnings;
+}
+
+export function defaultWorkingDirectory(home: string = homedir(), env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.SOLOSTEWARD_HOME?.trim() || env.ROUNDTABLE_HOME?.trim();
+  if (override) return override;
+  const next = join(home, '.solosteward');
+  const legacy = join(home, '.roundtable');
+  if (!existsSync(next) && existsSync(legacy)) return legacy;
+  return next;
+}
+
 /** Render the global machine supervisor LaunchAgent plist. */
 export function renderGlobalLaunchdPlist(input: GlobalServiceUnitInput): string {
-  const nodePath = input.nodePath ?? process.execPath;
+  const rawNodePath = input.nodePath ?? process.execPath;
   assertNonEmptyPath('releasesRoot', input.releasesRoot);
   assertNonEmptyPath('logDir', input.logDir);
-  assertNonEmptyPath('nodePath', nodePath);
+  assertNonEmptyPath('nodePath', rawNodePath);
+  const nodePath = collapseHomebrewNodePath(rawNodePath);
+  const workingDirectory = input.workingDirectory ?? join(homedir(), '.solosteward');
+  assertNonEmptyPath('workingDirectory', workingDirectory);
   const entry = unitEntryPath(input.releasesRoot);
   return renderLaunchdPlistXml({
     label: LAUNCHD_SUPERVISOR_LABEL,
     args: [nodePath, entry, 'supervise'],
+    workingDirectory,
     stdoutPath: join(input.logDir, 'supervisor.out.log'),
     stderrPath: join(input.logDir, 'supervisor.err.log'),
     throttleInterval: 10,
@@ -184,10 +306,11 @@ export function renderGlobalLaunchdPlist(input: GlobalServiceUnitInput): string 
 
 /** Render the per-workspace LaunchAgent plist. */
 export function renderLaunchdPlist(input: LaunchdPlistInput): string {
-  const nodePath = input.nodePath ?? process.execPath;
+  const rawNodePath = input.nodePath ?? process.execPath;
   assertNonEmptyPath('workspace', input.workspace);
   assertNonEmptyPath('releasesRoot', input.releasesRoot);
-  assertNonEmptyPath('nodePath', nodePath);
+  assertNonEmptyPath('nodePath', rawNodePath);
+  const nodePath = collapseHomebrewNodePath(rawNodePath);
   const entry = unitEntryPath(input.releasesRoot);
   const logDir = join(input.workspace, '.solosteward', 'state');
   return renderLaunchdPlistXml({

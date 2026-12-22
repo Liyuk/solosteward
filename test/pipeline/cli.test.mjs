@@ -11,6 +11,7 @@ import {
   runLoop,
 } from '../../runtime/pipeline.ts';
 import {
+  collapseHomebrewNodePath,
   DEFAULT_SETTINGS,
   loadUnitTemplate,
   main,
@@ -99,12 +100,13 @@ test('rendered systemd unit uses on-failure restart, hourly burst of five, and s
 
 test('launchd plist starts with node, sets PATH, logs, supervisor env, and keep-alive', () => {
   const nodePath = process.execPath;
+  const expectedNodePath = collapseHomebrewNodePath(nodePath);
   const releases = '/opt/pins';
   const workspace = '/ws';
   const plist = renderLaunchdPlist({ workspace, releasesRoot: releases, nodePath });
   const entry = `${releases}/current/${PACKAGE_BIN}`;
   const argsBlock = plist.split('<key>ProgramArguments</key>')[1].split('</array>')[0];
-  assert.ok(argsBlock.includes(`<string>${nodePath}</string>`));
+  assert.ok(argsBlock.includes(`<string>${expectedNodePath}</string>`));
   assert.ok(argsBlock.includes(`<string>${entry}</string>`));
   assert.match(plist, /<key>Label<\/key>\s*<string>io\.solosteward\.drainer<\/string>/);
   assert.match(plist, /<key>PATH<\/key>\s*<string>[^<]+\/usr\/bin:\/bin:\/usr\/sbin:\/sbin<\/string>/);
@@ -741,4 +743,42 @@ test('solosteward add writes .solosteward.yml on migration and prints wrote .sol
   assert.equal(existsSync(join(dir, '.solosteward.yml')), true);
   assert.equal(existsSync(join(dir, '.roundtable.yml')), false);
   assert.match(out, /^wrote \.solosteward\.yml\nregistered octocat\/hello-world\n$/);
+});
+
+test('solosteward add warns on macOS when checkout is inside ~/Documents, ~/Desktop, or ~/Downloads', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ss-add-tcc-home-'));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const docsRepo = join(home, 'Documents', 'my-repo');
+  mkdirSync(docsRepo, { recursive: true });
+  gitInit(docsRepo);
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/octocat/tcc-repo.git'], { cwd: docsRepo });
+
+  let out = '';
+  let err = '';
+  const code = await main(['add', docsRepo], {
+    home,
+    cwd: home,
+    platform: 'darwin',
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: (s) => { err += s; } },
+  });
+
+  assert.equal(code, 0);
+  assert.match(out, /registered octocat\/tcc-repo/);
+  assert.match(err, /~\/Documents/);
+  assert.match(err, /log show --predicate 'subsystem == "com\.apple\.TCC"' --last 10m/);
+
+  err = '';
+  const linuxCode = await main(['add', docsRepo], {
+    home,
+    cwd: home,
+    platform: 'linux',
+    stdout: { write: () => {} },
+    stderr: { write: (s) => { err += s; } },
+  });
+  assert.equal(linuxCode, 0);
+  assert.equal(err, '');
 });
