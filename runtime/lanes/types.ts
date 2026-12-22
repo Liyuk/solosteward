@@ -1,6 +1,7 @@
 import type { createHarness, HarnessAdapter } from '../harness.ts';
 import type { LaneRoleName, ProjectConfig } from '../project-config.ts';
 import type { LaneState, ProjectState, RunReceipt } from '../registry.ts';
+import type { LaneProfile } from '../routing.ts';
 import type { SupervisorInbox } from '../supervisor-inbox.ts';
 import type { ProcessSpawn } from '../types.ts';
 
@@ -118,6 +119,6 @@ export type LaneRuntime = {
     lane: LaneState,
     entry: Omit<RunReceipt, 'at' | 'slug' | 'issue' | 'lane'>,
   ) => Promise<void>;
-  effectiveModel: (role: LaneRoleName, failedRounds: number) => string;
-  harnessFor: (role: LaneRoleName) => HarnessAdapter;
+  effectiveModel: (role: LaneRoleName, failedRounds: number, profile?: LaneProfile) => string;
+  harnessFor: (role: LaneRoleName, profile?: LaneProfile) => HarnessAdapter;
 };

@@ -13,6 +13,7 @@ import {
   type LaneState,
   type RunReceipt,
 } from './registry.ts';
+import { resolveProfileRole, selectLaneProfile, type LaneProfile } from './routing.ts';
 import { BudgetCircuitBreakerError, checkDailyBudgetExhausted, nextUtcMidnightIso } from './safety.ts';
 import { splitOpenRequirements } from './split.ts';
 import { applyInboxResolutions } from './supervisor-inbox.ts';
@@ -140,9 +141,15 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
       }
     }
   };
-  const effectiveModel = (role: LaneRoleName, failedRounds: number): string => (
-    failedRounds >= 2 && config.escalationModel ? config.escalationModel : config.roles[role].model
-  );
+  const effectiveModel = (role: LaneRoleName, failedRounds: number, profile?: LaneProfile): string => {
+    const activeProfile = selectLaneProfile({ failedRounds, currentProfile: profile });
+    const roleConfig = resolveProfileRole(config, role, activeProfile);
+    const hasProfileModelOverride = Boolean(roleConfig.model && roleConfig.model !== config.roles[role].model);
+    if (failedRounds >= 2 && config.escalationModel && !hasProfileModelOverride) {
+      return config.escalationModel;
+    }
+    return roleConfig.model;
+  };
 
   for (const lane of state.lanes) {
     if (lane.alive) {
@@ -173,16 +180,18 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
 
   const makeHarness = deps.createHarness ?? createHarness;
   const harnesses = new Map<string, HarnessAdapter>();
-  const harnessFor = (role: LaneRoleName) => {
-    const cached = harnesses.get(role);
+  const harnessFor = (role: LaneRoleName, profile: LaneProfile = 'standard') => {
+    const key = `${role}:${profile}`;
+    const cached = harnesses.get(key);
     if (cached) return cached;
+    const roleConfig = resolveProfileRole(config, role, profile);
     const created = makeHarness({
-      role: config.roles[role],
+      role: roleConfig,
       spawn: deps.spawn,
       sensitivePaths: config.sensitivePaths,
       env: deps.env,
     });
-    harnesses.set(role, created);
+    harnesses.set(key, created);
     return created;
   };
 

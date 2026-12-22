@@ -13,21 +13,25 @@ import { emitToOutbox, noticeOutboxEntries } from './decisions.ts';
 import {
   appendTranscript,
   clearSupervisorMemoryFeedback,
+  compactSupervisorMemory,
   formatTranscript,
   readSupervisorMemory,
   readSupervisorMemoryFeedback,
   readTranscript,
 } from './memory.ts';
-import { collectSupervisorSnapshot, formatQueueStatus } from './snapshot.ts';
+import { collectSupervisorSnapshot, formatActiveLaneNextCheck, formatQueueStatus } from './snapshot.ts';
 import {
   MAX_NEW_GO_PER_WAKE,
   MEMORY_MAX_CHARS,
   MEMORY_WARN_CHARS,
+  type ActiveLaneInfo,
   type ChatResult,
   type ControlDeps,
   type ControlEvent,
   type ControlWakeResult,
+  type MemoryCompactionContext,
   type SupervisorBinding,
+  type SupervisorSnapshot,
 } from './types.ts';
 
 const ROLE_URL = new URL('../prompts/supervisor-session.md', import.meta.url);
@@ -42,10 +46,23 @@ export async function loadSupervisorRolePrompt(): Promise<string> {
     .replaceAll('{{MAX_NEW_GO}}', String(MAX_NEW_GO_PER_WAKE));
 }
 
+export function compactionContextFromSnapshot(snapshot: SupervisorSnapshot): MemoryCompactionContext {
+  return {
+    openIssues: new Set(snapshot.openIssues ?? []),
+    closedIssues: new Set(snapshot.closedIssues ?? []),
+    closedIssueTitles: snapshot.closedIssueTitles ?? {},
+    activeIssues: new Set(snapshot.activeLanes.map((lane) => lane.issue)),
+    activePrs: new Set(snapshot.activePrs ?? []),
+    openBlockerIssues: new Set((snapshot.openBlockers ?? []).map((blocker) => blocker.issue)),
+    allProjectsListed: snapshot.allProjectsListed ?? false,
+  };
+}
+
 export function buildSupervisorPrompt(input: {
   role: string;
   status: string;
   queueStatus?: string;
+  activeLanes?: ActiveLaneInfo[];
   memory?: string;
   memoryFeedback?: string;
   memoryReview?: boolean;
@@ -66,7 +83,13 @@ export function buildSupervisorPrompt(input: {
       const source = entry.channel || entry.sender
         ? ` [${[entry.channel, entry.sender].filter(Boolean).join(':')}]`
         : '';
-      return `${entry.id} ${entry.kind}${source} #${entry.issue} ${entry.reason ?? entry.title ?? ''}${ask}`;
+      const nextCheck = entry.kind === 'ask'
+        ? (entry.ask ? `await owner reply (default: ${entry.ask.defaultOption}) or escalate` : 'await owner reply or escalate')
+        : entry.kind === 'block'
+          ? 'self-unblock if recoverable from logs/CI, else escalate to owner'
+          : '';
+      const nextSuffix = nextCheck ? ` | next: ${nextCheck}` : '';
+      return `${entry.id} ${entry.kind}${source} #${entry.issue} ${entry.reason ?? entry.title ?? ''}${ask}${nextSuffix}`;
     }).join('\n')
     : '(none)';
   const inboundMessages = messageEntries.map((entry) => {
@@ -85,6 +108,20 @@ export function buildSupervisorPrompt(input: {
     'Lane status:',
     input.status.trim() || '(no projects)',
   ];
+  if (input.activeLanes?.length) {
+    const activeLines = input.activeLanes.map((lane) => {
+      const parts = [`${lane.repo} ${lane.laneId}: #${lane.issue}`];
+      if (lane.title) parts.push(oneLine(lane.title, 80));
+      const meta: string[] = [];
+      if (lane.stage) meta.push(`stage=${lane.stage}`);
+      if (lane.pr != null) meta.push(`pr=#${lane.pr}`);
+      if (lane.ciPhase) meta.push(`ci=${lane.ciPhase}`);
+      if (lane.stalled) meta.push('stalled=true');
+      const metaSuffix = meta.length ? ` | ${meta.join(' ')}` : '';
+      return `${parts.join(' ')}${metaSuffix} | next: ${formatActiveLaneNextCheck(lane)}`;
+    });
+    sections.push('', 'Active lanes:', ...activeLines);
+  }
   if (input.queueStatus?.trim()) {
     sections.push('', 'Queue status:', input.queueStatus.trim());
   }
@@ -230,7 +267,9 @@ export async function deliverSupervisorWake(input: {
   await runner.startOrResume();
   const inbox = openSupervisorInbox(input.home, { now, supervisor });
   const role = await loadSupervisorRolePrompt();
-  const queueStatus = input.queueStatus ?? formatQueueStatus(await collectSupervisorSnapshot(input.home, scopedDeps));
+  const snapshot = await collectSupervisorSnapshot(input.home, scopedDeps);
+  await compactSupervisorMemory(input.home, compactionContextFromSnapshot(snapshot), now, supervisor);
+  const queueStatus = input.queueStatus ?? formatQueueStatus(snapshot);
   const memory = await readSupervisorMemory(input.home, supervisor);
   const memoryFeedback = await readSupervisorMemoryFeedback(input.home, supervisor);
   const memoryReview = Boolean(memory.trim()) && (await runner.willStartFreshSession());
@@ -241,6 +280,7 @@ export async function deliverSupervisorWake(input: {
     role,
     status: input.status,
     queueStatus,
+    activeLanes: snapshot.activeLanes,
     memory,
     memoryFeedback,
     memoryReview,

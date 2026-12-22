@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { clipRedacted, failureSignature, oneLine, redactDiff } from '../redact.ts';
 import type { LaneState } from '../registry.ts';
+import { resolveProfileRole, selectLaneProfile } from '../routing.ts';
 import { failureCause, isTestPath, promptFor, remember, resumeContext, runLaneHarness, runSpawn } from './helpers.ts';
 import { blockOrRecover, needIssue, worktreeFor } from './reconcile.ts';
 import type { LaneRuntime, Step } from './types.ts';
@@ -18,13 +19,20 @@ export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step>
   ].filter(Boolean).join('\n\n');
   const headBefore = await rt.safeHead(worktree, lane.head);
   const started = rt.nowMs();
+  const profile = selectLaneProfile({
+    labels: issue.labels,
+    failedRounds: lane.failedRounds,
+    currentProfile: lane.profile,
+  });
+  lane.profile = profile;
+  const roleConfig = resolveProfileRole(rt.config, 'implementer', profile);
   const { outcome, model } = await runLaneHarness(rt, lane, 'implement', 'implementer', {
     role: 'implementer',
     prompt: promptFor('implementer', issue, extra),
     worktree,
     write: true,
-    model: rt.config.roles.implementer.model,
-    effort: rt.config.roles.implementer.effort,
+    model: roleConfig.model,
+    effort: roleConfig.effort,
     timeoutSec,
   });
   const durationMs = Math.max(0, rt.nowMs() - started);
@@ -85,6 +93,10 @@ export async function failCheck(rt: LaneRuntime, lane: LaneState, output: string
   }
   lane.fixRound += 1;
   lane.failedRounds = lane.fixRound - 1;
+  lane.profile = selectLaneProfile({
+    failedRounds: lane.failedRounds,
+    currentProfile: lane.profile,
+  });
   lane.stage = 'fix';
   lane.lastLog = 'local check failed';
   return 'continue';
@@ -179,13 +191,20 @@ export async function fix(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   ].filter(Boolean).join('\n\n');
   const headBefore = await rt.safeHead(worktree, lane.head);
   const started = rt.nowMs();
+  const profile = selectLaneProfile({
+    labels: issue.labels,
+    failedRounds: lane.failedRounds,
+    currentProfile: lane.profile,
+  });
+  lane.profile = profile;
+  const roleConfig = resolveProfileRole(rt.config, 'fixer', profile);
   const { outcome, model } = await runLaneHarness(rt, lane, 'fix', 'fixer', {
     role: 'fixer',
     prompt: promptFor('fixer', issue, extra),
     worktree,
     write: true,
-    model: rt.config.roles.fixer.model,
-    effort: rt.config.roles.fixer.effort,
+    model: roleConfig.model,
+    effort: roleConfig.effort,
     timeoutSec,
   });
   const durationMs = Math.max(0, rt.nowMs() - started);
