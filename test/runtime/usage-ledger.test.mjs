@@ -1,9 +1,9 @@
 import test from 'node:test';
-import { mkdtemp, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { createLedger, issueTotals, loadUsageLedger, recordUsage, recordUsageRow, roleTotals, tokensSince } from '../../runtime/usage-ledger.ts';
+import { createLedger, issueTotals, loadUsageLedger, recordUsage, recordUsageRow, roleTotals, rollup, tokensSince } from '../../runtime/usage-ledger.ts';
 
 test('per-issue and per-role totals equal the sum of recorded rows', () => {
   const ledger = createLedger();
@@ -28,4 +28,45 @@ test('usage rows persist per issue under state/usage and reload identically from
   assert.deepEqual(fresh.rows, [row, { ...row, usageKnown: false, inputTokens: null, cachedInputTokens: null, outputTokens: null, at: 11 }]);
   assert.deepEqual((await loadUsageLedger(workRoot, '999')).rows, []);
   await assert.rejects(loadUsageLedger(workRoot, '../escape'), { code: 'RT_PATH_ESCAPE' });
+  const files = await readdir(join(workRoot, 'state', 'usage'));
+  assert.deepEqual(files, ['336.json']);
+});
+
+test('tokensSince ignores event rows even when token counts are missing or numeric', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 400, role: 'fixer', model: 'a', inputTokens: 10, outputTokens: 5, wallMs: 5, cost: 0.1, at: 1 });
+  recordUsage(ledger, { issue: 400, event: 'fallback', inputTokens: 100, outputTokens: 50, wallMs: 0, cost: 0, at: 2 });
+  recordUsage(ledger, { issue: 400, event: 'retry', wallMs: 0, cost: 0, at: 3 });
+  recordUsage(ledger, { issue: 400, role: 'fixer', model: 'a', inputTokens: 20, outputTokens: 3, wallMs: 7, cost: 0.2, at: 4 });
+  assert.equal(tokensSince(ledger, { issue: 400, afterAt: 1 }), 23);
+  assert.equal(tokensSince(ledger, { issue: 400, afterAt: 0 }), 38);
+});
+
+test('rollup handles Object.prototype keys like constructor and toString without throwing', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 1, role: 'constructor', model: 'toString', harness: 'valueOf', inputTokens: 10, outputTokens: 2, wallMs: 5, cost: 0.1, at: 1 });
+  recordUsage(ledger, { issue: 1, role: 'toString', model: 'constructor', harness: 'hasOwnProperty', inputTokens: 20, outputTokens: 3, wallMs: 7, cost: 0.2, at: 2 });
+
+  const byRole = rollup(ledger, 'role');
+  assert.equal(byRole.constructor.calls, 1);
+  assert.equal(byRole.constructor.inputTokens, 10);
+  assert.equal(byRole.toString.calls, 1);
+  assert.equal(byRole.toString.inputTokens, 20);
+
+  const byModel = rollup(ledger, 'model');
+  assert.equal(byModel.toString.calls, 1);
+  assert.equal(byModel.constructor.calls, 1);
+});
+
+test('recordUsageRow persists atomically without leaving temp files', async (t) => {
+  const workRoot = await mkdtemp(join(tmpdir(), 'rt-ledger-atomic-'));
+  t.after(() => rm(workRoot, { recursive: true, force: true }));
+  await mkdir(join(workRoot, 'state', 'usage'), { recursive: true });
+  const row = { issue: '500', role: 'fixer', model: 'm', inputTokens: 1, outputTokens: 2, wallMs: 3, cost: 0, at: 10 };
+  await recordUsageRow(workRoot, row);
+  await recordUsageRow(workRoot, { ...row, at: 11 });
+  const files = await readdir(join(workRoot, 'state', 'usage'));
+  assert.deepEqual(files, ['500.json']);
+  const loaded = await loadUsageLedger(workRoot, '500');
+  assert.equal(loaded.rows.length, 2);
 });
