@@ -15,9 +15,15 @@ import {
 } from '../runtime/project-config.ts';
 import { emptyState, projectDir } from '../runtime/registry.ts';
 import {
+  checkBudgetLimits,
+  checkDailyBudgetExhausted,
   defaultBudgetLimits,
   detectWorktreeMutation,
+  nextUtcMidnightIso,
+  recordDailyBudgetUsage,
   resolveBudgetLimits,
+  safetyFiles,
+  utcDateString,
 } from '../runtime/safety.ts';
 import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
 import { readVetoJsonl } from '../scripts/rt-bench/sources.mjs';
@@ -72,6 +78,20 @@ test('detectWorktreeMutation detects working-tree changes and HEAD changes', () 
   assert.equal(headMutated.mutated, true);
   assert.equal(headMutated.headChanged, true);
   assert.match(headMutated.summary, /HEAD changed/);
+
+  const removedWithKept = detectWorktreeMutation(
+    { head: 'abc123', status: [' M kept.ts', '?? removed.txt'] },
+    { head: 'abc123', status: [' M kept.ts'] },
+  );
+  assert.equal(removedWithKept.mutated, true);
+  assert.deepEqual(removedWithKept.changedPaths, ['removed.txt']);
+
+  const allCleared = detectWorktreeMutation(
+    { head: 'abc123', status: [' M kept.ts', '?? removed.txt'] },
+    { head: 'abc123', status: [] },
+  );
+  assert.equal(allCleared.mutated, true);
+  assert.deepEqual(allCleared.changedPaths, ['kept.ts', 'removed.txt']);
 });
 
 test('reviewer read-only assertion fails closed, cleans up mutation, logs veto, and notifies supervisor on working-tree mutation', async (t) => {
@@ -532,4 +552,82 @@ test('daily token circuit breaker trips, pauses new claims for the UTC day, and 
   assert.equal(state.lanes[0].issue, null);
   assert.equal(state.pauseUntil, '2026-12-23T00:00:00.000Z');
   assert.match(state.pauseReason ?? '', /daily tokens 1000\/1000/);
+});
+
+test('dailyBudget helpers normalize NaN, negative, and non-numeric counters', () => {
+  const t0 = Date.parse('2026-12-22T04:00:00.000Z');
+  const today = utcDateString(t0);
+  const config = { maxDailyInvocations: 5, maxDailyTokens: 1000 };
+
+  const state = emptyState(1);
+  state.dailyBudget = {
+    date: today,
+    invocations: Number.NaN,
+    tokens: -50,
+  };
+  assert.equal(checkDailyBudgetExhausted(state, config, t0), null);
+  assert.deepEqual(
+    checkBudgetLimits({
+      lane: { id: 0, issue: 1, tokens: [] },
+      state,
+      config,
+      nowMs: t0,
+    }),
+    { tripped: false },
+  );
+
+  recordDailyBudgetUsage(state, { input: 120, output: 30, thinking: 0, cacheRead: 0, total: 150 }, t0);
+  assert.deepEqual(state.dailyBudget, {
+    date: today,
+    invocations: 1,
+    tokens: 150,
+  });
+
+  // Non-numeric invocations with exhausted tokens should trip on tokens, not fail with NaN
+  state.dailyBudget = {
+    date: today,
+    invocations: 'bad',
+    tokens: 1000,
+  };
+  assert.match(checkDailyBudgetExhausted(state, config, t0) ?? '', /daily tokens 1000\/1000/);
+  const tripped = checkBudgetLimits({
+    lane: { id: 0, issue: 1, tokens: [] },
+    state,
+    config,
+    nowMs: t0,
+  });
+  assert.equal(tripped.tripped, true);
+  if (tripped.tripped) {
+    assert.equal(tripped.scope, 'daily');
+    assert.equal(tripped.metric, 'tokens');
+    assert.equal(tripped.used, 1000);
+  }
+});
+
+test('utcDateString and nextUtcMidnightIso fall back to Date.now() for non-finite nowMs', () => {
+  for (const badMs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const dateStr = utcDateString(badMs);
+    assert.match(dateStr, /^\d{4}-\d{2}-\d{2}$/);
+    const midnightIso = nextUtcMidnightIso(badMs);
+    assert.match(midnightIso, /^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/);
+    assert.ok(Date.parse(midnightIso) > Date.now());
+  }
+});
+
+test('safetyFiles normalizes backslashes and leading ./ segments before matching and deduplicating', () => {
+  const result = safetyFiles([
+    './.github/workflows/ci.yml',
+    '.github\\workflows\\ci.yml',
+    '././scripts/check.mjs',
+    '.\\.githooks\\pre-commit',
+    './src/index.ts',
+    'runtime\\lib\\guard.mjs',
+    'runtime/lib/guard.mjs',
+  ]);
+  assert.deepEqual(result, [
+    '.githooks/pre-commit',
+    '.github/workflows/ci.yml',
+    'runtime/lib/guard.mjs',
+    'scripts/check.mjs',
+  ]);
 });
