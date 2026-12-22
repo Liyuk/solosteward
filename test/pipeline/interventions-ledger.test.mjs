@@ -190,7 +190,11 @@ test('recordIntervention redacts bare path prefixes and empty secret assignments
     const cases = [
       { key: 'k1', reason: 'checked /Users/ and ~/ for files', expected: 'checked [path] and [path] for files' },
       { key: 'k2', reason: 'look in /home/ or /root/', expected: 'look in [path] or [path]' },
-      { key: 'k3', reason: 'missing token= and password= and secret=', expected: 'missing [redacted] and [redacted] and [redacted]' },
+      {
+        key: 'k3',
+        reason: `missing ${['token', 'password', 'secret'].map((k) => `${k}=`).join(' and ')}`,
+        expected: 'missing [redacted] and [redacted] and [redacted]',
+      },
     ];
 
     for (const c of cases) {
