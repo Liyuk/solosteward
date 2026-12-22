@@ -14,13 +14,23 @@ export function selectLaneProfile(input: {
   if (input.labels?.some((label) => label === COMPLEX_LABEL || label === 'rt:complex')) {
     return 'deep';
   }
-  if ((input.failedRounds ?? 0) >= ESCALATION_FAILED_ROUNDS) {
+  if (
+    typeof input.failedRounds === 'number'
+    && Number.isFinite(input.failedRounds)
+    && input.failedRounds >= ESCALATION_FAILED_ROUNDS
+  ) {
     return 'deep';
   }
   if (input.currentProfile === 'deep') {
     return 'deep';
   }
   return 'standard';
+}
+
+function trimmedNonEmpty(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export function resolveProfileRole(
@@ -32,25 +42,30 @@ export function resolveProfileRole(
   const profileCfg = config.profiles?.[profile];
   if (!profileCfg) return { ...base };
 
+  const topHarness = trimmedNonEmpty(profileCfg.harness);
+  const topModel = trimmedNonEmpty(profileCfg.model);
+  const topEffort = trimmedNonEmpty(profileCfg.effort);
+  const topCommand = trimmedNonEmpty(profileCfg.command);
+
   const topOverride: Partial<RoleConfig> | undefined =
     role === 'implementer' || role === 'fixer'
       ? {
-          ...(profileCfg.harness ? { harness: profileCfg.harness } : {}),
-          ...(profileCfg.model ? { model: profileCfg.model } : {}),
-          ...(profileCfg.effort ? { effort: profileCfg.effort } : {}),
-          ...(profileCfg.command ? { command: profileCfg.command } : {}),
+          ...(topHarness ? { harness: topHarness } : {}),
+          ...(topModel ? { model: topModel } : {}),
+          ...(topEffort ? { effort: topEffort } : {}),
+          ...(topCommand ? { command: topCommand } : {}),
           ...(profileCfg.jsonSchema !== undefined ? { jsonSchema: profileCfg.jsonSchema } : {}),
         }
       : undefined;
 
   const roleOverride = profileCfg.roles?.[role];
   const merged: RoleConfig = {
-    harness: roleOverride?.harness || topOverride?.harness || base.harness,
-    model: roleOverride?.model || topOverride?.model || base.model,
+    harness: trimmedNonEmpty(roleOverride?.harness) ?? topOverride?.harness ?? base.harness,
+    model: trimmedNonEmpty(roleOverride?.model) ?? topOverride?.model ?? base.model,
   };
-  const effort = roleOverride?.effort ?? topOverride?.effort ?? base.effort;
+  const effort = trimmedNonEmpty(roleOverride?.effort) ?? topOverride?.effort ?? base.effort;
   if (effort) merged.effort = effort;
-  const command = roleOverride?.command ?? topOverride?.command ?? base.command;
+  const command = trimmedNonEmpty(roleOverride?.command) ?? topOverride?.command ?? base.command;
   if (command) merged.command = command;
   const jsonSchema = roleOverride?.jsonSchema ?? topOverride?.jsonSchema ?? base.jsonSchema;
   if (jsonSchema) merged.jsonSchema = jsonSchema;
@@ -138,8 +153,9 @@ export function validateRouting(config: unknown): RoutingConfig {
     if (!rawWindow || typeof rawWindow !== 'object' || Array.isArray(rawWindow)) fail('each window must be an object');
     const window = rawWindow as Record<string, unknown>;
     if (!nonEmpty(window.id)) fail('each window requires a non-empty id');
-    if (seen.has(window.id)) fail(`window "${window.id}" is duplicated`);
-    seen.add(window.id);
+    const windowId = window.id.trim();
+    if (seen.has(windowId)) fail(`window "${windowId}" is duplicated`);
+    seen.add(windowId);
 
     const from = Date.parse(window.from as string);
     const to = Date.parse(window.to as string);
@@ -154,7 +170,7 @@ export function validateRouting(config: unknown): RoutingConfig {
     const roles = window.roles as Record<string, unknown> | undefined;
     if (!roles || typeof roles !== 'object' || Array.isArray(roles)) fail(`window "${window.id}" requires roles`);
     canonicalizeRoles(roles, `window "${window.id}"`);
-    for (const role of ROLES) if (!(role in roles)) fail(`window "${window.id}" is missing role "${role}"`);
+    for (const role of ROLES) if (!Object.hasOwn(roles, role)) fail(`window "${windowId}" is missing role "${role}"`);
 
     for (const role of ROLES) {
       const entry = roles[role] as Record<string, unknown> | undefined;
@@ -182,6 +198,7 @@ export async function loadRouting(file: string): Promise<RoutingConfig> {
 
 export function activeWindow(config: RoutingConfig, now: number | string | Date): RoutingWindow {
   const time = new Date(now).getTime();
+  if (!Number.isFinite(time)) fail(`invalid timestamp: ${String(now)}`);
   const window = config.windows.find((item) => Date.parse(item.from) <= time && time < Date.parse(item.to));
   if (!window) fail(`no routing window covers ${new Date(time).toISOString()}`);
   return window!;
@@ -233,8 +250,9 @@ export function createModelRouter(env: NodeJS.ProcessEnv = process.env): (workTy
   }
   const routes = Object.fromEntries(Object.entries(ROUTE_ENV).map(([type, keys]) => {
     const key = keys.find((name) => env[name] !== undefined);
-    const model = key && env[key];
-    if (typeof model !== 'string' || !allowed.includes(model)) {
+    const raw = key && env[key];
+    const model = typeof raw === 'string' ? raw.trim() : '';
+    if (!model || !allowed.includes(model)) {
       throw new TypeError(`A valid model must be configured for ${type} via ${keys.join(' or ')}`);
     }
     return [type, model];
