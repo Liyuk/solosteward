@@ -5,9 +5,17 @@ import type { ChildSpec } from './split.ts';
 export const MEMORY_NOTE_MAX_CHARS = 500;
 
 export function cleanMemoryNote(text: string, max = MEMORY_NOTE_MAX_CHARS): string {
+  if (!Number.isFinite(max) || max <= 0) return '';
+  const limit = Math.floor(max);
+  if (limit <= 0) return '';
   const clean = redactSecrets(text).replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  return clean.slice(0, max).trimEnd();
+  if (clean.length <= limit) return clean;
+  let end = limit;
+  const lastCode = clean.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1;
+  }
+  return clean.slice(0, end).trimEnd();
 }
 
 export type SupervisorAction =
@@ -147,13 +155,14 @@ function optionalTrimmedString(value: unknown): string | undefined {
 }
 
 function normalizeAction(item: unknown): SupervisorAction | null {
-  if (!item || typeof item !== 'object') return null;
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
   const row = item as Record<string, unknown>;
   if (typeof row.type !== 'string' || !Object.hasOwn(DIRECTIVES, row.type)) return null;
   if (row.type === 'advance') return { type: 'advance' };
   if (row.type === 'restart') return { type: 'restart' };
   if (row.type === 'hold') {
-    return { type: 'hold', ...(typeof row.reason === 'string' && row.reason ? { reason: oneLine(row.reason, 240) } : {}) };
+    const reason = typeof row.reason === 'string' ? oneLine(row.reason, 240) : '';
+    return reason ? { type: 'hold', reason } : { type: 'hold' };
   }
   const project = optionalTrimmedString(row.project);
   const slug = optionalTrimmedString(row.slug);
@@ -263,6 +272,6 @@ function normalizeIssueSpec(row: Record<string, unknown>): ChildSpec | null {
 
 function positiveInt(value: unknown): number | null {
   const n = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN;
-  if (!Number.isInteger(n) || n <= 0) return null;
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
   return n;
 }
