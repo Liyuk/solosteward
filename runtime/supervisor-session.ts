@@ -31,10 +31,24 @@ function positiveThreshold(value: unknown): number | undefined {
   return undefined;
 }
 
+function positiveTimeoutSec(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function nonNegativeFinite(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 async function readContextThresholdFromConfig(path: string): Promise<number | undefined> {
   try {
-    const parsed = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-    return positiveThreshold(parsed?.contextThresholdTokens);
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return undefined;
+    }
+    if (!Object.hasOwn(parsed, 'contextThresholdTokens')) {
+      return undefined;
+    }
+    return positiveThreshold((parsed as Record<string, unknown>).contextThresholdTokens);
   } catch {
     return undefined;
   }
@@ -161,7 +175,10 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
   const supervisor = options.supervisor === undefined ? undefined : assertSafeSupervisorName(options.supervisor);
   const now = options.now ?? Date.now;
   const newId = options.newId ?? randomUUID;
-  const nowIso = () => new Date(now()).toISOString();
+  const nowIso = () => {
+    const ms = now();
+    return new Date(Number.isFinite(ms) ? ms : Date.now()).toISOString();
+  };
   let inFlight = false;
 
   async function startOrResume(): Promise<{ session: SupervisorSession; resumed: boolean }> {
@@ -186,10 +203,13 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
 
     async willStartFreshSession() {
       const session = await loadSupervisorSession(home, supervisor);
-      if (!session || session.turnCount === 0) return true;
+      if (!session) return true;
+      const turnCount = nonNegativeFinite(session.turnCount);
+      if (turnCount === 0) return true;
       if (session.harness !== options.adapter.name) return true;
       const threshold = await resolveContextThreshold(home, options.contextThresholdTokens, options.env, supervisor);
-      return (session.contextTokens ?? 0) > threshold;
+      const contextTokens = nonNegativeFinite(session.contextTokens);
+      return contextTokens > threshold;
     },
 
     async sendTurn(prompt, overrides) {
@@ -206,6 +226,11 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
         const threshold = await resolveContextThreshold(home, options.contextThresholdTokens, options.env, supervisor);
         const loaded = await startOrResume();
         let session = loaded.session;
+        session.turnCount = nonNegativeFinite(session.turnCount);
+        const contextTokens = nonNegativeFinite(session.contextTokens);
+        if (session.contextTokens !== undefined) {
+          session.contextTokens = contextTokens;
+        }
         let resumed = loaded.resumed;
         let rotatedFrom: {
           sessionId: string;
@@ -214,11 +239,11 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
           oldHarness: string;
         } | null = null;
         const harnessChanged = session.turnCount > 0 && session.harness !== options.adapter.name;
-        const contextExceeded = session.turnCount > 0 && (session.contextTokens ?? 0) > threshold;
+        const contextExceeded = session.turnCount > 0 && contextTokens > threshold;
         if (harnessChanged || contextExceeded) {
           rotatedFrom = {
             sessionId: session.sessionId,
-            contextTokens: session.contextTokens ?? 0,
+            contextTokens,
             reason: harnessChanged ? 'harness' : 'context',
             oldHarness: session.harness ?? 'unknown',
           };
@@ -251,17 +276,18 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
           write: overrides?.write ?? options.write ?? true,
           model,
           effort: overrides?.effort ?? options.effort,
-          timeoutSec: overrides?.timeoutSec ?? options.timeoutSec ?? 300,
+          timeoutSec: positiveTimeoutSec(overrides?.timeoutSec) ?? positiveTimeoutSec(options.timeoutSec) ?? 300,
           role: 'supervisor',
         });
 
         session.lastTurnAt = nowIso();
-        if (outcome.sessionId) session.sessionId = outcome.sessionId;
+        const nextSessionId = typeof outcome.sessionId === 'string' ? outcome.sessionId.trim() : '';
+        if (nextSessionId) session.sessionId = nextSessionId;
         if (outcome.ok) {
           session.status = 'idle';
-          session.turnCount += 1;
+          session.turnCount = nonNegativeFinite(session.turnCount) + 1;
           session.lastError = null;
-          session.contextTokens = contextTokensFromUsage(outcome.tokens);
+          session.contextTokens = nonNegativeFinite(contextTokensFromUsage(outcome.tokens));
         } else {
           session.status = 'error';
           session.lastError = outcome.error ?? 'supervisor turn failed';
