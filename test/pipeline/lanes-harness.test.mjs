@@ -510,7 +510,7 @@ test('add migrates settings once and registers the project', async () => {
   const repo = mkdtempSync(join(tmpdir(), 'rt-add-repo-'));
   mkdirSync(join(repo, '.roundtable'), { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: repo });
-  execFileSync('git', ['remote', 'add', 'origin', 'acme/widget'], { cwd: repo });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/widget.git'], { cwd: repo });
   writeFileSync(join(repo, '.roundtable', 'settings.json'), JSON.stringify({
     version: 1,
     e2e: { command: 'node scripts/check.mjs', timeoutMs: 1, checkName: 'e2e' },

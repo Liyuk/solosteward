@@ -1,24 +1,33 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { DEFAULT_LANES } from '../runtime/project-config.ts';
 import {
+  addSupervisor,
   dataRoot,
   emptyState,
+  findProject,
+  groupProjectsBySupervisor,
+  hasSupervisor,
+  listSupervisors,
   loadRegistry,
   loadState,
   loadSupervisorSession,
   pendingPinPath,
   projectDir,
+  projectsForSupervisor,
   readPendingPin,
   registryPath,
+  resizeLanes,
   resolveSupervisorForSlugSync,
   saveRegistry,
   saveState,
   saveSupervisorSession,
+  slugFromRemote,
   supervisorDir,
   supervisorSessionPath,
   writePendingPin,
@@ -287,5 +296,168 @@ test('concurrent reads during repeated writes never observe torn JSON', async ()
 
     await Promise.all([writer, reader]);
     assert.deepEqual(findTmpFiles(dataRoot(home)), []);
+  });
+});
+
+test('slugFromRemote refuses filesystem URLs/paths and non-strings while parsing standard remotes', () => {
+  // Non-string and blank inputs
+  assert.equal(slugFromRemote(null), null);
+  assert.equal(slugFromRemote(undefined), null);
+  assert.equal(slugFromRemote(123), null);
+  assert.equal(slugFromRemote({}), null);
+  assert.equal(slugFromRemote(''), null);
+  assert.equal(slugFromRemote('   '), null);
+
+  // Refused filesystem URLs and paths
+  assert.equal(slugFromRemote('file:///tmp/owner/repo'), null);
+  assert.equal(slugFromRemote('FILE:///tmp/owner/repo.git'), null);
+  assert.equal(slugFromRemote('File://localhost/tmp/owner/repo/'), null);
+  assert.equal(slugFromRemote('C:\\owner\\repo'), null);
+  assert.equal(slugFromRemote('C:/owner/repo'), null);
+  assert.equal(slugFromRemote('c:\\Users\\dev\\repo.git'), null);
+  assert.equal(slugFromRemote('/tmp/owner/repo'), null);
+  assert.equal(slugFromRemote('./owner/repo'), null);
+  assert.equal(slugFromRemote('../owner/repo'), null);
+  assert.equal(slugFromRemote('foo/bar'), null);
+  assert.equal(slugFromRemote('foo/bar.git'), null);
+
+  // Valid HTTPS / SSH / SCP remotes with or without trailing slashes and .git
+  assert.deepEqual(slugFromRemote('https://github.com/owner/repo'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('https://github.com/owner/repo.git'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('https://github.com/owner/repo/'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('https://github.com/owner/repo.git/'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('ssh://git@github.com/owner/repo.git/'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('ssh://git@github.com:22/owner/repo/'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('git@github.com:owner/repo'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('git@github.com:owner/repo.git'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('git@github.com:owner/repo/'), { owner: 'owner', repo: 'repo' });
+  assert.deepEqual(slugFromRemote('git@github.com:owner/repo.git/'), { owner: 'owner', repo: 'repo' });
+  assert.equal(slugFromRemote('https://github.com/owner'), null);
+});
+
+test('resizeLanes bounds NaN, Infinity, negative, and fractional lane counts safely', () => {
+  const initial = emptyState(3);
+  initial.lanes[0].issue = 10;
+
+  // Non-finite values fall back to DEFAULT_LANES
+  assert.equal(resizeLanes(initial, NaN).lanes.length, DEFAULT_LANES);
+  assert.equal(resizeLanes(initial, Infinity).lanes.length, DEFAULT_LANES);
+  assert.equal(resizeLanes(initial, -Infinity).lanes.length, DEFAULT_LANES);
+  assert.equal(resizeLanes(initial, NaN).lanes[0].issue, 10);
+
+  // Negative values clamp to 0 without slicing from the end
+  assert.deepEqual(resizeLanes(initial, -1).lanes, []);
+  assert.deepEqual(resizeLanes(initial, -0.5).lanes, []);
+  assert.deepEqual(resizeLanes(initial, 0).lanes, []);
+
+  // Fractional positive values floor cleanly
+  const floored = resizeLanes(initial, 2.9);
+  assert.equal(floored.lanes.length, 2);
+  assert.equal(floored.lanes[0].issue, 10);
+
+  const grown = resizeLanes(initial, 5.7);
+  assert.equal(grown.lanes.length, 5);
+  assert.equal(grown.lanes[4].id, '5');
+});
+
+test('loadRegistry filters malformed project/supervisor entries and handles non-array supervisors', async () => {
+  await withTmpHome(async (home) => {
+    mkdirSync(dataRoot(home), { recursive: true });
+
+    // Non-object root payload
+    await writeFile(registryPath(home), '[]', 'utf8');
+    assert.deepEqual(await loadRegistry(home), { projects: [] });
+
+    // Malformed elements and non-array supervisors
+    const validProject = {
+      slug: 'acme__demo',
+      owner: 'acme',
+      repo: 'demo',
+      checkout: '/tmp/acme-demo',
+      addedAt: '2026-01-01T00:00:00.000Z',
+    };
+    await writeFile(
+      registryPath(home),
+      JSON.stringify({
+        projects: [
+          null,
+          'bad',
+          [],
+          { slug: '', owner: 'a', repo: 'b', checkout: '/tmp/x' },
+          { slug: '   ', owner: 'a', repo: 'b', checkout: '/tmp/x' },
+          { slug: 'a__b', owner: 'a', repo: 'b', checkout: '/tmp/x', supervisor: 123 },
+          validProject,
+        ],
+        supervisors: 'not-an-array',
+      }),
+      'utf8',
+    );
+
+    const loaded = await loadRegistry(home);
+    assert.deepEqual(loaded, { projects: [validProject] });
+    assert.deepEqual(await listSupervisors(home), []);
+    assert.equal(await hasSupervisor(home, 'alpha'), false);
+    assert.equal((await findProject(home, 'acme__demo'))?.slug, 'acme__demo');
+    assert.equal((await projectsForSupervisor(home)).length, 1);
+    assert.equal((await groupProjectsBySupervisor(home)).get('default')?.length, 1);
+
+    // Array supervisors with malformed entries
+    await writeFile(
+      registryPath(home),
+      JSON.stringify({
+        projects: [validProject],
+        supervisors: [
+          null,
+          42,
+          [],
+          { name: '' },
+          { name: '   ' },
+          { name: 'alpha', addedAt: '2026-01-01T00:00:00.000Z' },
+        ],
+      }),
+      'utf8',
+    );
+    const withSups = await loadRegistry(home);
+    assert.deepEqual(withSups, {
+      projects: [validProject],
+      supervisors: [{ name: 'alpha', addedAt: '2026-01-01T00:00:00.000Z' }],
+    });
+    assert.equal(await hasSupervisor(home, 'alpha'), true);
+    const added = await addSupervisor(home, 'beta');
+    assert.equal(added.name, 'beta');
+  });
+});
+
+test('readPendingPin rejects malformed, blank, non-string, and invalid issue values', async () => {
+  await withTmpHome(async (home) => {
+    mkdirSync(dataRoot(home), { recursive: true });
+
+    const invalidPayloads = [
+      '[]',
+      'null',
+      '"pin"',
+      JSON.stringify({ sha: 123, slug: 'acme__demo', issue: 1 }),
+      JSON.stringify({ sha: true, slug: 'acme__demo', issue: 1 }),
+      JSON.stringify({ sha: '   ', slug: 'acme__demo', issue: 1 }),
+      JSON.stringify({ sha: 'abc', slug: 456, issue: 1 }),
+      JSON.stringify({ sha: 'abc', slug: '   ', issue: 1 }),
+      JSON.stringify({ sha: 'abc', slug: 'acme__demo', issue: 0 }),
+      JSON.stringify({ sha: 'abc', slug: 'acme__demo', issue: -5 }),
+      JSON.stringify({ sha: 'abc', slug: 'acme__demo', issue: 1.5 }),
+      JSON.stringify({ sha: 'abc', slug: 'acme__demo', issue: '1' }),
+      JSON.stringify({ sha: 'abc', slug: 'acme__demo', issue: Number.MAX_SAFE_INTEGER + 1 }),
+    ];
+
+    for (const payload of invalidPayloads) {
+      await writeFile(pendingPinPath(home), payload, 'utf8');
+      assert.equal(await readPendingPin(home), null, `expected null for ${payload}`);
+    }
+
+    await writeFile(
+      pendingPinPath(home),
+      JSON.stringify({ sha: 'abc123', slug: 'acme__demo', issue: 42, extra: 'ignored' }),
+      'utf8',
+    );
+    assert.deepEqual(await readPendingPin(home), { sha: 'abc123', slug: 'acme__demo', issue: 42 });
   });
 });
