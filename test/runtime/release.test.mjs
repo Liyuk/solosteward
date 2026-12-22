@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveCurrentRelease, ReleaseError } from '../../runtime/release.ts';
+import { replaceCurrentLink, resolveCurrentRelease, ReleaseError } from '../../runtime/release.ts';
 
 async function setup() {
   const base = await mkdtemp(join(tmpdir(), 'rt-release-'));
@@ -76,4 +76,99 @@ test('a malformed sha directory name is rejected', async () => {
 
 test('an empty base dir is a TypeError', async () => {
   await assert.rejects(resolveCurrentRelease(''), TypeError);
+});
+
+async function assertNoTempLinks(rtd) {
+  const entries = await readdir(rtd);
+  assert.deepEqual(entries.filter((name) => name.startsWith('current.tmp-')), []);
+}
+
+test('replaceCurrentLink creates and atomically swaps current symlink', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    await mkdir(join(rtd, 'releases', 'def5678'));
+
+    const first = await replaceCurrentLink(rtd, 'abc1234');
+    assert.equal(first.sha, 'abc1234');
+    assert.equal(first.path, await realpath(join(rtd, 'releases', 'abc1234')));
+    await assertNoTempLinks(rtd);
+
+    const second = await replaceCurrentLink(rtd, 'def5678');
+    assert.equal(second.sha, 'def5678');
+    assert.equal(second.path, await realpath(join(rtd, 'releases', 'def5678')));
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
+});
+
+test('replaceCurrentLink rejects malformed sha without clobbering existing current', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    await replaceCurrentLink(rtd, 'abc1234');
+
+    await rejectsRelease(replaceCurrentLink(rtd, 'NOT-A-SHA'), /malformed/);
+    await rejectsRelease(replaceCurrentLink(rtd, '../outside'), /malformed/);
+
+    const current = await resolveCurrentRelease(rtd);
+    assert.equal(current.sha, 'abc1234');
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
+});
+
+test('replaceCurrentLink rejects missing release without clobbering existing current', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    await replaceCurrentLink(rtd, 'abc1234');
+
+    await rejectsRelease(replaceCurrentLink(rtd, 'deadbeef'), /missing/);
+
+    const current = await resolveCurrentRelease(rtd);
+    assert.equal(current.sha, 'abc1234');
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
+});
+
+test('replaceCurrentLink rejects non-directory release without clobbering existing current', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    await replaceCurrentLink(rtd, 'abc1234');
+    await writeFile(join(rtd, 'releases', 'deadbeef'), 'not a dir');
+
+    await rejectsRelease(replaceCurrentLink(rtd, 'deadbeef'), /not a directory/);
+
+    const current = await resolveCurrentRelease(rtd);
+    assert.equal(current.sha, 'abc1234');
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
+});
+
+test('replaceCurrentLink rejects release resolving outside releases without clobbering current', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    await replaceCurrentLink(rtd, 'abc1234');
+    const outside = join(rtd, '..', 'outside-target');
+    await mkdir(outside, { recursive: true });
+    await symlink(outside, join(rtd, 'releases', 'deadbeef'));
+
+    await rejectsRelease(replaceCurrentLink(rtd, 'deadbeef'), /resolves outside releases/);
+
+    const current = await resolveCurrentRelease(rtd);
+    assert.equal(current.sha, 'abc1234');
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
+});
+
+test('replaceCurrentLink rejects non-symlink current without leaving temp links', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    await mkdir(join(rtd, 'current'));
+
+    await rejectsRelease(replaceCurrentLink(rtd, 'abc1234'), /not a symlink/);
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
 });
