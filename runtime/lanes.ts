@@ -18,7 +18,7 @@ import { BudgetCircuitBreakerError, checkDailyBudgetExhausted, nextUtcMidnightIs
 import { splitOpenRequirements } from './split.ts';
 import { applyInboxResolutions } from './supervisor-inbox.ts';
 import { adoptOrphans, applyQuota, block, claimFree, resolveCycleInbox } from './lanes/claim.ts';
-import { buildFallbackCandidates, byAge } from './lanes/helpers.ts';
+import { buildFallbackCandidates, byAge, maybePruneStaleWorktrees } from './lanes/helpers.ts';
 import { reconcile } from './lanes/reconcile.ts';
 import { fix, implement, localCheck } from './lanes/stages-dev.ts';
 import { ciWait, merge, openPr, review } from './lanes/stages-pr.ts';
@@ -177,6 +177,7 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
   else if (pause) log(state.pauseReason ?? 'quota pause');
   else if (!config.checkCommand) log('skipping claims: check command is empty');
   await save();
+  await maybePruneStaleWorktrees(git, state.lanes, nowMs, log);
 
   const makeHarness = deps.createHarness ?? createHarness;
   const harnesses = new Map<string, HarnessAdapter>();

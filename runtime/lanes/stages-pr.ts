@@ -14,7 +14,7 @@ import {
   summarizeDiffStat,
 } from './checks.ts';
 import { release } from './claim.ts';
-import { activeLaneBranch, failureCause, findLanePull, isTestPath, laneBranch, listedPaths, promptFor, pullRequestBody, remember, runLaneHarness } from './helpers.ts';
+import { activeLaneBranch, cleanupLaneWorktree, failureCause, findLanePull, isTestPath, laneBranch, listedPaths, promptFor, pullRequestBody, remember, runLaneHarness } from './helpers.ts';
 import { blockOrRecover, needIssue, worktreeFor } from './reconcile.ts';
 import type { LaneRuntime, Step } from './types.ts';
 
@@ -387,6 +387,7 @@ export async function merge(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       rt.log(`lane ${lane.id} defaultHead() failed after merge #${issue}: ${oneLine(err instanceof Error ? err.message : String(err))}`);
     }
   }
+  await cleanupLaneWorktree(rt, issue, branch);
   await release(rt.forge, lane);
   return 'stop';
 }
