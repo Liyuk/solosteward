@@ -39,6 +39,23 @@ export type HarnessOutcome = {
   result: RoleResult;
   retryable: boolean;
   tokens: TokenUse;
+  effectiveHarness?: string;
+  effectiveModel?: string;
+};
+
+export type FallbackCandidate = {
+  adapter: HarnessAdapter;
+  harness?: string;
+  model: string;
+  effort?: string;
+};
+
+export type FallbackSwitch = {
+  fromHarness: string;
+  fromModel: string;
+  toHarness: string;
+  toModel: string;
+  reason: string;
 };
 
 export type SessionTurnRequest = {
@@ -143,6 +160,10 @@ export function agyErrorRetryable(stderr: string): boolean {
 
 export function isTransientModelMiss(text: string): boolean {
   return /model[^\n]{0,80}not found|unknown model|model_not_found|no such model/i.test(text);
+}
+
+export function isQuotaExhausted(text: string): boolean {
+  return /quota[\s_-]*(?:exceeded|exhausted|depleted|limit)|insufficient_quota|rate[\s_-]*limit|too many requests|\b429\b|resource_exhausted|usage[\s_-]*limit|overloaded|credit balance is too low/i.test(text);
 }
 
 function parseJsonObjectAt(text: string, start: number): { rec: Record<string, unknown>; end: number } | null {
@@ -266,7 +287,7 @@ function harnessOutcomeFromRecord(
   const failed = statusText.toUpperCase() === 'ERROR' || direct.is_error === true;
   if (!candidate) {
     const detail = typeof direct.error === 'string' ? direct.error : (responseText || stderr || 'harness reply missed RoleResult');
-    const retryable = retryableFlag || isTransientModelMiss(detail);
+    const retryable = retryableFlag || isTransientModelMiss(detail) || isQuotaExhausted(detail);
     return { result: bare('error', detail), retryable, tokens: envelopeTokens };
   }
   const result: RoleResult = { ...candidate, runId: randomUUID() };
@@ -278,7 +299,7 @@ function harnessOutcomeFromRecord(
     : envelopeTokens;
   if (failed && result.status === 'ok') result.status = 'error';
   const blob = `${stderr}\n${typeof direct.error === 'string' ? direct.error : ''}\n${result.evidence.join('\n')}`;
-  const retryable = retryableFlag || isTransientModelMiss(blob);
+  const retryable = retryableFlag || isTransientModelMiss(blob) || isQuotaExhausted(blob);
   return { result, retryable, tokens };
 }
 
@@ -286,7 +307,8 @@ export function parseHarnessStdout(stdout: string, stderr: string): HarnessOutco
   const retryableFlag = agyErrorRetryable(stderr);
   const objects = extractJsonObjects(stdout);
   if (!objects.length) {
-    return { result: bare('error', stderr || stdout || 'empty harness output'), retryable: retryableFlag, tokens: emptyTokens() };
+    const detail = stderr || stdout || 'empty harness output';
+    return { result: bare('error', detail), retryable: retryableFlag || isQuotaExhausted(detail), tokens: emptyTokens() };
   }
   for (const direct of objects) {
     if (roleResultFromRecord(direct)) return harnessOutcomeFromRecord(direct, stderr, retryableFlag);
@@ -345,7 +367,7 @@ export function parseSessionStdout(
       ok: false,
       sessionId: fallbackId,
       text: '',
-      retryable: retryableFlag || isTransientModelMiss(detail),
+      retryable: retryableFlag || isTransientModelMiss(detail) || isQuotaExhausted(detail),
       timedOut: false,
       tokens: emptyTokens(),
       error: clipRedacted(detail, 500),
@@ -362,7 +384,7 @@ export function parseSessionStdout(
       ok: false,
       sessionId,
       text,
-      retryable: retryableFlag || isTransientModelMiss(detail),
+      retryable: retryableFlag || isTransientModelMiss(detail) || isQuotaExhausted(detail),
       timedOut: false,
       tokens,
       error: clipRedacted(detail, 500),
@@ -479,23 +501,81 @@ export function collect(spawn: ProcessSpawn, command: string, args: string[], op
 }
 
 function shouldRetry(outcome: HarnessOutcome): boolean {
-  return outcome.retryable || isTransientModelMiss(`${outcome.result.evidence.join('\n')}\n${outcome.result.status}`);
+  const blob = `${outcome.result.evidence.join('\n')}\n${outcome.result.status}`;
+  return outcome.retryable || isTransientModelMiss(blob) || isQuotaExhausted(blob);
+}
+
+export function shouldRetrySession(outcome: SessionTurnOutcome): boolean {
+  if (outcome.ok) return false;
+  if (outcome.retryable) return true;
+  const detail = outcome.error ?? '';
+  return isTransientModelMiss(detail) || isQuotaExhausted(detail);
+}
+
+function outcomeReason(outcome: HarnessOutcome): string {
+  return outcome.result.evidence.join('; ') || outcome.result.status;
 }
 
 export async function runWithPolicy(
   adapter: HarnessAdapter,
   request: HarnessRequest,
-  policy: { fallbackModel?: string; escalationModel?: string; failedRounds: number },
+  policy: {
+    fallbackModel?: string;
+    escalationModel?: string;
+    failedRounds: number;
+    fallbackChain?: FallbackCandidate[];
+    onSwitch?: (sw: FallbackSwitch) => void | Promise<void>;
+  },
 ): Promise<HarnessOutcome> {
   let model = request.model;
   if (policy.failedRounds >= 2 && policy.escalationModel) model = policy.escalationModel;
   const once = (next: string) => adapter.run({ ...request, model: next });
   let outcome = await once(model);
-  if (outcome.result.status === 'ok' || !shouldRetry(outcome)) return outcome;
+  if (outcome.result.status === 'ok' || !shouldRetry(outcome)) {
+    return { ...outcome, effectiveHarness: adapter.name, effectiveModel: model };
+  }
   outcome = await once(model);
-  if (outcome.result.status === 'ok') return outcome;
-  if (policy.fallbackModel && policy.fallbackModel !== model) outcome = await once(policy.fallbackModel);
-  return outcome;
+  if (outcome.result.status === 'ok' || !shouldRetry(outcome)) {
+    return { ...outcome, effectiveHarness: adapter.name, effectiveModel: model };
+  }
+  let currentHarness = adapter.name;
+  let currentModel = model;
+  if (policy.fallbackModel && policy.fallbackModel !== model) {
+    await policy.onSwitch?.({
+      fromHarness: currentHarness,
+      fromModel: currentModel,
+      toHarness: adapter.name,
+      toModel: policy.fallbackModel,
+      reason: outcomeReason(outcome),
+    });
+    currentModel = policy.fallbackModel;
+    outcome = await once(currentModel);
+    if (outcome.result.status === 'ok' || !shouldRetry(outcome)) {
+      return { ...outcome, effectiveHarness: currentHarness, effectiveModel: currentModel };
+    }
+  }
+  for (const candidate of policy.fallbackChain ?? []) {
+    const nextHarness = candidate.harness ?? candidate.adapter.name;
+    const nextModel = candidate.model;
+    await policy.onSwitch?.({
+      fromHarness: currentHarness,
+      fromModel: currentModel,
+      toHarness: nextHarness,
+      toModel: nextModel,
+      reason: outcomeReason(outcome),
+    });
+    currentHarness = nextHarness;
+    currentModel = nextModel;
+    outcome = await candidate.adapter.run({
+      ...request,
+      model: nextModel,
+      effort: candidate.effort ?? request.effort,
+    });
+    if (outcome.result.status === 'ok' || !shouldRetry(outcome)) {
+      return { ...outcome, effectiveHarness: currentHarness, effectiveModel: currentModel };
+    }
+  }
+  return { ...outcome, effectiveHarness: currentHarness, effectiveModel: currentModel };
 }
 
 function grokSettings(model: string, sensitivePaths: string[]): Settings {
@@ -760,7 +840,8 @@ function grokAdapter(input: { role: RoleConfig; spawn: ProcessSpawn; sensitivePa
       const tokens = result.usage
         ? { input: result.usage.input, output: result.usage.output, thinking: 0, cacheRead: 0, total: result.usage.input + result.usage.output }
         : emptyTokens();
-      const retryable = result.status === 'error' && isTransientModelMiss(result.evidence.join('\n'));
+      const detail = result.evidence.join('\n');
+      const retryable = result.status === 'error' && (isTransientModelMiss(detail) || isQuotaExhausted(detail));
       return { result, retryable, tokens };
     },
   };

@@ -8,7 +8,7 @@ import { appendRunReceipt, appendSchedLogEvent, projectDir, writePendingPin, typ
 import { splitOpenRequirements } from './split.ts';
 import { applyInboxResolutions } from './supervisor-inbox.ts';
 import { adoptOrphans, applyQuota, block, claimFree, resolveCycleInbox } from './lanes/claim.ts';
-import { byAge } from './lanes/helpers.ts';
+import { buildFallbackCandidates, byAge } from './lanes/helpers.ts';
 import { reconcile } from './lanes/reconcile.ts';
 import { fix, implement, localCheck } from './lanes/stages-dev.ts';
 import { ciWait, merge, openPr, review } from './lanes/stages-pr.ts';
@@ -272,6 +272,12 @@ export async function runProjectCycle(deps: LaneCycleDeps & { checkout: string }
         worktree: deps.checkout,
         inbox,
         slug: deps.slug,
+        fallbackChain: buildFallbackCandidates({
+          config: deps.config,
+          spawn: deps.spawn,
+          env: deps.env,
+          makeHarness: deps.createHarness,
+        }),
       });
       await settleAsks(deps.forge, deps.now?.() ?? Date.now());
       if (prior) await prior();

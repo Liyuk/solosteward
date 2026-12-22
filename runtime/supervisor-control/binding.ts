@@ -3,7 +3,16 @@ import { join } from 'node:path';
 
 import { createHarness } from '../harness.ts';
 import type { LaneForge } from '../lanes.ts';
-import { loadGlobalConfig, loadProjectConfig, resolveSupervisorRole, type RoleConfig } from '../project-config.ts';
+import {
+  applyHarnessPreset,
+  loadGlobalConfig,
+  loadProjectConfig,
+  parseFallbackChain,
+  resolveSupervisorRole,
+  type FallbackChainEntry,
+  type GlobalConfig,
+  type RoleConfig,
+} from '../project-config.ts';
 import {
   assertSafeSupervisorName,
   DEFAULT_SUPERVISOR,
@@ -12,7 +21,7 @@ import {
   supervisorConfigPath,
   type ProjectRecord,
 } from '../registry.ts';
-import type { ControlDeps, SupervisorBinding } from './types.ts';
+import type { ControlDeps, SupervisorBinding, SupervisorFallbackCandidate } from './types.ts';
 
 async function readSupervisorConfigRow(path: string): Promise<Record<string, unknown> | null> {
   try {
@@ -83,6 +92,15 @@ async function bindingFromFile(
   if (threshold !== undefined && threshold > 0) {
     binding.contextThresholdTokens = threshold;
   }
+  const rawChain = overrideRow && Array.isArray(overrideRow.fallbackChain)
+    ? overrideRow.fallbackChain
+    : baseRow && Array.isArray(baseRow.fallbackChain)
+      ? baseRow.fallbackChain
+      : undefined;
+  const chainEntries = parseFallbackChain(rawChain);
+  if (chainEntries?.length) {
+    binding.fallbackChain = buildSupervisorFallbackChain(chainEntries, worktree, deps, timeoutSec, true);
+  }
   return binding;
 }
 
@@ -92,7 +110,7 @@ async function bindingFromProjects(
   supervisor?: string,
 ): Promise<SupervisorBinding | null> {
   const projects = await projectsForSupervisor(home, supervisor);
-  const globalConfig = await loadGlobalConfig(home).catch(() => ({}));
+  const globalConfig = await loadGlobalConfig(home).catch((): GlobalConfig => ({}));
   let fallback: { role: RoleConfig; worktree: string } | null = null;
   for (const project of projects) {
     let config;
@@ -102,9 +120,15 @@ async function bindingFromProjects(
       config = undefined;
     }
     const supervisor = resolveSupervisorRole(config, globalConfig);
+    const chainEntries = config?.fallbackChain ?? globalConfig.fallbackChain;
     if (supervisor?.harness && supervisor.model) {
       try {
-        return bindingFromRole(supervisor, project.checkout, deps);
+        const binding = bindingFromRole(supervisor, project.checkout, deps);
+        if (chainEntries?.length) {
+          const chain = buildSupervisorFallbackChain(chainEntries, project.checkout, deps, undefined, false);
+          if (chain.length) binding.fallbackChain = chain;
+        }
+        return binding;
       } catch (err) {
         if (err instanceof Error && err.message.includes('does not support resumable sessions')) continue;
         throw err;
@@ -123,16 +147,42 @@ async function bindingFromProjects(
   }
 }
 
+function buildSupervisorFallbackChain(
+  entries: FallbackChainEntry[],
+  worktree: string,
+  deps: ControlDeps,
+  timeoutSec: number | undefined,
+  strict: boolean,
+): SupervisorFallbackCandidate[] {
+  const chain: SupervisorFallbackCandidate[] = [];
+  for (const entry of entries) {
+    try {
+      const candidate = bindingFromRole(entry, worktree, deps, timeoutSec);
+      chain.push({
+        adapter: candidate.adapter,
+        harness: candidate.adapter.name,
+        model: candidate.model,
+        effort: candidate.effort,
+      });
+    } catch (err) {
+      if (!strict && err instanceof Error && err.message.includes('does not support resumable sessions')) continue;
+      throw err;
+    }
+  }
+  return chain;
+}
+
 function bindingFromRole(role: RoleConfig, worktree: string, deps: ControlDeps, timeoutSec?: number): SupervisorBinding {
   if (!deps.spawn) throw new Error('supervise requires spawn');
-  const adapter = createHarness({ role, spawn: deps.spawn, env: deps.env });
+  const resolvedRole = applyHarnessPreset(role);
+  const adapter = createHarness({ role: resolvedRole, spawn: deps.spawn, env: deps.env });
   if (!adapter.runSession) {
     throw new Error(`harness "${adapter.name}" does not support resumable sessions`);
   }
   return {
     adapter,
-    model: role.model,
-    effort: role.effort,
+    model: resolvedRole.model,
+    effort: resolvedRole.effort,
     worktree,
     timeoutSec,
   };
