@@ -1,4 +1,5 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { assertSafeId, createConfinement } from './paths.ts';
 
 // Per-issue and per-role record of every model call. Recording only: totals are read, never gated.
@@ -75,7 +76,7 @@ const sumRows = (rows: ReturnType<typeof withDefaults>[]): RollupTotals => rows.
  * Example: rollup(ledger, 'harness') -> { pi: {...}, codex: {...} }. Legacy rows group under harness 'unknown'.
  */
 export function rollup(ledger: UsageLedger, by: 'issue' | 'harness' | 'model' | 'role'): Record<string, RollupTotals> {
-  const groups: Record<string, ReturnType<typeof withDefaults>[]> = {};
+  const groups: Record<string, ReturnType<typeof withDefaults>[]> = Object.create(null);
   for (const r of callRows(ledger.rows).map(withDefaults)) (groups[String(r[by])] ??= []).push(r);
   return Object.fromEntries(Object.entries(groups).map(([key, rows]) => [key, sumRows(rows)]));
 }
@@ -87,7 +88,7 @@ export const roleTotals = (ledger: UsageLedger, issue: string | number, role: st
   totalsOf(callRows(ledger.rows).filter((r) => r.issue === issue && r.role === role));
 
 /** Input plus output tokens spent on an issue by rows recorded strictly after `afterAt`. */
-export const tokensSince = (ledger: UsageLedger, { issue, afterAt }: { issue: string | number; afterAt: number }): number => ledger.rows
+export const tokensSince = (ledger: UsageLedger, { issue, afterAt }: { issue: string | number; afterAt: number }): number => callRows(ledger.rows)
   .filter((r) => r.issue === issue && r.at > afterAt)
   .reduce((sum, r) => sum + r.inputTokens + r.outputTokens, 0);
 
@@ -108,5 +109,14 @@ export async function recordUsageRow(workRoot: string, row: UsageRow & { issue: 
   const confinement = await createConfinement(workRoot);
   const { rows } = await loadUsageLedger(workRoot, row.issue);
   rows.push({ ...row });
-  await confinement.withParent(usagePath(row.issue), (dir, base) => writeFile(`${dir}/${base}`, JSON.stringify(rows)), { create: true });
+  await confinement.withParent(usagePath(row.issue), async (dir, base) => {
+    const tmpPath = `${dir}/.${base}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tmpPath, JSON.stringify(rows));
+      await rename(tmpPath, `${dir}/${base}`);
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+  }, { create: true });
 }
