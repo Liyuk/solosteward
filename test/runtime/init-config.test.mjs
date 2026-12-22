@@ -3,7 +3,15 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkConfigFiles, harnessTable, imTables, tightenAutonomy } from '../../runtime/init-config.ts';
+import {
+  checkConfigFiles,
+  harnessTable,
+  imTables,
+  tightenAutonomy,
+  validateE2e,
+  validateIm,
+  validateIntake,
+} from '../../runtime/init-config.ts';
 
 const defaults = JSON.parse(readFileSync(new URL('../../runtime/defaults/autonomy.json', import.meta.url), 'utf8'));
 const shipped = JSON.parse(readFileSync(new URL('../../runtime/harness.config.json', import.meta.url), 'utf8'));
@@ -49,5 +57,101 @@ test('a broken host override is reported under its label, without the file path'
   const [result] = (await checkConfigFiles({ autonomyHost: host })).filter((f) => f.file === 'autonomy host override');
   assert.equal(result.ok, false);
   assert.doesNotMatch(result.message, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
+
+test('validateIntake rejects malformed configs and non-object source entries without throwing TypeError', () => {
+  const assertValidationError = (fn, pattern) => {
+    assert.throws(fn, (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.equal(err instanceof TypeError, false, `expected descriptive Error, got TypeError: ${err.message}`);
+      assert.match(err.message, pattern);
+      return true;
+    });
+  };
+  for (const bad of [null, undefined, 'str', 42, true, []]) {
+    assertValidationError(() => validateIntake(bad), /plain object/);
+  }
+  assertValidationError(() => validateIntake({ sources: 'not-array' }), /sources must be an array/);
+  const arrayWithProps = Object.assign([], { name: 'gh', module: './gh.mjs' });
+  for (const badSource of [null, undefined, 'gh', 123, arrayWithProps, { name: 'gh' }, { module: './gh.mjs' }]) {
+    assertValidationError(() => validateIntake({ sources: [badSource] }), /each intake source needs a name and a module/);
+  }
+  const ok = validateIntake({ sources: [{ name: 'gh', module: './gh.mjs' }] });
+  assert.deepEqual(ok, { sources: [{ name: 'gh', module: './gh.mjs' }] });
+});
+
+test('validateIm rejects malformed configs, channels, and routes without throwing TypeError', () => {
+  const assertValidationError = (fn, pattern) => {
+    assert.throws(fn, (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.equal(err instanceof TypeError, false, `expected descriptive Error, got TypeError: ${err.message}`);
+      assert.match(err.message, pattern);
+      return true;
+    });
+  };
+  for (const bad of [null, undefined, 'str', 42, true, []]) {
+    assertValidationError(() => validateIm(bad), /plain object/);
+  }
+  for (const badChannels of [null, 'str', 42, true, []]) {
+    assertValidationError(() => validateIm({ channels: badChannels }), /IM channels must be a plain object/);
+  }
+  for (const badEntry of [null, undefined, 'webhook', 42, []]) {
+    assertValidationError(() => validateIm({ channels: { ops: badEntry } }), /IM channel ops must be a plain object/);
+  }
+  for (const badRoutes of [null, 'str', 42, true, []]) {
+    assertValidationError(() => validateIm({ channels: {}, routes: badRoutes }), /IM routes must be a plain object/);
+  }
+  assertValidationError(() => validateIm({ channels: {}, routes: { digest: 'ops' } }), /IM route digest must be an array/);
+  const nullProtoChannels = Object.create(null);
+  nullProtoChannels.ops = { type: 'webhook', urlEnv: 'OPS_URL' };
+  const nullProtoRoutes = Object.create(null);
+  nullProtoRoutes.digest = ['ops'];
+  assert.doesNotThrow(() => validateIm({ channels: nullProtoChannels, routes: nullProtoRoutes }));
+});
+
+test('validateE2e rejects malformed configs and unsafe or non-positive timeoutMs', () => {
+  const assertValidationError = (fn, pattern) => {
+    assert.throws(fn, (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.equal(err instanceof TypeError, false, `expected descriptive Error, got TypeError: ${err.message}`);
+      assert.match(err.message, pattern);
+      return true;
+    });
+  };
+  for (const bad of [null, undefined, 'str', 42, true, []]) {
+    assertValidationError(() => validateE2e(bad), /e2e config must be a plain object/);
+  }
+  for (const badE2e of [null, undefined, 'str', 42, true, []]) {
+    assertValidationError(() => validateE2e({ e2e: badE2e }), /e2e must be a plain object/);
+  }
+  for (const badTimeout of [Number.MAX_SAFE_INTEGER + 1, 1e20, Infinity, -Infinity, NaN, 0, -1, 1.5, '100', null]) {
+    assertValidationError(() => validateE2e({ e2e: { command: null, timeoutMs: badTimeout } }), /safe integer/);
+  }
+  assertValidationError(() => validateE2e({ e2e: { command: '   ', timeoutMs: 1000 } }), /e2e\.command/);
+  const ok = validateE2e({ e2e: { command: 'npm test', timeoutMs: 60000 } });
+  assert.deepEqual(ok, { e2e: { command: 'npm test', timeoutMs: 60000 } });
+});
+
+test('prototype keys are rejected in harnessTable, imTables, and tightenAutonomy', () => {
+  const forbidden = ['__proto__', 'constructor', 'prototype', 'toString'];
+  const emptyIm = { channels: {}, routes: {} };
+  for (const key of forbidden) {
+    assert.throws(() => harnessTable(shipped, [`${key}=native`]), /invalid role key/);
+    assert.throws(() => imTables(emptyIm, { channels: [`${key}=webhook:OPS_URL`] }), /invalid IM channel key/);
+    assert.throws(() => imTables(emptyIm, { routes: [`${key}=ops`] }), /invalid IM route key/);
+    assert.throws(() => tightenAutonomy(defaults, {}, [`${key}=value`]), /invalid autonomy key/);
+  }
+  assert.equal(({}).polluted, undefined);
+});
+
+test('tightenAutonomy rejects unknown keys and blank, whitespace, or non-finite numeric values', () => {
+  assert.throws(() => tightenAutonomy(defaults, {}, ['unknownKey=foo']), /unknown autonomy key/);
+  for (const bad of ['', '   ', 'abc', 'NaN', 'Infinity', '-Infinity']) {
+    assert.throws(() => tightenAutonomy(defaults, {}, [`notifyTtlDays=${bad}`]), /finite number/);
+  }
+  assert.throws(() => tightenAutonomy(defaults, {}, ['notifyTtlDays=-1']), /number >= 0/);
+  const { host, ignored } = tightenAutonomy(defaults, {}, ['notifyTtlDays=0']);
+  assert.deepEqual(host, { notifyTtlDays: 0 });
+  assert.deepEqual(ignored, []);
 });
 
