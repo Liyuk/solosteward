@@ -154,6 +154,7 @@ function computeBackoffMs(attempts: number, baseMs: number, maxMs: number): numb
 function createOutboxStore(file: string | null, initial: JournalLine[], opts: OutboxOptions): Outbox {
   const entries = new Map<string, OutboxEntry>();
   const order: string[] = [];
+  const inFlight = new Set<string>();
   const defaultNow = opts.now ?? Date.now;
   const defaultMaxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const defaultBaseBackoffMs = opts.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
@@ -202,16 +203,17 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
   for (const line of initial) applyRecord(line);
 
   const appendRecord = (record: JournalLine) => {
-    applyRecord(record);
-    if (!file) return;
-    mkdirSync(dirname(file), { recursive: true });
-    const fd = openSync(file, 'a');
-    try {
-      writeSync(fd, `${JSON.stringify(record)}\n`);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+    if (file) {
+      mkdirSync(dirname(file), { recursive: true });
+      const fd = openSync(file, 'a');
+      try {
+        writeSync(fd, `${JSON.stringify(record)}\n`);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
     }
+    applyRecord(record);
   };
 
   const list = (filter: OutboxFilter = {}): OutboxEntry[] => {
@@ -334,6 +336,10 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
         const entry = entries.get(id);
         if (!entry || entry.status !== 'pending') continue;
         if (flushOpts.channel && entry.channel !== flushOpts.channel) continue;
+        if (inFlight.has(entry.id)) {
+          result.skipped.push(entry.id);
+          continue;
+        }
         if (entry.nextAttemptAt && Date.parse(entry.nextAttemptAt) > nowMs) {
           result.skipped.push(entry.id);
           continue;
@@ -343,6 +349,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
           result.skipped.push(entry.id);
           continue;
         }
+        inFlight.add(entry.id);
         let queue = byChannel.get(entry.channel);
         if (!queue) {
           queue = [];
@@ -355,7 +362,10 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
       await Promise.allSettled(
         [...byChannel.entries()].map(async ([channel, queue]) => {
           const adapter = adapters[channel];
-          if (!adapter) return;
+          if (!adapter) {
+            for (const entry of queue) inFlight.delete(entry.id);
+            return;
+          }
           for (const entry of queue) {
             try {
               await deliverEntry(
@@ -369,6 +379,8 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
               );
             } catch {
               // Never allow unexpected errors to escape flush or abort remaining entries.
+            } finally {
+              inFlight.delete(entry.id);
             }
           }
         }),

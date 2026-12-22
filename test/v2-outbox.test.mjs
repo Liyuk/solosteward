@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -362,4 +362,118 @@ test('createWebhookAdapter sends JSON POST, supports custom headers/formatBody, 
   const failNet = createWebhookAdapter('https://example.test/net-err', { fetch: mockFetch });
   const r4 = await failNet.send(e1);
   assert.deepEqual(r4, { ok: false, error: 'ECONNREFUSED' });
+});
+
+test('failed disk append does not mutate in-memory state on enqueue or flush', async () => {
+  await withTmpDir(async (dir) => {
+    // 1. enqueue failure when parent path is a file (mkdirSync throws)
+    const blocker = join(dir, 'not-a-dir');
+    writeFileSync(blocker, 'block');
+    const badOutbox = openOutbox(join(blocker, 'outbox.jsonl'));
+
+    assert.throws(() =>
+      badOutbox.enqueue({
+        id: 'fail-enqueue',
+        channel: 'slack',
+        kind: 'notify',
+        payload: { text: 'should not persist' },
+      }),
+    );
+    assert.equal(badOutbox.get('fail-enqueue'), undefined);
+    assert.deepEqual(badOutbox.list(), []);
+    assert.deepEqual(badOutbox.pending(), []);
+
+    // 2. flush delivery record append failure when journal path becomes unwritable (openSync throws EISDIR)
+    const file = join(dir, 'outbox.jsonl');
+    const outbox = openOutbox(file);
+    outbox.enqueue({
+      id: 'fail-flush',
+      channel: 'slack',
+      kind: 'notify',
+      payload: { text: 'pending' },
+    });
+
+    rmSync(file);
+    mkdirSync(file);
+
+    await outbox.flush({
+      slack: { send: async () => ({ ok: true, externalId: 'ext-1' }) },
+    });
+
+    const entry = outbox.get('fail-flush');
+    assert.equal(entry?.status, 'pending');
+    assert.equal(entry?.attempts, 0);
+    assert.equal(entry?.deliveredAt, undefined);
+    assert.equal(outbox.pending().length, 1);
+  });
+});
+
+test('concurrent flush() delivers each pending entry once, skips in-flight duplicates, and clears inFlight on completion', async () => {
+  let now = 1_700_000_000_000;
+  const outbox = openOutbox(null, { now: () => now });
+  outbox.enqueue({ id: 'c-1', channel: 'slack', kind: 'notify', payload: { n: 1 } });
+  outbox.enqueue({ id: 'c-2', channel: 'slack', kind: 'notify', payload: { n: 2 } });
+
+  let releaseFirst;
+  let startedResolve;
+  const started = new Promise((resolve) => {
+    startedResolve = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  const sendCounts = new Map();
+  let failOnce = true;
+  const adapter = {
+    async send(entry) {
+      sendCounts.set(entry.id, (sendCounts.get(entry.id) ?? 0) + 1);
+      if (entry.id === 'c-1') {
+        startedResolve();
+        await gate;
+        if (failOnce) {
+          failOnce = false;
+          return { ok: false, error: 'transient' };
+        }
+      }
+      return { ok: true, externalId: `ext-${entry.id}` };
+    },
+  };
+
+  const flush1Promise = outbox.flush({ slack: adapter }, { now, baseBackoffMs: 100 });
+  await started;
+
+  // Overlapping flush while c-1 is in-flight and c-2 is queued in flush1
+  const flush2Result = await outbox.flush({ slack: adapter }, { now, baseBackoffMs: 100 });
+  assert.deepEqual(flush2Result, {
+    delivered: [],
+    retried: [],
+    deadLettered: [],
+    skipped: ['c-1', 'c-2'],
+  });
+
+  releaseFirst();
+  const flush1Result = await flush1Promise;
+  assert.deepEqual(flush1Result, {
+    delivered: ['c-2'],
+    retried: ['c-1'],
+    deadLettered: [],
+    skipped: [],
+  });
+
+  assert.equal(sendCounts.get('c-1'), 1);
+  assert.equal(sendCounts.get('c-2'), 1);
+
+  // c-1 should be removed from inFlight in finally, so after backoff it can be delivered
+  now += 100;
+  const flush3Result = await outbox.flush({ slack: adapter }, { now, baseBackoffMs: 100 });
+  assert.deepEqual(flush3Result, {
+    delivered: ['c-1'],
+    retried: [],
+    deadLettered: [],
+    skipped: [],
+  });
+  assert.equal(sendCounts.get('c-1'), 2);
+  assert.equal(outbox.get('c-1')?.status, 'delivered');
+  assert.equal(outbox.get('c-2')?.status, 'delivered');
 });
