@@ -220,7 +220,7 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
             sessionId: session.sessionId,
             contextTokens: session.contextTokens ?? 0,
             reason: harnessChanged ? 'harness' : 'context',
-            oldHarness: session.harness,
+            oldHarness: session.harness ?? 'unknown',
           };
           session = {
             sessionId: newId(),
