@@ -1,7 +1,9 @@
-import { readFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
+import { shouldRetrySession } from '../harness.ts';
 import { oneLine } from '../redact.ts';
-import { assertSafeSupervisorName } from '../registry.ts';
+import { assertSafeSupervisorName, supervisorDir } from '../registry.ts';
 import { DIRECTIVES, parseSupervisorDirectives } from '../supervisor-directives.ts';
 import { openSupervisorInbox, type SupervisorNotice } from '../supervisor-inbox.ts';
 import { createSupervisorSessionRunner, type SupervisorTurnResult } from '../supervisor-session.ts';
@@ -25,6 +27,7 @@ import {
   type ControlDeps,
   type ControlEvent,
   type ControlWakeResult,
+  type SupervisorBinding,
 } from './types.ts';
 
 const ROLE_URL = new URL('../prompts/supervisor-session.md', import.meta.url);
@@ -184,7 +187,15 @@ export async function runSupervisorChat(input: {
     ownerMessage: message,
     mode: 'owner',
   });
-  const turn = await runner.sendTurn(prompt);
+  const turn = await sendTurnWithFallback({
+    home: input.home,
+    supervisor,
+    binding,
+    runner,
+    prompt,
+    deps: scopedDeps,
+    now,
+  });
   return finishTurn(input.home, turn, scopedDeps, 'owner');
 }
 
@@ -238,7 +249,15 @@ export async function deliverSupervisorWake(input: {
     transcript: formatTranscript(await readTranscript(input.home, supervisor)),
     mode: 'wake',
   });
-  const turn = await runner.sendTurn(prompt);
+  const turn = await sendTurnWithFallback({
+    home: input.home,
+    supervisor,
+    binding,
+    runner,
+    prompt,
+    deps: scopedDeps,
+    now,
+  });
   const finished = await finishTurn(input.home, turn, scopedDeps, 'wake');
   if (inboundMessages.length) {
     const resolvedAt = new Date(now()).toISOString();
@@ -276,6 +295,94 @@ export async function deliverSupervisorWake(input: {
     await deps.onNote?.('supervisor session returned no directive; holding');
   }
   return finished.wake;
+}
+
+async function recordSupervisorFallbackSwitch(input: {
+  home: string;
+  supervisor?: string;
+  fromHarness: string;
+  fromModel: string;
+  toHarness: string;
+  toModel: string;
+  reason: string;
+  now: () => number;
+  onNote?: (line: string) => void | Promise<void>;
+}): Promise<void> {
+  const at = new Date(input.now()).toISOString();
+  const note = `supervisor fallback switch: ${input.fromHarness}/${input.fromModel} -> ${input.toHarness}/${input.toModel} (${oneLine(input.reason, 120)})`;
+  await Promise.resolve(input.onNote?.(note)).catch(() => undefined);
+  try {
+    const dir = supervisorDir(input.home, input.supervisor);
+    await mkdir(dir, { recursive: true });
+    if (!input.onNote) {
+      await appendFile(join(dir, 'supervisor.log'), `${note}\n`);
+    }
+    const row = {
+      at,
+      scope: 'supervisor',
+      supervisor: input.supervisor ?? 'default',
+      fromHarness: input.fromHarness,
+      fromModel: input.fromModel,
+      toHarness: input.toHarness,
+      toModel: input.toModel,
+      reason: oneLine(input.reason, 200),
+    };
+    await appendFile(join(dir, 'fallback-switches.jsonl'), `${JSON.stringify(row)}\n`);
+  } catch {
+    // Best-effort journal logging: never block supervisor failover.
+  }
+}
+
+async function sendTurnWithFallback(input: {
+  home: string;
+  supervisor?: string;
+  binding: SupervisorBinding;
+  runner: ReturnType<typeof createSupervisorSessionRunner>;
+  prompt: string;
+  deps: ControlDeps;
+  now: () => number;
+}): Promise<SupervisorTurnResult> {
+  let turn = await input.runner.sendTurn(input.prompt);
+  if (turn.outcome.ok || !shouldRetrySession(turn.outcome) || !input.binding.fallbackChain?.length) {
+    return turn;
+  }
+  let fromHarness = input.binding.adapter.name;
+  let fromModel = input.binding.model;
+  for (const candidate of input.binding.fallbackChain) {
+    const reason = turn.outcome.error ?? 'retryable supervisor failure';
+    await recordSupervisorFallbackSwitch({
+      home: input.home,
+      supervisor: input.supervisor,
+      fromHarness,
+      fromModel,
+      toHarness: candidate.harness,
+      toModel: candidate.model,
+      reason,
+      now: input.now,
+      onNote: input.deps.onNote,
+    });
+    const fallbackRunner = createSupervisorSessionRunner({
+      home: input.home,
+      supervisor: input.supervisor,
+      adapter: candidate.adapter,
+      worktree: input.binding.worktree,
+      model: candidate.model,
+      effort: candidate.effort ?? input.binding.effort,
+      timeoutSec: input.binding.timeoutSec,
+      contextThresholdTokens: input.deps.contextThresholdTokens ?? input.binding.contextThresholdTokens,
+      env: input.deps.env,
+      onNote: input.deps.onNote,
+      now: input.now,
+      write: true,
+    });
+    turn = await fallbackRunner.sendTurn(input.prompt);
+    if (turn.outcome.ok || !shouldRetrySession(turn.outcome)) {
+      return turn;
+    }
+    fromHarness = candidate.harness;
+    fromModel = candidate.model;
+  }
+  return turn;
 }
 
 async function finishTurn(

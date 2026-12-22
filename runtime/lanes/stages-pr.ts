@@ -1,10 +1,10 @@
 import { assertLanePush } from '../git-github.ts';
-import { runWithPolicy, type HarnessOutcome } from '../harness.ts';
+import type { HarnessOutcome } from '../harness.ts';
 import { diffHasSecret, oneLine, redactDiff } from '../redact.ts';
 import { appendOutcomeEvent, appendVetoEvent, type LaneState } from '../registry.ts';
 import { boundReviewDiff, checksPhase, describeFailedChecks, isUnassignedCancelled, matchesRequiredCheck, MAX_CI_RERUNS, summarizeDiffStat } from './checks.ts';
 import { release } from './claim.ts';
-import { activeLaneBranch, failureCause, findLanePull, isTestPath, laneBranch, listedPaths, promptFor, pullRequestBody, remember } from './helpers.ts';
+import { activeLaneBranch, failureCause, findLanePull, isTestPath, laneBranch, listedPaths, promptFor, pullRequestBody, remember, runLaneHarness } from './helpers.ts';
 import { blockOrRecover, needIssue, worktreeFor } from './reconcile.ts';
 import type { LaneRuntime, Step } from './types.ts';
 
@@ -194,7 +194,7 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   const runReviewer = async () => {
     const headBefore = await rt.safeHead(worktree, lane.head);
     const started = rt.nowMs();
-    const outcome = await runWithPolicy(rt.harnessFor('reviewer'), {
+    const { outcome, model } = await runLaneHarness(rt, lane, 'review', 'reviewer', {
       role: 'reviewer',
       prompt: reviewPrompt,
       worktree,
@@ -202,9 +202,8 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       model: rt.config.roles.reviewer.model,
       effort: rt.config.roles.reviewer.effort,
       timeoutSec,
-    }, { fallbackModel: rt.config.fallbackModel, escalationModel: rt.config.escalationModel, failedRounds: lane.failedRounds });
+    });
     const durationMs = Math.max(0, rt.nowMs() - started);
-    const model = rt.effectiveModel('reviewer', lane.failedRounds);
     await remember(lane, 'review', outcome);
     await rt.recordReceipt(lane, {
       stage: 'review',
