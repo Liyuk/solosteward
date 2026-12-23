@@ -20,10 +20,16 @@ export interface ResolvedRelease {
 const fail = (reason: string): never => { throw new ReleaseError(`${reason}; no work started`); };
 const SHA = /^[0-9a-f]{7,40}$/;
 
+const resolveBaseDir = (baseDir: string): string => {
+  if (typeof baseDir !== 'string' || baseDir.trim() === '') {
+    throw new TypeError('baseDir must be a non-empty string');
+  }
+  return resolve(baseDir);
+};
+
 /** Resolve `<baseDir>/current` to `releases/<sha>`, failing closed. */
 export async function resolveCurrentRelease(baseDir: string): Promise<ResolvedRelease> {
-  if (typeof baseDir !== 'string' || baseDir === '') throw new TypeError('baseDir must be a non-empty string');
-  const base = resolve(baseDir);
+  const base = resolveBaseDir(baseDir);
   const current = join(base, 'current');
   const link = await lstat(current).catch(() => null);
   if (!link?.isSymbolicLink()) fail('current is missing or not a symlink');
@@ -37,15 +43,21 @@ export async function resolveCurrentRelease(baseDir: string): Promise<ResolvedRe
 
 /** Fail unless `<baseDir>/current` is absent or already a symlink. */
 export async function assertCurrentReplaceable(baseDir: string): Promise<void> {
-  const existing = await lstat(join(resolve(baseDir), 'current')).catch(() => null);
-  if (existing && !existing.isSymbolicLink()) fail('current exists and is not a symlink');
+  const base = resolveBaseDir(baseDir);
+  let existing;
+  try {
+    existing = await lstat(join(base, 'current'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    fail(`cannot inspect current: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!existing.isSymbolicLink()) fail('current exists and is not a symlink');
 }
 
 /** Atomically point `<baseDir>/current` at `releases/<sha>` and validate it. */
 export async function replaceCurrentLink(baseDir: string, sha: string): Promise<ResolvedRelease> {
-  if (typeof baseDir !== 'string' || baseDir === '') throw new TypeError('baseDir must be a non-empty string');
+  const base = resolveBaseDir(baseDir);
   if (typeof sha !== 'string' || !SHA.test(sha)) fail('target sha is malformed');
-  const base = resolve(baseDir);
   const releases = await realpath(join(base, 'releases')).catch(() => fail('releases directory is missing'));
   const releasePath = join(base, 'releases', sha);
   const target = await realpath(releasePath).catch(() => fail('target release is missing'));
