@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { PathEscapeError, assertSafeId, createConfinement } from '../../runtime/paths.ts';
@@ -25,6 +25,7 @@ test('createConfinement rejects non-directory workRoot with TypeError', async (t
   await assert.rejects(() => createConfinement(filePath), TypeError);
   await assert.rejects(() => createConfinement(linkToFile), TypeError);
   await assert.rejects(() => createConfinement(''), TypeError);
+  await assert.rejects(() => createConfinement('bad\0root'), TypeError);
   await assert.rejects(() => createConfinement(parse(base).root), TypeError);
 });
 
@@ -65,6 +66,56 @@ test('confinement.resolve rejects symlink escapes and dangling symlinks', async 
   await assert.rejects(() => confinement.resolve('out-link', 'secret.txt'), PathEscapeError);
   await assert.rejects(() => confinement.resolve('out-link', 'nested', 'new.txt'), PathEscapeError);
   await assert.rejects(() => confinement.resolve('dangling-link', 'child.txt'), PathEscapeError);
+});
+
+test('confinement.withParent rejects paths resolving to workRoot itself', async (t) => {
+  const { workRoot } = await setup(t);
+  const confinement = await createConfinement(workRoot);
+
+  for (const target of ['.', './', workRoot, `${workRoot}/`]) {
+    await assert.rejects(
+      () => confinement.withParent(target, () => {
+        throw new Error('callback must not run');
+      }),
+      PathEscapeError,
+      `Expected PathEscapeError for ${JSON.stringify(target)}`,
+    );
+  }
+});
+
+test('confinement.withParent creates nested parents with create: true and rejects symlinks and files', async (t) => {
+  const { workRoot, outside } = await setup(t);
+  const confinement = await createConfinement(workRoot);
+
+  const result = await confinement.withParent(
+    'a/b/c/file.txt',
+    async (dir, base) => {
+      assert.equal(base, 'file.txt');
+      await writeFile(join(dir, base), 'hello');
+      return await realpath(join(dir, base));
+    },
+    { create: true },
+  );
+  assert.equal(result, await realpath(join(workRoot, 'a', 'b', 'c', 'file.txt')));
+  assert.equal((await stat(join(workRoot, 'a', 'b', 'c'))).isDirectory(), true);
+
+  await mkdir(join(workRoot, 'real-dir'));
+  await symlink(join(workRoot, 'real-dir'), join(workRoot, 'in-link'));
+  await symlink(outside, join(workRoot, 'out-link'));
+  await writeFile(join(workRoot, 'plain-file'), 'data');
+
+  await assert.rejects(
+    () => confinement.withParent('in-link/child.txt', () => 'nope'),
+    PathEscapeError,
+  );
+  await assert.rejects(
+    () => confinement.withParent('out-link/child.txt', () => 'nope'),
+    PathEscapeError,
+  );
+  await assert.rejects(
+    () => confinement.withParent('plain-file/child.txt', () => 'nope'),
+    PathEscapeError,
+  );
 });
 
 test('assertSafeId accepts valid strings and non-negative safe integers', () => {
