@@ -326,7 +326,7 @@ test('redactDiff matches sensitivePaths with backslashes, leading /, duplicate /
   }
 });
 
-test('redactSecrets does not match Bearer or key/value patterns across newlines', () => {
+test('redactSecrets does not match auth scheme or key/value patterns across newlines', () => {
   const bearerNewline = `${AUTH_SCHEME}\nnext_line_value`;
   assert.equal(redactSecrets(bearerNewline), bearerNewline);
 
