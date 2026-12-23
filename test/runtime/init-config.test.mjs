@@ -101,6 +101,9 @@ test('validateIm rejects malformed configs, channels, and routes without throwin
   for (const badEntry of [null, undefined, 'webhook', 42, []]) {
     assertValidationError(() => validateIm({ channels: { ops: badEntry } }), /IM channel ops must be a plain object/);
   }
+  for (const badName of ['', '   ', '\t\n']) {
+    assertValidationError(() => validateIm({ channels: { [badName]: { type: 'webhook', urlEnv: 'OPS_URL' } } }), /IM channel name must be a non-empty string/);
+  }
   for (const badRoutes of [null, 'str', 42, true, []]) {
     assertValidationError(() => validateIm({ channels: {}, routes: badRoutes }), /IM routes must be a plain object/);
   }
