@@ -60,6 +60,13 @@ export async function release(forge: LaneForge, lane: LaneState): Promise<void> 
   resetLane(lane);
 }
 
+const MAX_DATE_MS = 8.64e15;
+
+function safeIso(ms: number | undefined): string | undefined {
+  if (ms == null || !Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return undefined;
+  return new Date(ms).toISOString();
+}
+
 export async function block(
   forge: LaneForge,
   lane: LaneState,
@@ -81,6 +88,7 @@ export async function block(
       try { await forge.removeLabels(issue, [label]); } catch { /* already gone */ }
     }
     await forge.comment(issue, blockedNote(reason));
+    const at = safeIso(now);
     inbox?.enqueue({
       kind: 'block',
       issue,
@@ -88,7 +96,7 @@ export async function block(
       laneId,
       title,
       reason: oneLine(reason),
-      createdAt: now != null ? new Date(now).toISOString() : undefined,
+      createdAt: at,
     });
     if (stateDir) {
       recordIntervention({
@@ -99,7 +107,7 @@ export async function block(
         source: 'self',
         kind: 'pause',
         internalized: 'no',
-        at: now != null ? new Date(now).toISOString() : undefined,
+        at,
       });
     }
   }
@@ -117,10 +125,12 @@ export async function resolveCycleInbox(
 
 export async function applyQuota(deps: LaneCycleDeps, nowMs: () => number, log: (line: string) => void): Promise<boolean> {
   const { config, state } = deps;
-  const now = nowMs();
+  const rawNow = nowMs();
+  const now = Number.isFinite(rawNow) && Math.abs(rawNow) <= MAX_DATE_MS ? rawNow : Date.now();
   if (state.pauseUntil && Date.parse(state.pauseUntil) > now) return true;
   const cacheMs = 5 * 60 * 1000;
-  const fresh = state.usageCheckedAt && now - Date.parse(state.usageCheckedAt) < cacheMs;
+  const checkedAt = state.usageCheckedAt ? Date.parse(state.usageCheckedAt) : NaN;
+  const fresh = Number.isFinite(checkedAt) && now - checkedAt >= 0 && now - checkedAt < cacheMs;
   let probe = fresh ? state.usageCache : null;
   if (!fresh) {
     try {
@@ -132,7 +142,7 @@ export async function applyQuota(deps: LaneCycleDeps, nowMs: () => number, log: 
       });
       probe = adapter.usage ? await adapter.usage() : null;
     } catch (err) {
-      const reason = `usage probe failed: ${err instanceof Error ? err.message : String(err)}`;
+      const reason = oneLine(`usage probe failed: ${err instanceof Error ? err.message : String(err)}`, 240);
       state.pauseReason = reason;
       state.usageCheckedAt = null;
       state.usageCache = null;
@@ -197,6 +207,7 @@ export async function adoptOrphans(
 ): Promise<void> {
   const held = new Set(state.lanes.map((lane) => lane.issue).filter((issue): issue is number => issue != null));
   for (const issue of issues) {
+    if (issue.state === 'closed') continue;
     if (!hasStateLabel(issue, 'wip') || !hasStateLabel(issue, 'go')) continue;
     if (
       hasStateLabel(issue, 'blocked')
@@ -228,6 +239,7 @@ export async function claimFree(
 ): Promise<void> {
   const held = new Set(state.lanes.map((lane) => lane.issue).filter((issue): issue is number => issue != null));
   for (const issue of issues) {
+    if (issue.state === 'closed') continue;
     if (!hasStateLabel(issue, 'go')) continue;
     if (
       hasStateLabel(issue, 'blocked')
