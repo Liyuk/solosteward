@@ -7,8 +7,8 @@ const SECRET = [
   /\bgh[pousr]_[A-Za-z0-9_]+/g,
   /\bsk-[A-Za-z0-9_-]{8,}/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bBearer\s+\S+/gi,
-  /\b(?:token|secret|password|api[_-]?key)\s*[:=]\s*["']?\S+/gi,
+  /\bBearer[ \t]+\S+/gi,
+  /\b(?:token|secret|password|api[_-]?key)[ \t]*[:=][ \t]*["']?\S+/gi,
 ];
 
 export function redactSecrets(text: string): string {
@@ -21,11 +21,10 @@ const DEFAULT_CLIP_MAX = 2000;
 const DEFAULT_ONE_LINE_MAX = 240;
 
 export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
-  const raw = Number.isNaN(max) ? DEFAULT_CLIP_MAX : max;
-  if (raw <= 0) return '';
+  if (Number.isNaN(max) || max <= 0) return '';
   const clean = redactSecrets(text).replace(/\r/g, '').trim();
-  if (raw === Number.POSITIVE_INFINITY) return clean;
-  const limit = Math.floor(raw);
+  if (max === Number.POSITIVE_INFINITY) return clean;
+  const limit = Math.floor(max);
   if (limit <= 0) return '';
   if (clean.length <= limit) return clean;
   const sliced = clean.slice(-limit);
@@ -37,8 +36,7 @@ export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
 }
 
 export function oneLine(text: string, max = DEFAULT_ONE_LINE_MAX): string {
-  const limit = Number.isNaN(max) ? DEFAULT_ONE_LINE_MAX : max;
-  return clipRedacted(text, limit).replace(/\s+/g, ' ').trim();
+  return clipRedacted(text, max).replace(/\s+/g, ' ').trim();
 }
 
 export function diffHasSecret(diff: string): boolean {
