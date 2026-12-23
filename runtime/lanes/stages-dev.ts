@@ -7,6 +7,15 @@ import { failureCause, isTestPath, promptFor, remember, resumeContext, runLaneHa
 import { blockOrRecover, needIssue, worktreeFor } from './reconcile.ts';
 import type { LaneRuntime, Step } from './types.ts';
 
+function elapsedMs(nowMs: () => number, started: number): number {
+  const delta = nowMs() - started;
+  return Number.isFinite(delta) && delta > 0 ? delta : 0;
+}
+
+function normalizeCounter(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
 export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   const issue = await needIssue(rt, lane);
   if (!issue) return 'stop';
@@ -18,6 +27,7 @@ export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step>
     resume,
   ].filter(Boolean).join('\n\n');
   const headBefore = await rt.safeHead(worktree, lane.head);
+  lane.failedRounds = normalizeCounter(lane.failedRounds);
   const started = rt.nowMs();
   const profile = selectLaneProfile({
     labels: issue.labels,
@@ -35,7 +45,7 @@ export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step>
     effort: roleConfig.effort,
     timeoutSec,
   });
-  const durationMs = Math.max(0, rt.nowMs() - started);
+  const durationMs = elapsedMs(rt.nowMs, started);
   await remember(lane, 'implement', outcome);
   if (outcome.result.status !== 'ok') {
     const headAfter = await rt.safeHead(worktree, headBefore);
@@ -61,7 +71,7 @@ export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step>
     return 'pause';
   }
   const base = await rt.forge.defaultBranch();
-  lane.head = await rt.git.commitAll(worktree, `ss: ${issue.title}`.slice(0, 72));
+  lane.head = await rt.git.commitAll(worktree, oneLine(`ss: ${issue.title}`, 72));
   await rt.recordReceipt(lane, {
     stage: 'implement',
     role: 'implementer',
@@ -84,6 +94,8 @@ export async function implement(rt: LaneRuntime, lane: LaneState): Promise<Step>
 }
 
 export async function failCheck(rt: LaneRuntime, lane: LaneState, output: string): Promise<Step> {
+  lane.fixRound = normalizeCounter(lane.fixRound);
+  lane.failedRounds = normalizeCounter(lane.failedRounds);
   const { sig, repeated } = rt.recordCheckFailure(lane, 'local-check', 'local-check', output);
   if (lane.fixRound >= rt.config.maxFixRounds) {
     return blockOrRecover(rt, lane, `local check stayed red (${oneLine(output, 160)})`);
@@ -110,9 +122,10 @@ export async function localCheck(rt: LaneRuntime, lane: LaneState): Promise<Step
   const timeout = rt.config.checkTimeoutSec;
   const headBefore = await rt.safeHead(worktree, lane.head);
   const started = rt.nowMs();
+  const checkCommand = rt.config.checkCommand?.trim() ?? '';
   const commands: string[] = [];
   if (tests.length) commands.push(`node --test ${tests.join(' ')}`);
-  if (rt.config.checkCommand) commands.push(rt.config.checkCommand);
+  if (checkCommand) commands.push(checkCommand);
   const checkSummaryCommand = commands.length ? commands.join(' && ') : 'none';
   let lastExit = 0;
   if (tests.length) {
@@ -126,7 +139,7 @@ export async function localCheck(rt: LaneRuntime, lane: LaneState): Promise<Step
         role: 'local-check',
         model: null,
         status: run.code === 124 ? 'timeout' : 'error',
-        durationMs: Math.max(0, rt.nowMs() - started),
+        durationMs: elapsedMs(rt.nowMs, started),
         tokens: null,
         headBefore,
         headAfter: headBefore,
@@ -137,8 +150,8 @@ export async function localCheck(rt: LaneRuntime, lane: LaneState): Promise<Step
       return failCheck(rt, lane, msg);
     }
   }
-  if (rt.config.checkCommand) {
-    const run = await runSpawn(rt.deps.spawn, 'sh', ['-c', rt.config.checkCommand], worktree, timeout, rt.deps.env);
+  if (checkCommand) {
+    const run = await runSpawn(rt.deps.spawn, 'sh', ['-c', checkCommand], worktree, timeout, rt.deps.env);
     lastExit = run.code;
     if (run.code !== 0) {
       const msg = `check command failed\n${run.stdout}\n${run.stderr}`;
@@ -148,7 +161,7 @@ export async function localCheck(rt: LaneRuntime, lane: LaneState): Promise<Step
         role: 'local-check',
         model: null,
         status: run.code === 124 ? 'timeout' : 'error',
-        durationMs: Math.max(0, rt.nowMs() - started),
+        durationMs: elapsedMs(rt.nowMs, started),
         tokens: null,
         headBefore,
         headAfter: headBefore,
@@ -165,7 +178,7 @@ export async function localCheck(rt: LaneRuntime, lane: LaneState): Promise<Step
     role: 'local-check',
     model: null,
     status: 'ok',
-    durationMs: Math.max(0, rt.nowMs() - started),
+    durationMs: elapsedMs(rt.nowMs, started),
     tokens: null,
     headBefore,
     headAfter: headBefore,
@@ -190,6 +203,8 @@ export async function fix(rt: LaneRuntime, lane: LaneState): Promise<Step> {
     resume,
   ].filter(Boolean).join('\n\n');
   const headBefore = await rt.safeHead(worktree, lane.head);
+  lane.failedRounds = normalizeCounter(lane.failedRounds);
+  lane.fixRound = normalizeCounter(lane.fixRound);
   const started = rt.nowMs();
   const profile = selectLaneProfile({
     labels: issue.labels,
@@ -207,7 +222,7 @@ export async function fix(rt: LaneRuntime, lane: LaneState): Promise<Step> {
     effort: roleConfig.effort,
     timeoutSec,
   });
-  const durationMs = Math.max(0, rt.nowMs() - started);
+  const durationMs = elapsedMs(rt.nowMs, started);
   await remember(lane, 'fix', outcome);
   if (outcome.result.status !== 'ok') {
     const headAfter = await rt.safeHead(worktree, headBefore);
