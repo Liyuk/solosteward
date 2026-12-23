@@ -19,15 +19,16 @@ export function dimensionScore(levels) {
   return Math.min(Math.floor(mean), Math.min(...levels) + 1);
 }
 
-// Sub-metric ids start with their dimension letter (U, L, I, D, Q, C).
+// Sub-metric ids start with their dimension letter (U, D, Q, I, C; legacy L when includeLegacyL is set).
 // Unmeasured sub-metrics are excluded from dimension scores rather than treated as 0; a dimension with no
 // measurable sub-metrics scores null (displayed as n/m).
 // Overall score is min(U, D, Q) when Q is measurable, falling back to min(U, D) when Q has insufficient history.
-// L, I, and C are reported for diagnostics without zeroing out overall.
+// I and C (and legacy L when requested) are reported for diagnostics without zeroing out overall.
 // Veto cap (section 12): a veto row with `at` in (now - 7 d, now] caps overall at 0. Dimensions are unchanged.
-export function score(results, now, vetoes = []) {
+export function score(results, now, vetoes = [], { includeLegacyL = false } = {}) {
+  const dims = includeLegacyL ? ['U', 'L', 'I', 'D', 'Q', 'C'] : ['U', 'D', 'Q', 'I', 'C'];
   const scores = {};
-  for (const dim of ['U', 'L', 'I', 'D', 'Q', 'C']) {
+  for (const dim of dims) {
     const levels = results
       .filter((r) => r.id[0] === dim && !UNSCORED.has(r.id))
       .map((r) => measure(r, now))
