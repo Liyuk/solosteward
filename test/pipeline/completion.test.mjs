@@ -5,12 +5,21 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import {
+  acceptFixJournalId,
+  completionTier,
+  isCancelledOnlyRed,
+  mergeGatesPass,
+  mergeRequiredCheckNames,
   openActions,
+  parseSuiteState,
   redIncidentId,
+  requiredChecksPass,
   revertJournalId,
   runCompletionMerge,
   runRedDefaultBranchRevert,
   runRequirementAcceptance,
+  suiteJournalId,
+  suiteStateFail,
 } from '../../runtime/completion.ts';
 import { openInbox } from '../../runtime/inbox.ts';
 import { issueBranchName, reviewJournalId } from '../../runtime/pipeline.ts';
@@ -382,4 +391,259 @@ test('openActions append and setState reject invalid arguments without writing t
   }
 
   assert.equal(existsSync(actions.path), false);
+});
+
+test('parseActionLine and openActions reject whitespace-only id, kind, and state', (t) => {
+  const whitespace = [' ', '   ', '\t', '\n', ' \t\n '];
+  for (const ws of whitespace) {
+    const records = [
+      JSON.stringify({ type: 'row', id: ws, kind: 'merge', body: {}, at: 1 }),
+      JSON.stringify({ type: 'row', id: 'a1', kind: ws, body: {}, at: 1 }),
+      JSON.stringify({ type: 'state', id: ws, state: 'settled', at: 1 }),
+      JSON.stringify({ type: 'state', id: 'a1', state: ws, at: 1 }),
+    ];
+    for (const raw of records) {
+      const workspace = pinWorkspace(t);
+      writeFileSync(join(workspace, '.roundtable', 'state', 'actions.jsonl'), `${raw}\n`);
+      assert.throws(() => openActions(workspace), TypeError, `expected TypeError for ${raw}`);
+    }
+
+    const workspace = pinWorkspace(t);
+    const actions = openActions(workspace);
+    assert.throws(() => actions.append({ id: ws, kind: 'merge', body: {} }), TypeError);
+    assert.throws(() => actions.append({ id: 'a1', kind: ws, body: {} }), TypeError);
+    assert.throws(() => actions.setState(ws, 'settled'), TypeError);
+    assert.throws(() => actions.setState('a1', ws), TypeError);
+    assert.equal(existsSync(actions.path), false);
+  }
+});
+
+test('openActions shallow-clones row.body on append, row, and rows', (t) => {
+  const workspace = pinWorkspace(t);
+  const actions = openActions(workspace);
+  const inputBody = { issue: 1, meta: 'original' };
+
+  assert.equal(actions.append({ id: 'm:1', kind: 'merge', body: inputBody }), true);
+  inputBody.issue = 999;
+  assert.deepEqual(actions.row('m:1')?.body, { issue: 1, meta: 'original' });
+
+  const got = actions.row('m:1');
+  got.body.issue = 888;
+  assert.deepEqual(actions.row('m:1')?.body, { issue: 1, meta: 'original' });
+
+  const listed = actions.rows();
+  listed[0].body.meta = 'mutated';
+  assert.deepEqual(actions.row('m:1')?.body, { issue: 1, meta: 'original' });
+});
+
+test('requiredChecksPass and isCancelledOnlyRed treat timed_out non-required checks as red', () => {
+  const baseRequired = ['ci', E2E];
+  const passingRequired = [
+    { name: 'ci', status: 'completed', conclusion: 'success' },
+    { name: E2E, status: 'completed', conclusion: 'success' },
+  ];
+  assert.equal(requiredChecksPass(passingRequired, baseRequired), true);
+  assert.equal(
+    requiredChecksPass(
+      [...passingRequired, { name: 'lint', status: 'completed', conclusion: 'timed_out' }],
+      baseRequired,
+    ),
+    false,
+  );
+  assert.equal(
+    requiredChecksPass(
+      [...passingRequired, { name: 'lint', status: 'in_progress', conclusion: 'timed_out' }],
+      baseRequired,
+    ),
+    true,
+  );
+
+  const cancelledRequired = [
+    { name: 'ci', status: 'completed', conclusion: 'cancelled' },
+    { name: E2E, status: 'completed', conclusion: 'cancelled' },
+  ];
+  assert.equal(isCancelledOnlyRed(cancelledRequired, baseRequired), true);
+  assert.equal(
+    isCancelledOnlyRed(
+      [...cancelledRequired, { name: 'lint', status: 'completed', conclusion: 'timed_out' }],
+      baseRequired,
+    ),
+    false,
+  );
+});
+
+test('mergeRequiredCheckNames skips blank and whitespace-only check names', () => {
+  const names = mergeRequiredCheckNames({
+    ...SETTINGS,
+    e2e: { ...SETTINGS.e2e, checkName: '   ' },
+    merge: { ...SETTINGS.merge, requiredChecks: ['', 'ci', ' \t ', 'build', 'ci'] },
+  });
+  assert.deepEqual(names, ['ci', 'build', 'ci']);
+
+  const withE2e = mergeRequiredCheckNames({
+    ...SETTINGS,
+    e2e: { ...SETTINGS.e2e, checkName: 'e2e' },
+    merge: { ...SETTINGS.merge, requiredChecks: ['', '  ', 'ci'] },
+  });
+  assert.deepEqual(withE2e, ['ci', 'e2e']);
+});
+
+test('completionTier/globMatches normalizes backslashes, leading ./, and redundant slashes', async () => {
+  const exists = async () => true;
+  const settingsWith = (testGlobs) => ({
+    ...SETTINGS,
+    merge: { ...SETTINGS.merge, autoPaths: ['docs/**', 'runtime/**', 'test/**'], testGlobs },
+  });
+
+  // /** pattern
+  assert.equal(
+    await completionTier(['.\\test\\\\pipeline//foo.test.mjs'], settingsWith(['test/**']), exists),
+    'approve-first',
+  );
+  assert.equal(
+    await completionTier(['././test//sub/a.mjs'], settingsWith(['.\\test\\\\**']), exists),
+    'approve-first',
+  );
+
+  // **/*.test.* and **/*.spec.* patterns
+  assert.equal(
+    await completionTier(['.\\runtime\\\\foo.test.ts'], settingsWith(['**/*.test.*']), exists),
+    'approve-first',
+  );
+  assert.equal(
+    await completionTier(['././runtime//bar.spec.ts'], settingsWith(['**\\*.spec.*']), exists),
+    'approve-first',
+  );
+
+  // exact path pattern
+  assert.equal(
+    await completionTier(['./runtime//status.ts'], settingsWith(['.\\runtime\\status.ts']), exists),
+    'approve-first',
+  );
+  assert.equal(
+    await completionTier(['runtime/other.ts'], settingsWith(['.\\runtime\\status.ts']), exists),
+    'auto-notify',
+  );
+});
+
+test('parseSuiteState rejects blank and whitespace-only fail signatures', () => {
+  assert.deepEqual(parseSuiteState('pass'), { exitCode: 0, signature: null });
+  assert.deepEqual(parseSuiteState('fail:abc123'), { exitCode: 1, signature: 'abc123' });
+  assert.equal(parseSuiteState('fail:'), null);
+  assert.equal(parseSuiteState('fail:   '), null);
+  assert.equal(parseSuiteState('fail:\t\n'), null);
+  assert.equal(parseSuiteState(''), null);
+  assert.equal(parseSuiteState(undefined), null);
+  assert.equal(parseSuiteState('other'), null);
+});
+
+test('runRequirementAcceptance escapes regex metacharacters in Failure-Signature lookup', async (t) => {
+  const workspace = pinWorkspace(t);
+  const actions = openActions(workspace);
+  const specialSig = 'err.[foo]+(bar)?$^*';
+  const suiteId = suiteJournalId(REQ, 1);
+  actions.append({ id: suiteId, kind: 'suite', body: { requirement: REQ, round: 1 } });
+  actions.setState(suiteId, suiteStateFail(specialSig));
+
+  let created = 0;
+  const state = { comments: [], labels: [], defaultChecks: greenChecks(), prFiles: [], squashed: 0 };
+  const outcome = await runRequirementAcceptance({
+    workspace,
+    settings: { ...SETTINGS, limits: { ...SETTINGS.limits, acceptanceRounds: 3 } },
+    forge: makeForge(state, {
+      listOpenIssues: async () => [
+        {
+          number: 777,
+          labels: ['ss:go'],
+          open: true,
+          body: `Requirement: #${REQ}\nFailure-Signature: errXfoo(bar)`,
+        },
+        {
+          number: 888,
+          labels: ['ss:go'],
+          open: true,
+          body: `Requirement: #${REQ}\nFailure-Signature: ${specialSig}`,
+        },
+      ],
+      createIssue: async () => {
+        created += 1;
+        return { number: 999 };
+      },
+    }),
+    scanSecrets: async () => true,
+    requirementIssue: REQ,
+    suiteRunner: { run: async () => ({ exitCode: 1, failures: [] }) },
+  });
+
+  assert.equal(outcome, 'fix-filed');
+  assert.equal(created, 0);
+  assert.equal(openActions(workspace).row(acceptFixJournalId(REQ, specialSig))?.body.issue, 888);
+});
+
+test('mergeGatesPass/closesIssue rejects non-positive-safe-integer issue numbers', (t) => {
+  const workspace = pinWorkspace(t);
+  primePrInbox(workspace);
+  const inbox = openInbox(workspace);
+  const reviewRow = inbox.row(reviewJournalId(HEAD));
+
+  const baseInput = {
+    branch: issueBranchName(ISSUE),
+    pr: {
+      number: 55,
+      headSha: HEAD,
+      headRef: issueBranchName(ISSUE),
+      draft: false,
+      merged: false,
+      body: `Closes #${ISSUE}`,
+    },
+    changedPaths: ['docs/a.md'],
+    checks: greenChecks(),
+    defaultGreen: true,
+    secretsClean: true,
+    reviewRow,
+    implementerId: 'imp-1',
+    fixerId: null,
+    tier: 'auto-silent',
+    requiredChecks: ['ci', E2E],
+  };
+
+  assert.equal(mergeGatesPass({ ...baseInput, issueNumber: ISSUE }), true);
+
+  for (const badIssue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(
+      mergeGatesPass({
+        ...baseInput,
+        issueNumber: badIssue,
+        pr: { ...baseInput.pr, body: `Closes #${badIssue}` },
+      }),
+      false,
+      `expected false for issueNumber=${String(badIssue)}`,
+    );
+  }
+});
+
+test('runRequirementAcceptance/suiteRowsForRequirement ignores non-positive-safe-integer rounds', async (t) => {
+  const workspace = pinWorkspace(t);
+  const actions = openActions(workspace);
+  const badRounds = [0, -2, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', null];
+  for (let i = 0; i < badRounds.length; i += 1) {
+    actions.append({
+      id: `suite:${REQ}:bad-${i}`,
+      kind: 'suite',
+      body: { requirement: REQ, round: badRounds[i] },
+    });
+  }
+
+  const state = { comments: [], labels: [], defaultChecks: greenChecks(), prFiles: [], squashed: 0 };
+  const outcome = await runRequirementAcceptance({
+    workspace,
+    settings: { ...SETTINGS, limits: { ...SETTINGS.limits, acceptanceRounds: 3 } },
+    forge: makeForge(state),
+    scanSecrets: async () => true,
+    requirementIssue: REQ,
+    suiteRunner: { run: async () => ({ exitCode: 0, failures: [] }) },
+  });
+
+  assert.equal(outcome, 'closed');
+  assert.ok(openActions(workspace).row(suiteJournalId(REQ, 1)));
 });

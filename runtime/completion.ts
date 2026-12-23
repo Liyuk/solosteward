@@ -133,7 +133,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -201,9 +201,18 @@ export function openActions(root: string) {
     }
   };
 
+  const cloneRow = (entry: { id: string; kind: string; body: Record<string, unknown> }) => ({
+    id: entry.id,
+    kind: entry.kind,
+    body: { ...entry.body },
+  });
+
   return {
-    rows: () => [...rows.values()],
-    row: (id: string) => rows.get(id),
+    rows: () => [...rows.values()].map(cloneRow),
+    row: (id: string) => {
+      const entry = rows.get(id);
+      return entry ? cloneRow(entry) : undefined;
+    },
     state: (id: string) => states.get(id),
     append(row: { id: string; kind: string; body: Record<string, unknown> }): boolean {
       if (!isPlainObject(row)) {
@@ -219,7 +228,7 @@ export function openActions(root: string) {
         throw new TypeError('body must be a plain object');
       }
       if (rows.has(row.id)) return false;
-      const stored = { id: row.id, kind: row.kind, body: row.body };
+      const stored = { id: row.id, kind: row.kind, body: { ...row.body } };
       appendLine({ type: 'row', ...stored, at: Date.now() });
       rows.set(stored.id, stored);
       return true;
@@ -239,20 +248,30 @@ export function openActions(root: string) {
   };
 }
 
-function globMatches(pattern: string, filePath: string): boolean {
-  if (pattern.endsWith('/**')) {
-    const prefix = pattern.slice(0, -3);
-    return filePath === prefix || filePath.startsWith(`${prefix}/`);
+function normalizeGlobPath(raw: string): string {
+  let value = raw.replace(/\\/g, '/').replace(/\/+/g, '/');
+  while (value.startsWith('./')) {
+    value = value.slice(2);
   }
-  if (pattern === '**/*.test.*') {
-    const base = filePath.split('/').pop() ?? filePath;
+  return value;
+}
+
+function globMatches(pattern: string, filePath: string): boolean {
+  const normalizedPattern = normalizeGlobPath(pattern);
+  const normalizedFile = normalizeGlobPath(filePath);
+  if (normalizedPattern.endsWith('/**')) {
+    const prefix = normalizedPattern.slice(0, -3);
+    return normalizedFile === prefix || normalizedFile.startsWith(`${prefix}/`);
+  }
+  if (normalizedPattern === '**/*.test.*') {
+    const base = normalizedFile.split('/').pop() ?? normalizedFile;
     return base.includes('.test.');
   }
-  if (pattern === '**/*.spec.*') {
-    const base = filePath.split('/').pop() ?? filePath;
+  if (normalizedPattern === '**/*.spec.*') {
+    const base = normalizedFile.split('/').pop() ?? normalizedFile;
     return base.includes('.spec.');
   }
-  return filePath === pattern;
+  return normalizedFile === normalizedPattern;
 }
 
 function testGlobMatches(filePath: string, globs: readonly string[]): boolean {
@@ -280,13 +299,14 @@ export async function completionTier(
 }
 
 function closesIssue(body: string, issueNumber: number): boolean {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) return false;
   return new RegExp(`closes\\s+#${issueNumber}\\b`, 'i').test(body);
 }
 
 export function mergeRequiredCheckNames(settings: Settings): string[] {
-  const names = [...settings.merge.requiredChecks];
+  const names = settings.merge.requiredChecks.filter((name) => name.trim().length > 0);
   const e2e = settings.e2e.checkName;
-  if (!names.includes(e2e)) names.push(e2e);
+  if (e2e.trim().length > 0 && !names.includes(e2e)) names.push(e2e);
   return names;
 }
 
@@ -300,7 +320,9 @@ export function requiredChecksPass(checks: ForgeCheckRun[], required: readonly s
   }
   for (const run of checks) {
     if (required.includes(run.name)) continue;
-    if (run.status === 'completed' && run.conclusion === 'failure') return false;
+    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) {
+      return false;
+    }
   }
   return true;
 }
@@ -588,7 +610,9 @@ export function isCancelledOnlyRed(
   }
   for (const run of checks) {
     if (required.includes(run.name)) continue;
-    if (run.status === 'completed' && run.conclusion === 'failure') return false;
+    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) {
+      return false;
+    }
   }
   return true;
 }
@@ -803,7 +827,11 @@ export function suiteStateFail(signature: string): string {
 export function parseSuiteState(state: string | undefined): { exitCode: number; signature: string | null } | null {
   if (!state) return null;
   if (state === 'pass') return { exitCode: 0, signature: null };
-  if (state.startsWith('fail:')) return { exitCode: 1, signature: state.slice(5) };
+  if (state.startsWith('fail:')) {
+    const signature = state.slice(5);
+    if (signature.trim().length === 0) return null;
+    return { exitCode: 1, signature };
+  }
   return null;
 }
 
@@ -815,7 +843,7 @@ function suiteRowsForRequirement(
     .rows()
     .filter((row) => row.kind === 'suite' && row.body.requirement === requirement)
     .map((row) => ({ round: row.body.round as number, suiteId: row.id }))
-    .filter((row) => typeof row.round === 'number' && !Number.isNaN(row.round))
+    .filter((row) => Number.isSafeInteger(row.round) && row.round > 0)
     .sort((a, b) => a.round - b.round);
 }
 
@@ -861,8 +889,12 @@ async function childrenFullyClosed(forge: CompletionForge, requirement: number):
   return children.length > 0 && children.every((child) => !child.open);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function failureSignatureField(body: string, signature: string): boolean {
-  return new RegExp(`^Failure-Signature:\\s*${signature}\\s*$`, 'mi').test(body);
+  return new RegExp(`^Failure-Signature:\\s*${escapeRegExp(signature)}\\s*$`, 'mi').test(body);
 }
 
 async function findFixIssueNumber(
