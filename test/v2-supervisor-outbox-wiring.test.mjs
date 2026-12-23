@@ -7,7 +7,7 @@ import test from 'node:test';
 
 import { main } from '../runtime/cli.ts';
 import { openOutbox, outboxPath } from '../runtime/outbox.ts';
-import { addProject, dataRoot, emptyState, saveState } from '../runtime/registry.ts';
+import { addProject, dataRoot, emptyState, saveState, supervisorConfigPath } from '../runtime/registry.ts';
 import { supervise } from '../runtime/supervisor.ts';
 import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
 import { createDefaultOutboxSink, loadWebhookAdapters } from '../runtime/supervisor-outbox.ts';
@@ -539,6 +539,250 @@ test('createDefaultOutboxSink().flush() falls back to default for Object.prototy
         ['https://hooks.example.com/default', '__proto__'],
       ],
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadWebhookAdapters trims header keys, drops blank and CR/LF headers, and omits empty headers', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-headers-sanitize-'));
+  const sent = [];
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          clean: {
+            url: 'https://hooks.example.com/clean',
+            headers: {
+              ' x-trimmed ': 'ok-value',
+              '   ': 'blank-key',
+              'x-bad-key\r\n': 'v1',
+              'x-bad\nkey': 'v2',
+              'x-bad-val-lf': 'line1\nline2',
+              'x-bad-val-cr': 'line1\rline2',
+            },
+          },
+          allBad: {
+            url: 'https://hooks.example.com/all-bad',
+            headers: {
+              '   ': 'blank',
+              'x-crlf': 'a\r\nb',
+            },
+          },
+        },
+      }),
+    );
+
+    const adapters = await loadWebhookAdapters(
+      home,
+      {},
+      {
+        fetch: async (url, init) => {
+          sent.push({ url, headers: init.headers });
+          return { ok: true, status: 200 };
+        },
+      },
+    );
+
+    const baseEntry = {
+      id: 'h1',
+      channel: 'clean',
+      kind: 'ask',
+      payload: {},
+      status: 'pending',
+      attempts: 0,
+      createdAt: new Date(0).toISOString(),
+    };
+    await adapters.clean.send(baseEntry);
+    await adapters.allBad.send({ ...baseEntry, id: 'h2', channel: 'allBad' });
+
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].headers['x-trimmed'], 'ok-value');
+    assert.equal(sent[0].headers[' x-trimmed '], undefined);
+    assert.equal(sent[0].headers['   '], undefined);
+    assert.equal(sent[0].headers['x-bad-key\r\n'], undefined);
+    assert.equal(sent[0].headers['x-bad\nkey'], undefined);
+    assert.equal(sent[0].headers['x-bad-val-lf'], undefined);
+    assert.equal(sent[0].headers['x-bad-val-cr'], undefined);
+    assert.equal(sent[1].headers['   '], undefined);
+    assert.equal(sent[1].headers['x-crlf'], undefined);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadWebhookAdapters trims channel names, ignores blank channels, and respects trimmed default', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-channel-trim-'));
+  const sent = [];
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        webhookUrl: 'https://hooks.example.com/fallback-url',
+        channels: {
+          '   ': 'https://hooks.example.com/blank',
+          ' default ': 'https://hooks.example.com/padded-default',
+          ' slack ': 'https://hooks.example.com/padded-slack',
+        },
+      }),
+    );
+
+    const adapters = await loadWebhookAdapters(
+      home,
+      {},
+      {
+        fetch: async (url) => {
+          sent.push(url);
+          return { ok: true, status: 200 };
+        },
+      },
+    );
+
+    assert.equal(Object.hasOwn(adapters, ''), false);
+    assert.equal(Object.hasOwn(adapters, '   '), false);
+    assert.equal(Object.hasOwn(adapters, ' default '), false);
+    assert.equal(Object.hasOwn(adapters, ' slack '), false);
+    assert.ok(adapters.default);
+    assert.ok(adapters.slack);
+
+    const entry = {
+      id: 'c1',
+      channel: 'default',
+      kind: 'ask',
+      payload: {},
+      status: 'pending',
+      attempts: 0,
+      createdAt: new Date(0).toISOString(),
+    };
+    await adapters.default.send(entry);
+    await adapters.slack.send({ ...entry, id: 'c2', channel: 'slack' });
+
+    assert.deepEqual(sent, [
+      'https://hooks.example.com/padded-default',
+      'https://hooks.example.com/padded-slack',
+    ]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadWebhookAdapters and createDefaultOutboxSink ignore blank supervisor overrides and invalid timeoutMs', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-sup-timeout-'));
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          default: 'https://hooks.example.com/default',
+        },
+      }),
+    );
+    const opsConfigPath = supervisorConfigPath(home, 'ops');
+    mkdirSync(join(opsConfigPath, '..'), { recursive: true });
+    writeFileSync(
+      opsConfigPath,
+      JSON.stringify({
+        channels: {
+          ops: 'https://hooks.example.com/ops',
+        },
+      }),
+    );
+
+    const signals = [];
+    for (const badTimeout of [0, -50, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const adapters = await loadWebhookAdapters(
+        home,
+        {},
+        {
+          supervisor: '   ',
+          timeoutMs: badTimeout,
+          fetch: async (_url, init) => {
+            signals.push(init.signal);
+            return { ok: true, status: 200 };
+          },
+        },
+      );
+      assert.ok(adapters.default);
+      assert.equal(adapters.ops, undefined);
+      await adapters.default.send({
+        id: `t-${String(badTimeout)}`,
+        channel: 'default',
+        kind: 'ask',
+        payload: {},
+        status: 'pending',
+        attempts: 0,
+        createdAt: new Date(0).toISOString(),
+      });
+    }
+    assert.equal(signals.length, 5);
+    for (const sig of signals) {
+      assert.ok(sig instanceof AbortSignal);
+    }
+
+    // Padded supervisor override trims and loads ops config
+    const opsAdapters = await loadWebhookAdapters(home, {}, { supervisor: ' ops ' });
+    assert.ok(opsAdapters.ops);
+
+    // Blank supervisor on createDefaultOutboxSink uses the default outbox path
+    const sink = createDefaultOutboxSink(home, {
+      supervisor: '   ',
+      timeoutMs: -1,
+      now: () => 1_700_000_000_000,
+      fetch: async () => ({ ok: true, status: 200 }),
+    });
+    sink.enqueue({ id: 'n-blank-sup', channel: 'default', kind: 'ask', payload: { issue: 7 } });
+    const defaultOutbox = openOutbox(outboxPath(home));
+    assert.equal(defaultOutbox.get('n-blank-sup')?.status, 'pending');
+    const res = await sink.flush();
+    assert.deepEqual(res.delivered, ['n-blank-sup']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('onNote messages for invalid webhook labels and delivery failures are sanitized to one line', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-oneline-notes-'));
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          'bad\nchan\r\nname': 'not-a-valid-url',
+          default: 'https://hooks.example.com/default',
+        },
+      }),
+    );
+
+    const notes = [];
+    const sink = createDefaultOutboxSink(home, {
+      now: () => 1_700_000_000_000,
+      fetch: async () => {
+        throw new Error('line1\nline2\r\nline3');
+      },
+      onNote: (line) => {
+        notes.push(line);
+      },
+    });
+    sink.enqueue({
+      id: 'id-1\nline2',
+      channel: 'ch-1\r\nline2',
+      kind: 'block',
+      payload: { issue: 99 },
+    });
+
+    const res = await sink.flush();
+    assert.deepEqual(res.retried, ['id-1\nline2']);
+    assert.ok(notes.length >= 2);
+    for (const note of notes) {
+      assert.doesNotMatch(note, /[\r\n]/);
+    }
+    assert.ok(notes.some((n) => n.includes('channel bad chan name')));
+    assert.ok(notes.some((n) => n.includes('id-1 line2 -> ch-1 line2') && n.includes('line1 line2 line3')));
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
