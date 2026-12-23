@@ -368,3 +368,163 @@ test('openInterventions.append rejects non-object entries and invalid calendar t
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('toRecord rejects whitespace-only key/reason, #0/leading-zero refs, and invalid/sensitive followUp', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-strict-torecord-'));
+  try {
+    const ledger = openInterventions(stateDir, { stateDir });
+    const base = {
+      at: '2026-12-11T23:00:00.000Z',
+      category: 'decision',
+      ref: '#1',
+      reason: 'valid reason',
+      internalized: 'no',
+      source: 'owner',
+    };
+
+    for (const badKey of ['', '   ', '\t']) {
+      assert.throws(
+        () => ledger.append(base, { key: badKey }),
+        { name: 'TypeError', message: /key must be a non-empty string/ },
+      );
+    }
+
+    for (const badReason of ['', '   ', '\t']) {
+      assert.throws(
+        () => ledger.append({ ...base, reason: badReason }, { key: 'k-reason' }),
+        { name: 'TypeError', message: /reason must be one line of text/ },
+      );
+    }
+
+    for (const badRef of ['#0', '#00', '#01', '#042']) {
+      assert.throws(
+        () => ledger.append({ ...base, ref: badRef }, { key: `k-ref-${badRef}` }),
+        { name: 'TypeError', message: /ref must be/ },
+      );
+    }
+
+    for (const badFollowUp of [42, '', '   ', '\t', 'line1\nline2', 'a\rb']) {
+      assert.throws(
+        () => ledger.append({ ...base, followUp: badFollowUp }, { key: 'k-fu-line' }),
+        { name: 'TypeError', message: /followUp must be one line of text/ },
+      );
+    }
+
+    for (const sensitiveFollowUp of [
+      'check /Users/alice/notes',
+      'hit 10.0.0.1 for details',
+      'pass token=abc123',
+      'use sk-secretvalue',
+    ]) {
+      assert.throws(
+        () => ledger.append({ ...base, followUp: sensitiveFollowUp }, { key: 'k-fu-sens' }),
+        { name: 'TypeError', message: /followUp contains a path, address, or credential-like token/ },
+      );
+    }
+
+    const ok = ledger.append({ ...base, ref: '#42', followUp: 'check next week' }, { key: 'k-ok' });
+    assert.equal(ok.added, true);
+    const { entries, skipped } = ledger.entries();
+    assert.deepEqual(skipped, []);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].followUp, 'check next week');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('isValidRecord skips whitespace-only id/reason/followUp, #0/leading-zero refs, and multiline followUp', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-strict-validate-'));
+  try {
+    const file = join(stateDir, 'interventions.jsonl');
+    const base = {
+      v: 1,
+      id: 'iv:valid',
+      at: '2026-12-11T23:00:00.000Z',
+      category: 'decision',
+      ref: '#1',
+      reason: 'valid entry',
+      internalized: 'no',
+      source: 'owner',
+    };
+    const invalidRows = [
+      { ...base, id: '   ' },
+      { ...base, id: '\t' },
+      { ...base, reason: '' },
+      { ...base, reason: '   ' },
+      { ...base, reason: '\t' },
+      { ...base, ref: '#0' },
+      { ...base, ref: '#01' },
+      { ...base, ref: '#007' },
+      { ...base, followUp: '' },
+      { ...base, followUp: '   ' },
+      { ...base, followUp: 'line1\nline2' },
+      { ...base, followUp: 'a\tb' },
+    ];
+    writeFileSync(file, [JSON.stringify(base), ...invalidRows.map((r) => JSON.stringify(r)), ''].join('\n'));
+
+    const { entries, skipped } = openInterventions(stateDir, { stateDir }).entries();
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].id, 'iv:valid');
+    assert.deepEqual(skipped, invalidRows.map((_, i) => i + 2));
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('recordIntervention falls back on blank/invalid at and blank key, and sanitizes or drops followUp', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-fallbacks-'));
+  try {
+    const r1 = recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#11',
+      reason: 'bad timestamp fallback',
+      source: 'self',
+      kind: 'pause',
+      at: '2026-02-30T00:00:00Z',
+      key: '   ',
+      followUp: 'line1\nline2 /Users/alice/secret token=abc',
+    });
+    assert.ok(r1 && r1.added);
+
+    const r2 = recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#12',
+      reason: 'blank timestamp and followUp',
+      source: 'owner',
+      at: '   ',
+      key: '',
+      followUp: '  \n\t  ',
+    });
+    assert.ok(r2 && r2.added);
+
+    const r3 = recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#13',
+      reason: 'invalid format at',
+      source: 'external',
+      at: 'not-a-timestamp',
+      key: '\t',
+      followUp: 'ok follow-up',
+    });
+    assert.ok(r3 && r3.added);
+
+    const { entries, skipped } = openInterventions(stateDir, { stateDir }).entries();
+    assert.deepEqual(skipped, []);
+    assert.equal(entries.length, 3);
+
+    for (const e of entries) {
+      assert.match(e.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/);
+      assert.notEqual(e.at, '2026-02-30T00:00:00Z');
+    }
+
+    assert.equal(entries[0].followUp, 'line1 line2 [path] [redacted]');
+    assert.equal('followUp' in entries[1], false);
+    assert.equal(entries[2].followUp, 'ok follow-up');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
