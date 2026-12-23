@@ -142,6 +142,28 @@ test('roundtable inbox CLI validates subcommands and arguments', async (t) => {
     assert.equal(code, 2);
     assert.match(io.err, /--issue must be a non-negative integer/);
   }
+
+  {
+    const io = captureStreams();
+    const code = await main(['inbox', 'send', '--text', 'hi', '--issue', '9007199254740992'], {
+      home,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2);
+    assert.match(io.err, /--issue must be a non-negative integer/);
+  }
+
+  for (const badPort of ['', '   ', '0x10', '1e2', '-1', '65536']) {
+    const io = captureStreams();
+    const code = await main(['inbox', 'serve', `--port=${badPort}`], {
+      home,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2, `expected exit 2 for --port "${badPort}"`);
+    assert.match(io.err, /invalid --port/);
+  }
 });
 
 test('roundtable inbox send and list deduplicate externalId and filter --pending', async (t) => {
