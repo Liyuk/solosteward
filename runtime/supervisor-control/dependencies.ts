@@ -1,11 +1,12 @@
 const DEPENDENCY_LINE_RE = /^\s*(?:(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)?(?:\*\*|__|\*|_)?(?:depends on:?|blocked by:?)(?:\*\*|__|\*|_)?\s+(.+)$/i;
 const PREREQUISITE_LINE_RE = /^\s*(?:(?:[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)(?:\*\*|__|\*|_)?(?:depends on|blocked by|prerequisite(?:s)?|requires?)\b|\b(?:depends on|blocked by|prerequisite(?:s)?|requires?)\b|^\s*(?:[-+*]|\d+[.)])\s+\[[ xX]\]\s+/i;
 const OPERATOR_EXAM_RE = /\b(?:operator[- ]run|exam)\b/i;
-const PASS_NEGATION_RE = /\b(?:not|no|never|un)\s*pass(?:ed)?\b|\bunpassed\b|\bfail(?:ed)?\b/i;
+const PASS_NEGATION_RE = /\b(?:not(?:\s+yet)?|no|never|un|hasn't|haven't|didn't|did\s+not|cannot|can't|won't|will\s+not)\s*pass(?:ed)?\b|\bunpassed\b|\bfail(?:ed)?\b/i;
 const CHECKED_TASK_RE = /^\s*(?:[-+*]|\d+[.)])\s+\[[xX]\]\s+/;
 
 /** Extract the Dependencies section (or inline Dependencies line) from an issue body. */
 export function extractDependenciesSection(body = ''): string {
+  if (typeof body !== 'string') return '';
   const headingMatch = /^#{1,6}\s+Dependencies\b[^\r\n]*\r?\n([\s\S]*?)(?=^#{1,6}\s+|(?![\s\S]))/im.exec(body);
   if (headingMatch?.[1]?.trim()) return headingMatch[1].trim();
   const inlineMatch = /^[ \t]*(?:\*\*|__)?Dependencies(?:\*\*|__)?\s*:\s*(.+)$/im.exec(body);
@@ -15,11 +16,12 @@ export function extractDependenciesSection(body = ''): string {
 
 /** Parse local `#N` dependency issue numbers from `Depends on` / `Blocked by` lines and the Dependencies section. */
 export function parseDependencyIssues(body = '', selfIssue?: number): number[] {
+  if (typeof body !== 'string') return [];
   const found = new Set<number>();
   const collectRefs = (text: string) => {
     for (const match of text.matchAll(/(?<![\w./-])#(\d+)/g)) {
       const num = Number(match[1]);
-      if (num > 0 && num !== selfIssue) found.add(num);
+      if (Number.isSafeInteger(num) && num > 0 && num !== selfIssue) found.add(num);
     }
   };
   for (const line of body.split(/\r?\n/)) {
@@ -45,6 +47,7 @@ function lineRecordsPass(line: string, requireOperatorExamWord: boolean): boolea
 
 /** Return operator-run or exam prerequisite lines from the body that have no pass recorded on the line itself. */
 export function parseUnpassedOperatorOrExamPrerequisites(body = ''): string[] {
+  if (typeof body !== 'string') return [];
   const candidates = new Set<string>();
   const section = extractDependenciesSection(body);
   for (const line of section.split(/\r?\n/)) {
@@ -60,9 +63,11 @@ export function parseUnpassedOperatorOrExamPrerequisites(body = ''): string[] {
   return [...candidates].filter((line) => !lineRecordsPass(line, false));
 }
 
-export function commentsRecordOperatorExamPass(comments: Array<{ body: string }>): boolean {
+export function commentsRecordOperatorExamPass(comments: Array<{ body?: unknown }> | null | undefined): boolean {
+  if (!Array.isArray(comments)) return false;
   for (const comment of comments) {
-    for (const line of (comment.body ?? '').split(/\r?\n/)) {
+    if (!comment || typeof comment !== 'object' || typeof comment.body !== 'string') continue;
+    for (const line of comment.body.split(/\r?\n/)) {
       if (lineRecordsPass(line, true)) return true;
     }
   }
