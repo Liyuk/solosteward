@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { IN_REPO_DIR } from '../../runtime/project-paths.ts';
@@ -275,5 +275,97 @@ test('uninstallSkill removes nested empty directories even when manifest.dirs is
     assert.equal(existsSync(join(skillRoot, 'a')), false);
     assert.equal(existsSync(join(skillRoot, '.claude')), false);
     assert.equal(existsSync(skillRoot), true);
+  });
+});
+
+test('readManifest, installSkill, and uninstallSkill throw TypeError for invalid skillRoot', async () => {
+  const invalidValues = [undefined, null, 0, 42, {}, [], '', '   ', '\t\n'];
+  await withTempRoot(async (base) => {
+    const cwdBefore = process.cwd();
+    process.chdir(base);
+    try {
+      for (const bad of invalidValues) {
+        await assert.rejects(() => readManifest(bad), TypeError, `readManifest should reject ${String(bad)}`);
+        await assert.rejects(() => installSkill({ skillRoot: bad }), TypeError, `installSkill should reject ${String(bad)}`);
+        await assert.rejects(() => uninstallSkill({ skillRoot: bad }), TypeError, `uninstallSkill should reject ${String(bad)}`);
+      }
+      assert.deepEqual(await readdir(base), []);
+    } finally {
+      process.chdir(cwdBefore);
+    }
+  });
+});
+
+test('uninstallSkill unlinks dangling symlinks, skips absent files, and removes empty parent dirs', async () => {
+  await withTempRoot(async (skillRoot) => {
+    const dir = join(skillRoot, 'links');
+    await mkdir(dir, { recursive: true });
+    const dangling = join(dir, 'dangling-link');
+    await symlink(join(skillRoot, 'does-not-exist'), dangling);
+    const absent = join(dir, 'already-gone.txt');
+    await writeManifest(skillRoot, {
+      version: 1,
+      files: ['links/dangling-link', 'links/already-gone.txt', MANIFEST_REL],
+      dirs: ['links', '.claude', '.claude/skills', '.claude/skills/roundtable-work'],
+    });
+
+    const res = await uninstallSkill({ skillRoot });
+    assert.deepEqual(res.removed, [resolve(dangling), resolve(skillRoot, MANIFEST_REL)]);
+    await assert.rejects(() => lstat(dangling), { code: 'ENOENT' });
+    await assert.rejects(() => lstat(absent), { code: 'ENOENT' });
+    assert.equal(existsSync(dir), false);
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+    assert.equal(existsSync(skillRoot), true);
+  });
+});
+
+test('installSkill writes manifest atomically without leaving stray temp files', async () => {
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const shippedThin = join(base, 'shipped-thin');
+    const shippedAgents = join(base, 'shipped-agents');
+    await mkdir(shippedThin, { recursive: true });
+    await mkdir(shippedAgents, { recursive: true });
+    await writeFile(join(shippedThin, 'SKILL.md'), 'skill\n');
+
+    await installSkill({
+      skillRoot,
+      shipped: { thinDir: shippedThin, agentsDir: shippedAgents },
+    });
+
+    const manifestDir = dirname(join(skillRoot, MANIFEST_REL));
+    const entries = await readdir(manifestDir);
+    assert.deepEqual(
+      entries.filter((name) => name.includes('.tmp-')),
+      [],
+    );
+  });
+});
+
+test('installSkill overwrites existing manifest atomically without leaving stray temp files', async () => {
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const shippedThin = join(base, 'shipped-thin');
+    const shippedAgents = join(base, 'shipped-agents');
+    const manifestPath = join(skillRoot, MANIFEST_REL);
+    await mkdir(shippedThin, { recursive: true });
+    await mkdir(shippedAgents, { recursive: true });
+    await writeFile(join(shippedThin, 'SKILL.md'), 'skill\n');
+    await installSkill({
+      skillRoot,
+      shipped: { thinDir: shippedThin, agentsDir: shippedAgents },
+    });
+    const manifestDir = dirname(manifestPath);
+    await writeFile(join(shippedThin, 'SKILL.md'), 'skill-v2\n');
+    await installSkill({
+      skillRoot,
+      shipped: { thinDir: shippedThin, agentsDir: shippedAgents },
+    });
+    const entries = await readdir(manifestDir);
+    assert.deepEqual(
+      entries.filter((name) => name.includes('.tmp-')),
+      [],
+    );
+    assert.equal(await readFile(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md'), 'utf8'), 'skill-v2\n');
   });
 });
