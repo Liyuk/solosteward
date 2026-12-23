@@ -96,12 +96,22 @@ export async function installSkill({
   withAgents?: boolean;
   shipped?: { thinDir: string; agentsDir: string; solostewardDir?: string };
 }): Promise<{ written: string[]; removed: string[] }> {
+  const root = resolve(skillRoot);
   const prev = (await readManifest(skillRoot)) ?? { version: 1, files: [], dirs: [] };
   const written: string[] = [];
   const created: string[] = [];
+  const ensureDir = async (dir: string): Promise<void> => {
+    const resolvedDir = resolve(dir);
+    for (const missing of missingDirs(resolvedDir, (p) => p === root || existsSync(p))) {
+      const relPath = relative(root, missing);
+      if (relPath && relPath !== '.' && relPath !== '..' && !relPath.startsWith(`..${sep}`) && !isAbsolute(relPath)) {
+        created.push(missing);
+      }
+    }
+    await mkdir(resolvedDir, { recursive: true });
+  };
   const put = async (src: string, dst: string): Promise<void> => {
-    created.push(...missingDirs(dirname(dst)));
-    await mkdir(dirname(dst), { recursive: true });
+    await ensureDir(dirname(dst));
     await copyFile(src, dst);
     written.push(dst);
   };
@@ -124,14 +134,16 @@ export async function installSkill({
       await put(join(shipped.agentsDir, file), join(skillRoot, '.claude/agents', file));
     }
   }
-  const rel = (path: string): string => relative(skillRoot, path);
+  const manifestPath = join(skillRoot, MANIFEST_REL);
+  await ensureDir(dirname(manifestPath));
+  const rel = (path: string): string => relative(root, resolve(path));
   const manifest: SkillManifest = {
     version: 1,
     files: unique([...prev.files, ...written.map(rel), MANIFEST_REL]),
     dirs: unique([...prev.dirs, ...created.map(rel)]),
   };
-  await writeFile(join(skillRoot, MANIFEST_REL), `${JSON.stringify(manifest, null, 2)}\n`);
-  return { written: [...written, join(skillRoot, MANIFEST_REL)], removed: [] };
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  return { written: [...written, manifestPath], removed: [] };
 }
 
 /** Removes exactly the files the install manifest lists, then the empty directories the install created. */
@@ -140,14 +152,16 @@ export async function uninstallSkill({ skillRoot }: { skillRoot: string }): Prom
   if (!manifest) throw new Error(`no solosteward skill install manifest in ${skillRoot}`);
   const root = resolve(skillRoot);
   const files = manifest.files.map((file) => resolveConfinedPath(root, file));
-  const dirs = manifest.dirs.map((dir) => resolveConfinedPath(root, dir));
+  const dirs = unique(manifest.dirs.map((dir) => resolveConfinedPath(root, dir))).sort(
+    (a, b) => b.split(sep).length - a.split(sep).length,
+  );
   const removed: string[] = [];
   for (const path of files) {
     if (!existsSync(path)) continue;
     await rm(path);
     removed.push(path);
   }
-  for (const dir of [...dirs].reverse()) {
+  for (const dir of dirs) {
     await rmdir(dir).catch((err: unknown) => {
       if (!['ENOTEMPTY', 'ENOENT'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
     });
