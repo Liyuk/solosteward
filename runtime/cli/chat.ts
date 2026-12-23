@@ -22,7 +22,24 @@ export async function readSupervisorConfigRow(path: string): Promise<Record<stri
 }
 
 export function stringField(row: Record<string, unknown> | null, key: string): string {
-  return row && typeof row[key] === 'string' ? (row[key] as string).trim() : '';
+  return row && Object.hasOwn(row, key) && typeof row[key] === 'string'
+    ? (row[key] as string).trim()
+    : '';
+}
+
+function normalizeOptionalFlag(
+  raw: string | undefined,
+  flag: string,
+  cmd: string,
+  stderr: NodeJS.WriteStream,
+): { ok: true; value: string | undefined } | { ok: false; code: number } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    stderr.write(`solosteward ${cmd}: ${flag} must not be empty\n`);
+    return { ok: false, code: 2 };
+  }
+  return { ok: true, value: trimmed };
 }
 
 function pickSupervisorRole(config: ProjectConfig | undefined, globalConfig?: GlobalConfig) {
@@ -66,6 +83,10 @@ export type SupervisorChatOptions = {
 };
 
 export async function createSupervisorChatContext(opts: SupervisorChatOptions, supervisor?: string) {
+  const workspaceFlag = opts.workspaceFlag === undefined ? undefined : opts.workspaceFlag.trim();
+  if (opts.workspaceFlag !== undefined && !workspaceFlag) {
+    throw new Error('--workspace must not be empty');
+  }
   const { createSupervisorSessionRunner } = await import('../supervisor-session.ts');
   const {
     DEFAULT_SUPERVISOR,
@@ -87,8 +108,8 @@ export async function createSupervisorChatContext(opts: SupervisorChatOptions, s
     isNamed ? readSupervisorConfigRow(supervisorConfigPath(opts.home, supervisor)) : Promise.resolve(null),
   ]);
   const configWorktree = (isNamed ? stringField(namedConfigRow, 'worktree') : '') || stringField(baseConfigRow, 'worktree');
-  const worktree = opts.workspaceFlag
-    ? await resolveWorkspace(opts.cwd, opts.workspaceFlag)
+  const worktree = workspaceFlag
+    ? await resolveWorkspace(opts.cwd, workspaceFlag)
     : (ownedProjects[0]?.checkout || configWorktree || registry.projects[0]?.checkout || opts.cwd);
 
   let projectConfig;
@@ -130,7 +151,7 @@ export async function runSupervisorChat(cmd: string, opts: SupervisorChatOptions
   if (opts.supervisor !== undefined) {
     const { assertSafeSupervisorName, hasSupervisor } = await import('../registry.ts');
     try {
-      explicitSupervisor = assertSafeSupervisorName(opts.supervisor);
+      explicitSupervisor = assertSafeSupervisorName(opts.supervisor.trim());
     } catch (err) {
       opts.stderr.write(`solosteward ${cmd}: ${err instanceof Error ? err.message : String(err)}\n`);
       return 2;
@@ -201,7 +222,7 @@ export async function runSupervisorChat(cmd: string, opts: SupervisorChatOptions
   const { runSupervisorChat: talk } = await import('../supervisor-control.ts');
   const { formatRegistryStatus, runRegisteredCycles } = await import('../supervisor.ts');
   const outbox = opts.outbox ?? createDefaultOutboxSink(opts.home, {
-    supervisor: opts.supervisor,
+    supervisor: explicitSupervisor,
     env: opts.env,
     fetch: opts.fetch,
   });
@@ -238,6 +259,16 @@ export async function handleChat(ctx: CliContext): Promise<number> {
   const { cmd, parsed, workspaceFlag, home, cwd, env, stdin, stdout, stderr, isTTY, spawnFn, deps } = ctx;
   const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
   if (!supFlag.ok) return supFlag.code;
+  const wsFlag = normalizeOptionalFlag(workspaceFlag, '--workspace', cmd, stderr);
+  if (!wsFlag.ok) return wsFlag.code;
+  const harnessFlag = normalizeOptionalFlag(parsed.values.harness, '--harness', cmd, stderr);
+  if (!harnessFlag.ok) return harnessFlag.code;
+  const modelFlag = normalizeOptionalFlag(parsed.values.model, '--model', cmd, stderr);
+  if (!modelFlag.ok) return modelFlag.code;
+  const effortFlag = normalizeOptionalFlag(parsed.values.effort, '--effort', cmd, stderr);
+  if (!effortFlag.ok) return effortFlag.code;
+  const messageFlag = normalizeOptionalFlag(parsed.values.message, '--message', cmd, stderr);
+  if (!messageFlag.ok) return messageFlag.code;
   return runSupervisorChat(cmd, {
     home,
     cwd,
@@ -248,12 +279,12 @@ export async function handleChat(ctx: CliContext): Promise<number> {
     isTTY,
     spawnFn,
     supervisor: supFlag.supervisor,
-    workspaceFlag,
+    workspaceFlag: wsFlag.value,
     status: parsed.values.status === true,
-    prompt: (parsed.values.message ?? parsed.positionals.slice(1).join(' ')).trim(),
-    harness: parsed.values.harness,
-    model: parsed.values.model,
-    effort: parsed.values.effort,
+    prompt: messageFlag.value ?? parsed.positionals.slice(1).join(' ').trim(),
+    harness: harnessFlag.value,
+    model: modelFlag.value,
+    effort: effortFlag.value,
     reset: parsed.values.reset,
     stop: parsed.values.stop,
     history: parsed.values.history,

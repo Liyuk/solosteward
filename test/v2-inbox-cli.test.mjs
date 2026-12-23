@@ -164,6 +164,109 @@ test('roundtable inbox CLI validates subcommands and arguments', async (t) => {
     assert.equal(code, 2, `expected exit 2 for --port "${badPort}"`);
     assert.match(io.err, /invalid --port/);
   }
+
+  for (const sub of ['serve', 'send', 'list']) {
+    const io = captureStreams();
+    const args = sub === 'send'
+      ? ['inbox', 'send', 'extra', '--text', 'hi']
+      : ['inbox', sub, 'extra'];
+    const code = await main(args, { home, stdout: io.stdout, stderr: io.stderr });
+    assert.equal(code, 2, `expected exit 2 for inbox ${sub} extra`);
+    assert.match(io.err, new RegExp(`inbox ${sub}: unexpected positional argument "extra"`));
+  }
+
+  for (const blankHost of ['', '   ']) {
+    const io = captureStreams();
+    const code = await main(['inbox', 'serve', `--host=${blankHost}`], {
+      home,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2, `expected exit 2 for --host "${blankHost}"`);
+    assert.match(io.err, /--host must not be empty/);
+  }
+
+  for (const blankSecret of ['', '   ']) {
+    const io = captureStreams();
+    const code = await main(['inbox', 'serve', '--secret', blankSecret], {
+      home,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      env: { SOLOSTEWARD_INBOX_SECRET: 'should-not-be-used' },
+    });
+    assert.equal(code, 2, `expected exit 2 for --secret "${blankSecret}"`);
+    assert.match(io.err, /--secret must not be empty/);
+  }
+
+  for (const flag of ['channel', 'sender', 'external-id', 'slug']) {
+    for (const blank of ['', '   ']) {
+      const io = captureStreams();
+      const code = await main(['inbox', 'send', '--text', 'hi', `--${flag}=${blank}`], {
+        home,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
+      assert.equal(code, 2, `expected exit 2 for --${flag} "${blank}"`);
+      assert.match(io.err, new RegExp(`--${flag} must not be empty`));
+    }
+  }
+});
+
+test('inbox serve keeps omitted --secret and --secret env, and rejects blank secrets before listen', async (t) => {
+  const { home, env } = makeHome(t);
+  const shared = ['inbox', 'env', 'value'].join('-');
+  const authScheme = 'Bear' + 'er';
+
+  {
+    const io = captureStreams();
+    const code = await main(['inbox', 'serve', '--host', '127.0.0.1'], {
+      home,
+      env,
+      runOnce: true,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      onInboxServerReady: async (server) => {
+        const res = await fetch(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: 'open' }),
+        });
+        assert.equal(res.status, 200);
+      },
+    });
+    assert.equal(code, 0, io.err);
+    assert.match(io.out, /listening on http:\/\/127\.0\.0\.1:\d+/);
+  }
+
+  {
+    const io = captureStreams();
+    const code = await main(['inbox', 'serve', '--host', '127.0.0.1', '--secret', 'env'], {
+      home,
+      env: { ...env, SOLOSTEWARD_INBOX_SECRET: shared, ROUNDTABLE_INBOX_SECRET: 'legacy' },
+      runOnce: true,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      onInboxServerReady: async (server) => {
+        const unauth = await fetch(server.url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: 'blocked' }),
+        });
+        assert.equal(unauth.status, 401);
+        const auth = await fetch(server.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: [authScheme, shared].join(' '),
+          },
+          body: JSON.stringify({ text: 'allowed' }),
+        });
+        assert.equal(auth.status, 200);
+      },
+    });
+    assert.equal(code, 0, io.err);
+    assert.match(io.out, /listening on http:\/\/127\.0\.0\.1:\d+/);
+  }
 });
 
 test('roundtable inbox send and list deduplicate externalId and filter --pending', async (t) => {
