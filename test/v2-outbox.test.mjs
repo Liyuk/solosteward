@@ -810,3 +810,45 @@ test('invalid maxAttempts falls back safely instead of retrying forever or dead-
   const r2 = await outbox.flush({ slack: failing }, { now, baseBackoffMs: 10 });
   assert.deepEqual(r2.deadLettered, ['frac-1']);
 });
+
+test('createWebhookAdapter does not duplicate content-type header when opts.headers provides Content-Type in another case', async () => {
+  const entry = {
+    id: 'wh-ct',
+    channel: 'slack',
+    kind: 'notify',
+    payload: { ok: true },
+    status: 'pending',
+    attempts: 0,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  for (const headerName of ['Content-Type', 'CONTENT-TYPE', 'content-type']) {
+    let seenHeaders;
+    const adapter = createWebhookAdapter('https://example.test/hook', {
+      headers: { [headerName]: 'application/json; charset=utf-8', 'X-Trace': '1' },
+      fetch: async (_url, init) => {
+        seenHeaders = init.headers;
+        return { ok: true, status: 200 };
+      },
+    });
+    const res = await adapter.send(entry);
+    assert.deepEqual(res, { ok: true });
+    const ctKeys = Object.keys(seenHeaders).filter((k) => k.toLowerCase() === 'content-type');
+    assert.deepEqual(ctKeys, [headerName]);
+    assert.equal(seenHeaders[headerName], 'application/json; charset=utf-8');
+    assert.equal(seenHeaders['X-Trace'], '1');
+  }
+
+  // Without a custom content-type header, the default lowercase header is added.
+  let defaultHeaders;
+  const defaultAdapter = createWebhookAdapter('https://example.test/hook', {
+    headers: { 'X-Trace': '2' },
+    fetch: async (_url, init) => {
+      defaultHeaders = init.headers;
+      return { ok: true, status: 200 };
+    },
+  });
+  await defaultAdapter.send(entry);
+  assert.equal(defaultHeaders['content-type'], 'application/json');
+  assert.equal(defaultHeaders['X-Trace'], '2');
+});
