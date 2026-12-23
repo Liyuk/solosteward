@@ -21,7 +21,7 @@ const DEFAULT_CLIP_MAX = 2000;
 const DEFAULT_ONE_LINE_MAX = 240;
 
 export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
-  if (Number.isNaN(max) || max <= 0) return '';
+  if (typeof max !== 'number' || Number.isNaN(max) || max <= 0) return '';
   const clean = redactSecrets(text).replace(/\r/g, '').trim();
   if (max === Number.POSITIVE_INFINITY) return clean;
   const limit = Math.floor(max);
@@ -49,7 +49,7 @@ export function diffHasSecret(diff: string): boolean {
 }
 
 function normalizeSensitivePath(p: string): string {
-  const withSlashes = p.replace(/\\/g, '/');
+  const withSlashes = p.trim().replace(/\\/g, '/');
   if (!withSlashes) return '';
   return pathPosix.normalize(`/${withSlashes}`).replace(/^\/+/, '').replace(/\/+$/, '');
 }
