@@ -10,7 +10,14 @@ import { clipRedacted } from '../../runtime/redact.ts';
 import { defaultProjectConfig, writeProjectConfig } from '../../runtime/project-config.ts';
 import { addProject, emptyState, loadSupervisorSession, saveState } from '../../runtime/registry.ts';
 import { openSupervisorInbox } from '../../runtime/supervisor-inbox.ts';
-import { atomicWriteFile } from '../../runtime/supervisor-control/memory.ts';
+import {
+  appendSupervisorMemoryFeedback,
+  atomicWriteFile,
+  formatChatHistory,
+  readSupervisorMemoryFeedback,
+  readTranscript,
+  supervisorMemoryFeedbackPath,
+} from '../../runtime/supervisor-control/memory.ts';
 import {
   MEMORY_MAX_CHARS,
   MEMORY_WARN_CHARS,
@@ -627,6 +634,139 @@ test('compactSupervisorMemory persists across reloads and deliverSupervisorWake 
     });
     assert.match(harness2.calls[0].prompt, /- \[2026-12-10\] #101 \[closed\] Fix login redirect/);
     assert.equal(await readSupervisorMemory(home), persisted);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('appendSupervisorMemory, replaceSupervisorMemory, and compactSupervisorMemoryContent fall back from invalid timestamps', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-bad-ts-'));
+  try {
+    const invalidTimes = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e16];
+    for (const [idx, badNow] of invalidTimes.entries()) {
+      await appendSupervisorMemory(home, `Appended note ${idx}`, badNow);
+    }
+    const appended = await readSupervisorMemory(home);
+    assert.doesNotMatch(appended, /NaN-NaN-NaN/);
+    assert.match(appended, /^- \[\d{4}-\d{2}-\d{2}\] Appended note 0$/m);
+    assert.match(appended, /^- \[\d{4}-\d{2}-\d{2}\] Appended note 3$/m);
+
+    for (const [idx, badNow] of invalidTimes.entries()) {
+      const res = await replaceSupervisorMemory(home, [`Replaced note ${idx}`], () => badNow);
+      assert.deepEqual(res, { ok: true });
+      const stored = await readSupervisorMemory(home);
+      assert.doesNotMatch(stored, /NaN-NaN-NaN/);
+      assert.match(stored, new RegExp(`^- \\[\\d{4}-\\d{2}-\\d{2}\\] Replaced note ${idx}$`, 'm'));
+    }
+
+    for (const badNow of invalidTimes) {
+      const compacted = compactSupervisorMemoryContent(
+        '# Supervisor Memory\n\n- #101 merged.',
+        { closedIssues: new Set([101]), closedIssueTitles: { 101: 'Fix bug' } },
+        () => badNow,
+      );
+      assert.equal(compacted.changed, true);
+      assert.doesNotMatch(compacted.content, /NaN-NaN-NaN/);
+      assert.match(compacted.content, /^- \[\d{4}-\d{2}-\d{2}\] #101 \[closed\] Fix bug$/m);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('compactSupervisorMemoryContent rejects #0 and unsafe integer issue refs in extractIssueRefs and alreadyCompacted', () => {
+  const input = [
+    '# Supervisor Memory',
+    '',
+    '- [2026-12-08] #0 [closed] zero entry one',
+    '- [2026-12-09] #0 [closed] zero entry two',
+    '- [2026-12-08] #99999999999999999999 [closed] huge entry one',
+    '- [2026-12-09] #99999999999999999998 [closed] huge entry two',
+    '- [2026-12-10] #0 fake zero note',
+    '- [2026-12-10] #99999999999999999999 huge note',
+  ].join('\n');
+
+  const res = compactSupervisorMemoryContent(
+    input,
+    { allProjectsListed: true, openIssues: new Set(), closedIssues: new Set([0]) },
+    Date.UTC(2026, 11, 11),
+  );
+  assert.equal(res.changed, false);
+  assert.equal(res.compactedCount, 0);
+  assert.equal(res.content, input);
+});
+
+test('compactSupervisorMemoryContent uses Object.hasOwn when looking up closedIssueTitles on plain objects', () => {
+  const proto = { 101: 'Inherited proto title' };
+  const titles = Object.create(proto);
+  titles[102] = 'Own title';
+
+  const input = [
+    '# Supervisor Memory',
+    '',
+    '- [2026-12-10] #101 fixed login timeout.',
+    '- [2026-12-10] #102 fixed logout redirect.',
+  ].join('\n');
+
+  const res = compactSupervisorMemoryContent(
+    input,
+    { closedIssues: new Set([101, 102]), closedIssueTitles: titles },
+    Date.UTC(2026, 11, 11),
+  );
+  assert.equal(res.changed, true);
+  assert.match(res.content, /- \[2026-12-10\] #101 \[closed\] fixed login timeout\./);
+  assert.doesNotMatch(res.content, /Inherited proto title/);
+  assert.match(res.content, /- \[2026-12-10\] #102 \[closed\] Own title/);
+});
+
+test('appendSupervisorMemoryFeedback ignores blank reasons', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-blank-fb-'));
+  try {
+    await appendSupervisorMemoryFeedback(home, '   \n\t  ', 'some rejected text');
+    assert.equal(existsSync(supervisorMemoryFeedbackPath(home)), false);
+
+    await appendSupervisorMemoryFeedback(home, 'Real refusal reason', 'bad note');
+    const before = readFileSync(supervisorMemoryFeedbackPath(home), 'utf8');
+    await appendSupervisorMemoryFeedback(home, '', 'another note');
+    await appendSupervisorMemoryFeedback(home, '  ', 'third note');
+    assert.equal(readFileSync(supervisorMemoryFeedbackPath(home), 'utf8'), before);
+    assert.equal(await readSupervisorMemoryFeedback(home), 'Real refusal reason\nRejected: bad note');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('readTranscript trims at and formatChatHistory sanitizes unparseable multiline timestamps', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-transcript-ts-'));
+  try {
+    const dir = dirname(supervisorMemoryPath(home));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ at: '  2026-12-11T12:00:00.000Z  ', role: 'owner', text: 'trimmed iso' }),
+        JSON.stringify({ at: '   ', role: 'supervisor', text: 'blank ts' }),
+        JSON.stringify({ at: 'bad\nline\t ts', role: 'owner', text: 'multiline bad ts' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const lines = await readTranscript(home);
+    assert.equal(lines.length, 3);
+    assert.equal(lines[0].at, '2026-12-11T12:00:00.000Z');
+    assert.equal('at' in lines[1], false);
+    assert.equal(lines[2].at, 'bad\nline\t ts');
+
+    const formatted = formatChatHistory([
+      ...lines,
+      { at: '\n\t', role: 'supervisor', text: 'whitespace only bad ts' },
+    ]);
+    const formattedLines = formatted.split('\n');
+    assert.equal(formattedLines.length, 4);
+    assert.match(formattedLines[0], /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] owner: trimmed iso$/);
+    assert.equal(formattedLines[1], '[-] supervisor: blank ts');
+    assert.equal(formattedLines[2], '[bad line ts] owner: multiline bad ts');
+    assert.equal(formattedLines[3], '[-] supervisor: whitespace only bad ts');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

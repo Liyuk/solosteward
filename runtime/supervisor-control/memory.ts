@@ -25,7 +25,8 @@ function transcriptPath(home: string, supervisor?: string): string {
 }
 
 function formatLocalDate(ms: number): string {
-  const d = new Date(ms);
+  let d = new Date(Number.isFinite(ms) ? ms : Date.now());
+  if (Number.isNaN(d.getTime())) d = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
@@ -200,6 +201,8 @@ export async function appendSupervisorMemoryFeedback(
   rejected: string,
   supervisor?: string,
 ): Promise<void> {
+  const cleanedReason = redactSecrets(reason).trim();
+  if (!cleanedReason) return;
   const path = supervisorMemoryFeedbackPath(home, supervisor);
   await mkdir(dirname(path), { recursive: true });
   let entries: MemoryFeedbackEntry[] = [];
@@ -210,7 +213,7 @@ export async function appendSupervisorMemoryFeedback(
     entries = [];
   }
   entries.push({
-    reason: redactSecrets(reason).trim(),
+    reason: cleanedReason,
     rejected: redactSecrets(rejected).trim(),
   });
   await atomicWriteFile(path, JSON.stringify(entries, null, 2));
@@ -228,7 +231,11 @@ const CLOSED_SUMMARY_MAX_CHARS = 120;
 function lookupClosedTitle(num: number, context: MemoryCompactionContext): string | undefined {
   const titles = context.closedIssueTitles;
   if (!titles) return undefined;
-  const raw = titles instanceof Map ? titles.get(num) : (titles as Record<number, string>)[num];
+  const raw = titles instanceof Map
+    ? titles.get(num)
+    : Object.hasOwn(titles, num)
+      ? (titles as Record<number, string>)[num]
+      : undefined;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
@@ -253,7 +260,7 @@ function extractIssueRefs(body: string): Array<{ num: number; isPr: boolean }> {
   for (const match of body.matchAll(ISSUE_REF_RE)) {
     const kind = match[1]?.toLowerCase();
     const num = Number(match[2]);
-    if (!Number.isInteger(num) || num <= 0) continue;
+    if (!Number.isSafeInteger(num) || num <= 0) continue;
     if (!kind) {
       const idx = match.index ?? 0;
       const before = body.slice(0, idx + (match[0].length - match[2].length - 1));
@@ -319,18 +326,20 @@ export function compactSupervisorMemoryContent(
     const alreadyCompacted = body.match(COMPACTED_CLOSED_RE);
     if (alreadyCompacted) {
       const num = Number(alreadyCompacted[1]);
-      const summary = oneLine(redactSecrets((alreadyCompacted[2] ?? '').trim() || 'closed'), CLOSED_SUMMARY_MAX_CHARS) || 'closed';
-      const existingIdx = closedIndexByNum.get(num);
-      if (existingIdx !== undefined) {
-        const existing = entries[existingIdx] as Extract<OutputEntry, { kind: 'closed' }>;
-        if (entryDate > existing.date) existing.date = entryDate;
-        if (!existing.summary || existing.summary === 'closed') existing.summary = summary;
-        compactedCount += 1;
-      } else {
-        closedIndexByNum.set(num, entries.length);
-        entries.push({ kind: 'closed', num, date: entryDate, summary, fromVerbose: false });
+      if (Number.isSafeInteger(num) && num > 0) {
+        const summary = oneLine(redactSecrets((alreadyCompacted[2] ?? '').trim() || 'closed'), CLOSED_SUMMARY_MAX_CHARS) || 'closed';
+        const existingIdx = closedIndexByNum.get(num);
+        if (existingIdx !== undefined) {
+          const existing = entries[existingIdx] as Extract<OutputEntry, { kind: 'closed' }>;
+          if (entryDate > existing.date) existing.date = entryDate;
+          if (!existing.summary || existing.summary === 'closed') existing.summary = summary;
+          compactedCount += 1;
+        } else {
+          closedIndexByNum.set(num, entries.length);
+          entries.push({ kind: 'closed', num, date: entryDate, summary, fromVerbose: false });
+        }
+        continue;
       }
-      continue;
     }
 
     const refs = extractIssueRefs(body);
@@ -417,8 +426,9 @@ export async function readTranscript(home: string, supervisor?: string): Promise
       try {
         const parsed = JSON.parse(line) as TranscriptLine;
         if ((parsed.role === 'owner' || parsed.role === 'supervisor') && typeof parsed.text === 'string') {
+          const at = typeof parsed.at === 'string' ? parsed.at.trim() : '';
           lines.push({
-            ...(typeof parsed.at === 'string' && parsed.at.trim() ? { at: parsed.at } : {}),
+            ...(at ? { at } : {}),
             role: parsed.role,
             text: parsed.text,
           });
@@ -451,7 +461,7 @@ export function formatTranscript(lines: TranscriptLine[]): string[] {
 function formatLocalTimestamp(at?: string): string {
   if (!at) return '-';
   const d = new Date(at);
-  if (Number.isNaN(d.getTime())) return at;
+  if (Number.isNaN(d.getTime())) return oneLine(at) || '-';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
