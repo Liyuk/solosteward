@@ -479,3 +479,246 @@ test('budget leaves the implementer step unapplied so a later start retries', as
   assert.equal(harness.state.pullRequests.length, 1);
   assert.equal(openInbox(layout.workspace).applied('implementer:issue:71'), true);
 });
+
+test('runImplementerPullRequest returns early for blank or non-string workspace', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 80, 79);
+  let getIssueCalls = 0;
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return null;
+  };
+
+  for (const workspace of ['', '   ', '\t\n', null, undefined, 123]) {
+    await runImplementerPullRequest(
+      {
+        workspace,
+        entryPath: layout.entryPath,
+        settings: SETTINGS,
+        forge: harness.forge,
+        git: harness.git,
+        spawn: harness.spawn,
+        native: { run: async () => validResult },
+        parentEnv: harness.parentEnv,
+      },
+      80,
+    );
+  }
+
+  assert.equal(harness.state.worktreeEnsures, 0);
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+});
+
+test('runImplementerPullRequest trims ctx.workspace when opening inbox and blocking at cap', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarnessWithSpawn(layout, 81, 80, async (ctx) => {
+    ctx.emitStdout('not-json');
+    return { code: 0 };
+  });
+  const settings = structuredClone(SETTINGS);
+  settings.limits.implementerAttempts = 1;
+  await primeClaim(layout.workspace, 81);
+
+  await runImplementerPullRequest(
+    {
+      workspace: `  ${layout.workspace}  `,
+      entryPath: layout.entryPath,
+      settings,
+      forge: harness.forge,
+      git: harness.git,
+      spawn: harness.spawn,
+      native: { run: async () => validResult },
+      parentEnv: harness.parentEnv,
+    },
+    81,
+  );
+
+  const inbox = openInbox(layout.workspace);
+  assert.ok(inbox.row('block:implementer:81'));
+  assert.equal(inbox.applied('implementer:issue:81'), true);
+  assert.equal(harness.state.issues.get(81).labels.includes('ss:blocked'), true);
+});
+
+test('runImplementerPullRequest returns early for invalid issueNumber', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 82, 81);
+  let getIssueCalls = 0;
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return null;
+  };
+  const ctx = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: SETTINGS,
+    forge: harness.forge,
+    git: harness.git,
+    spawn: harness.spawn,
+    native: { run: async () => validResult },
+    parentEnv: harness.parentEnv,
+  };
+
+  for (const badIssue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    await runImplementerPullRequest(ctx, badIssue);
+  }
+
+  assert.equal(harness.state.worktreeEnsures, 0);
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+});
+
+test('runImplementerPullRequest normalizes non-finite, <1, and float implementerAttempts caps', async (t) => {
+  for (const [idx, rawCap, expectedCap] of [
+    [0, Number.NaN, 3],
+    [1, Number.POSITIVE_INFINITY, 3],
+    [2, 0, 3],
+    [3, -1, 3],
+    [4, 2.9, 2],
+  ]) {
+    const issueNumber = 90 + idx;
+    const layout = pinLayout(t);
+    const harness = makeHarnessWithSpawn(layout, issueNumber, 89, async (ctx) => {
+      ctx.emitStdout('not-json');
+      return { code: 0 };
+    });
+    const settings = structuredClone(SETTINGS);
+    settings.limits.implementerAttempts = rawCap;
+    await primeClaim(layout.workspace, issueNumber);
+    const ctx = {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings,
+      forge: harness.forge,
+      git: harness.git,
+      spawn: harness.spawn,
+      native: { run: async () => validResult },
+      parentEnv: harness.parentEnv,
+    };
+
+    for (let attempt = 1; attempt <= expectedCap; attempt += 1) {
+      await runImplementerPullRequest(ctx, issueNumber);
+    }
+
+    const inbox = openInbox(layout.workspace);
+    const blockRow = inbox.row(`block:implementer:${issueNumber}`);
+    assert.ok(blockRow, `expected block row for cap=${String(rawCap)}`);
+    assert.equal(blockRow.body.cap, expectedCap);
+    assert.equal(harness.state.issues.get(issueNumber).labels.includes('ss:blocked'), true);
+    assert.equal(
+      inbox.rows().filter((row) => row.kind === 'implementer_fail' && row.body.issue === issueNumber).length,
+      expectedCap,
+    );
+  }
+});
+
+test('runImplementerPullRequest returns early when ensureWorktree returns blank', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 96, 95);
+  let getIssueCalls = 0;
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return harness.state.issues.get(96);
+  };
+  harness.git.ensureWorktree = async () => {
+    harness.state.worktreeEnsures += 1;
+    return '   ';
+  };
+  await primeClaim(layout.workspace, 96);
+
+  await runImplementerPullRequest(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: SETTINGS,
+      forge: harness.forge,
+      git: harness.git,
+      spawn: harness.spawn,
+      native: { run: async () => validResult },
+      parentEnv: harness.parentEnv,
+    },
+    96,
+  );
+
+  assert.equal(harness.state.worktreeEnsures, 2);
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+});
+
+test('runImplementerPullRequest trims worktreePath and preserves it when resetToDefaultHead returns blank', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 97, 96);
+  const inbox = openInbox(layout.workspace);
+  inbox.append({ id: 'claim:issue:97', kind: 'claim', body: { issue: 97 } });
+  inbox.append({ id: 'implementer:reset:97:1', kind: 'implementer_reset', body: { issue: 97, generation: 1 } });
+
+  const pushedWorktrees = [];
+  harness.git.ensureWorktree = async () => {
+    harness.state.worktreeEnsures += 1;
+    mkdirSync(harness.state.worktree, { recursive: true });
+    return `  ${harness.state.worktree}  `;
+  };
+  harness.git.resetToDefaultHead = async () => '   ';
+  harness.git.pushBranch = async (b, wt) => {
+    assert.equal(b, harness.branch);
+    pushedWorktrees.push(wt);
+    harness.state.pushes += 1;
+  };
+  harness.git.checkoutHead = async (_wt, headSha) => {
+    harness.state.checkedOutHead = headSha;
+  };
+
+  await runImplementerPullRequest(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: SETTINGS,
+      forge: harness.forge,
+      git: harness.git,
+      spawn: harness.spawn,
+      native: { run: async () => validResult },
+      parentEnv: harness.parentEnv,
+    },
+    97,
+  );
+
+  assert.equal(harness.state.pushes, 1);
+  assert.deepEqual(pushedWorktrees, [harness.state.worktree]);
+  assert.equal(openInbox(layout.workspace).applied('worktree:reset:97:1'), true);
+});
+
+test('runImplementerPullRequest updates worktreePath with trimmed non-blank resetToDefaultHead return', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 98, 97);
+  const resetWorktree = join(layout.workspace, 'wt', '98-reset');
+  mkdirSync(resetWorktree, { recursive: true });
+  const inbox = openInbox(layout.workspace);
+  inbox.append({ id: 'claim:issue:98', kind: 'claim', body: { issue: 98 } });
+  inbox.append({ id: 'implementer:reset:98:1', kind: 'implementer_reset', body: { issue: 98, generation: 1 } });
+
+  const pushedWorktrees = [];
+  harness.git.resetToDefaultHead = async () => `  ${resetWorktree}  `;
+  harness.git.pushBranch = async (b, wt) => {
+    assert.equal(b, harness.branch);
+    pushedWorktrees.push(wt);
+    harness.state.pushes += 1;
+  };
+
+  await runImplementerPullRequest(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: SETTINGS,
+      forge: harness.forge,
+      git: harness.git,
+      spawn: harness.spawn,
+      native: { run: async () => validResult },
+      parentEnv: harness.parentEnv,
+    },
+    98,
+  );
+
+  assert.equal(harness.state.pushes, 1);
+  assert.deepEqual(pushedWorktrees, [resetWorktree]);
+});
