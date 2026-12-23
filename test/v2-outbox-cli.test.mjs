@@ -261,6 +261,49 @@ test('roundtable outbox flush delivers via SOLOSTEWARD_WEBHOOK_URL and superviso
   assert.equal(after.get('t2')?.attempts, 1);
 });
 
+test('roundtable outbox flush keeps an own Object.prototype channel adapter and falls back otherwise', async (t) => {
+  const { home, env } = makeHome(t);
+  const now = 1_700_000_000_000;
+  const root = dataRoot(home);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(
+    join(root, 'supervisor.json'),
+    JSON.stringify({
+      webhookUrl: 'https://hooks.example.test/default',
+      channels: {
+        toString: { url: 'https://hooks.example.test/tostring' },
+      },
+    }),
+  );
+
+  const ob = openOutbox(outboxPath(home), { now: () => now });
+  ob.enqueue({ id: 'own-1', channel: 'toString', kind: 'notice', payload: { text: 'own adapter' } });
+  ob.enqueue({ id: 'fb-1', channel: 'constructor', kind: 'notice', payload: { text: 'fallback adapter' } });
+
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, id: body.id, channel: body.channel });
+    return { ok: true, status: 200 };
+  };
+
+  const io = captureStreams();
+  const code = await main(['outbox', 'flush'], {
+    home,
+    env,
+    fetch: mockFetch,
+    now: () => now,
+    stdout: io.stdout,
+    stderr: io.stderr,
+  });
+  assert.equal(code, 0, io.err);
+  assert.equal(io.out, 'outbox flush: delivered=2 retried=0 dead_lettered=0 skipped=0\n');
+  assert.deepEqual(calls, [
+    { url: 'https://hooks.example.test/tostring', id: 'own-1', channel: 'toString' },
+    { url: 'https://hooks.example.test/default', id: 'fb-1', channel: 'constructor' },
+  ]);
+});
+
 test('roundtable outbox flush applies default adapter for Object.prototype channel names', async (t) => {
   const { home, env } = makeHome(t);
   const now = 1_700_000_000_000;
