@@ -10,12 +10,19 @@ import { loadSupervisorBinding } from '../runtime/supervisor-control.ts';
 import { openOutbox, outboxPath } from '../runtime/outbox.ts';
 import {
   addProject,
+  dataRoot,
+  listSupervisors,
   loadState,
   loadSupervisorSession,
   saveState,
   saveSupervisorSession,
   supervisorConfigPath,
 } from '../runtime/registry.ts';
+import {
+  readActiveSha,
+  recordSupervisedStart,
+  UPGRADE_RESTART_EXIT,
+} from '../runtime/upgrade.ts';
 import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
 
 function makeHome(t) {
@@ -483,4 +490,131 @@ test('loadSupervisorBinding reports solosteward paths when supervisor harness is
       return true;
     },
   );
+});
+
+test('supervise rejects blank --releases and resolves relative --releases against cwd', async (t) => {
+  const { base, home } = makeHome(t);
+
+  for (const raw of ['', '   ']) {
+    const io = captureStreams();
+    const code = await main(['supervise', '--releases', raw], {
+      home,
+      cwd: base,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2, `expected exit 2 for --releases=${JSON.stringify(raw)}`);
+    assert.match(io.err, /--releases must not be empty/);
+  }
+
+  // Relative --releases should resolve against ctx.cwd, not process.cwd()
+  const relDirName = 'custom-releases';
+  const relRoot = join(base, relDirName);
+  const oldSha = 'a'.repeat(40);
+  const newSha = 'b'.repeat(40);
+  mkdirSync(join(relRoot, oldSha), { recursive: true });
+  mkdirSync(join(relRoot, newSha), { recursive: true });
+  writeFileSync(join(relRoot, 'previous'), `${oldSha}\n`);
+  writeFileSync(join(relRoot, 'active'), `${newSha}\n`);
+
+  const startsAt = join(dataRoot(home), 'supervisor-starts');
+  const now = Date.now();
+  for (let i = 0; i < 6; i += 1) {
+    await recordSupervisedStart(startsAt, now);
+  }
+
+  const io = captureStreams();
+  const code = await main(['supervise', '--releases', relDirName], {
+    home,
+    cwd: base,
+    env: { SOLOSTEWARD_SUPERVISOR: 'launchd' },
+    entryPath: '',
+    stdout: io.stdout,
+    stderr: io.stderr,
+  });
+  assert.equal(code, UPGRADE_RESTART_EXIT, io.err);
+  assert.equal(await readActiveSha(relRoot), oldSha);
+});
+
+test('supervisor add rejects blank or whitespace config flags without creating the supervisor', async (t) => {
+  const { base, home } = makeHome(t);
+  const flags = ['--harness', '--model', '--effort', '--worktree', '--webhook-url'];
+
+  for (const flag of flags) {
+    for (const raw of ['', '   ']) {
+      const name = `sup-${flag.slice(2)}-${raw.length}`;
+      const io = captureStreams();
+      const code = await main(['supervisor', 'add', name, flag, raw], {
+        home,
+        cwd: base,
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
+      assert.equal(code, 2, `expected exit 2 for ${flag}=${JSON.stringify(raw)}`);
+      assert.match(io.err, new RegExp(`${flag} must not be empty`));
+    }
+  }
+
+  assert.deepEqual(await listSupervisors(home), []);
+});
+
+test('supervisor bind validates positional supervisor name and rejects conflicting --supervisor', async (t) => {
+  const { base, home } = makeHome(t);
+  const repo = makeRepo(base, 'repo-bind', 'org/repo-bind');
+
+  assert.equal(await main(['supervisor', 'add', 'alpha'], { home, stdout: captureStreams().stdout, stderr: captureStreams().stderr }), 0);
+  assert.equal(await main(['supervisor', 'add', 'beta'], { home, stdout: captureStreams().stdout, stderr: captureStreams().stderr }), 0);
+  assert.equal(await main(['add', repo], { home, cwd: base, stdout: captureStreams().stdout, stderr: captureStreams().stderr }), 0);
+
+  // Blank/whitespace positional supervisor must not fall back to default
+  for (const raw of ['', '   ']) {
+    const io = captureStreams();
+    const code = await main(['supervisor', 'bind', 'org/repo-bind', raw], {
+      home,
+      cwd: base,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2, `expected exit 2 for positional=${JSON.stringify(raw)}`);
+    assert.match(io.err, /supervisor name must not be empty/);
+  }
+
+  // Unsafe positional supervisor name
+  for (const bad of ['../escape', 'bad/name', 'bad name']) {
+    const io = captureStreams();
+    const code = await main(['supervisor', 'bind', 'org/repo-bind', bad], {
+      home,
+      cwd: base,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2, `expected exit 2 for positional=${JSON.stringify(bad)}`);
+    assert.match(io.err, /supervisor/);
+  }
+
+  // Conflicting positional and --supervisor
+  {
+    const io = captureStreams();
+    const code = await main(['supervisor', 'bind', 'org/repo-bind', 'alpha', '--supervisor', 'beta'], {
+      home,
+      cwd: base,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2);
+    assert.match(io.err, /conflicting supervisor targets "alpha" and "beta"/);
+  }
+
+  // Matching positional and --supervisor succeeds
+  {
+    const io = captureStreams();
+    const code = await main(['supervisor', 'bind', 'org/repo-bind', 'alpha', '--supervisor', 'alpha'], {
+      home,
+      cwd: base,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    assert.equal(io.out, 'bound org/repo-bind to supervisor alpha\n');
+  }
 });

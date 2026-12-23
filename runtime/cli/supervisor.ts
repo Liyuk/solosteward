@@ -23,7 +23,16 @@ async function resolveProjectSlug(home: string, cwd: string, target: string): Pr
 }
 
 export async function handleSupervise(ctx: CliContext): Promise<number> {
-  const { parsed, home, env, spawnFn, entryPath, deps } = ctx;
+  const { parsed, home, cwd, env, spawnFn, entryPath, deps, stderr } = ctx;
+  let releasesRoot: string | undefined;
+  if (parsed.values.releases !== undefined) {
+    const releasesRaw = parsed.values.releases.trim();
+    if (!releasesRaw) {
+      stderr.write('solosteward supervise: --releases must not be empty\n');
+      return 2;
+    }
+    releasesRoot = resolve(cwd, releasesRaw);
+  }
   const { supervise: runSupervisor } = await import('../supervisor.ts');
   return runSupervisor({
     home,
@@ -36,7 +45,7 @@ export async function handleSupervise(ctx: CliContext): Promise<number> {
     openForge: deps.openForge,
     outbox: deps.outbox,
     fetch: deps.fetch,
-    releasesRoot: parsed.values.releases ? resolve(parsed.values.releases) : undefined,
+    releasesRoot,
   });
 }
 
@@ -61,12 +70,25 @@ export async function handleSupervisor(ctx: CliContext): Promise<number> {
       stderr.write(`solosteward supervisor add: ${err instanceof Error ? err.message : String(err)}\n`);
       return 2;
     }
-    const record = await addSupervisor(home, safeName);
+    const configFlags = [
+      ['--harness', parsed.values.harness],
+      ['--model', parsed.values.model],
+      ['--effort', parsed.values.effort],
+      ['--worktree', parsed.values.worktree],
+      ['--webhook-url', parsed.values['webhook-url']],
+    ] as const;
+    for (const [flag, raw] of configFlags) {
+      if (raw !== undefined && !raw.trim()) {
+        stderr.write(`solosteward supervisor add: ${flag} must not be empty\n`);
+        return 2;
+      }
+    }
     const harness = parsed.values.harness?.trim();
     const model = parsed.values.model?.trim();
     const effort = parsed.values.effort?.trim();
     const worktreeRaw = parsed.values.worktree?.trim();
     const webhookUrl = parsed.values['webhook-url']?.trim();
+    const record = await addSupervisor(home, safeName);
     const hasConfigFlags = Boolean(harness || model || effort || worktreeRaw || webhookUrl);
     let savedConfig: Record<string, unknown> | undefined;
     if (hasConfigFlags) {
@@ -136,8 +158,28 @@ export async function handleSupervisor(ctx: CliContext): Promise<number> {
     }
     const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
     if (!supFlag.ok) return supFlag.code;
-    const { DEFAULT_SUPERVISOR, bindProjectSupervisor, resolveProjectSupervisor } = await import('../registry.ts');
-    const targetSupervisor = parsed.positionals[3]?.trim() || supFlag.supervisor || DEFAULT_SUPERVISOR;
+    const { DEFAULT_SUPERVISOR, assertSafeSupervisorName, bindProjectSupervisor, resolveProjectSupervisor } = await import('../registry.ts');
+    let posSupervisor: string | undefined;
+    if (parsed.positionals[3] !== undefined) {
+      const trimmedPos = parsed.positionals[3].trim();
+      if (!trimmedPos) {
+        stderr.write('solosteward supervisor bind: supervisor name must not be empty\n');
+        return 2;
+      }
+      try {
+        posSupervisor = assertSafeSupervisorName(trimmedPos);
+      } catch (err) {
+        stderr.write(`solosteward supervisor bind: ${err instanceof Error ? err.message : String(err)}\n`);
+        return 2;
+      }
+      if (supFlag.supervisor !== undefined && supFlag.supervisor !== posSupervisor) {
+        stderr.write(
+          `solosteward supervisor bind: conflicting supervisor targets "${posSupervisor}" and "${supFlag.supervisor}"\n`,
+        );
+        return 2;
+      }
+    }
+    const targetSupervisor = posSupervisor ?? supFlag.supervisor ?? DEFAULT_SUPERVISOR;
     const slug = await resolveProjectSlug(home, cwd, projectArg);
     const updated = await bindProjectSupervisor(home, slug, targetSupervisor);
     if (parsed.values.json) {
