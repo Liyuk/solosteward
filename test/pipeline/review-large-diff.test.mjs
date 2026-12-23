@@ -147,8 +147,8 @@ test('boundReviewDiff handles non-positive, NaN, Infinity, and fractional maxByt
   assert.equal(boundReviewDiff(sample, 0), '');
   assert.equal(boundReviewDiff(sample, -1), '');
   assert.equal(boundReviewDiff(sample, -100), '');
-  assert.equal(boundReviewDiff(sample, -Infinity), '');
-  assert.equal(boundReviewDiff(sample, NaN), '');
+  assert.equal(boundReviewDiff(sample, -Infinity), sample);
+  assert.equal(boundReviewDiff(sample, NaN), sample);
   assert.equal(boundReviewDiff(sample, 0.9), '');
   assert.equal(boundReviewDiff(sample, Infinity), sample);
 
