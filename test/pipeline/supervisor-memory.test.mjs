@@ -771,3 +771,68 @@ test('readTranscript trims at and formatChatHistory sanitizes unparseable multil
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('memory helpers guard non-string and malformed inputs without throwing TypeError', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-non-string-'));
+  try {
+    const day = new Date(2026, 11, 11, 12, 0, 0).getTime();
+
+    // appendSupervisorMemory ignores non-string note
+    for (const bad of [null, undefined, 42, { text: 'obj' }, ['arr']]) {
+      const res = await appendSupervisorMemory(home, bad, day);
+      assert.deepEqual(res, { ok: true });
+    }
+    assert.equal(existsSync(supervisorMemoryPath(home)), false);
+
+    // replaceSupervisorMemory treats non-array notes as empty
+    for (const bad of [null, undefined, 'not-an-array', 123, {}]) {
+      const res = await replaceSupervisorMemory(home, bad, day);
+      assert.deepEqual(res, { ok: true });
+    }
+    assert.equal(existsSync(supervisorMemoryPath(home)), false);
+
+    // replaceSupervisorMemory skips non-string entries and keeps valid strings
+    const replaced = await replaceSupervisorMemory(home, [null, 123, 'Valid note', undefined, { a: 1 }], day);
+    assert.deepEqual(replaced, { ok: true });
+    assert.equal(readFileSync(supervisorMemoryPath(home), 'utf8'), '# Supervisor Memory\n\n- [2026-12-11] Valid note\n');
+
+    // replaceSupervisorMemory with non-array notes refuses to overwrite non-empty memory
+    const refused = await replaceSupervisorMemory(home, null, day);
+    assert.equal(refused.ok, false);
+    assert.match(refused.reason, /empty notes list/);
+
+    // compactSupervisorMemoryContent handles non-string content
+    for (const bad of [null, undefined, 123, {}, []]) {
+      assert.deepEqual(compactSupervisorMemoryContent(bad, {}, day), {
+        changed: false,
+        compactedCount: 0,
+        content: '',
+      });
+    }
+
+    // appendSupervisorMemoryFeedback handles non-string reason/rejected and filters malformed existing entries
+    const fbPath = supervisorMemoryFeedbackPath(home);
+    mkdirSync(dirname(fbPath), { recursive: true });
+    writeFileSync(
+      fbPath,
+      JSON.stringify([null, 42, 'bad', ['nested'], { reason: 'Kept reason', rejected: 'kept rejected' }]),
+      'utf8',
+    );
+
+    await appendSupervisorMemoryFeedback(home, null, 'ignored');
+    await appendSupervisorMemoryFeedback(home, 123, 'ignored');
+    await appendSupervisorMemoryFeedback(home, 'New reason', null);
+
+    const parsed = JSON.parse(readFileSync(fbPath, 'utf8'));
+    assert.deepEqual(parsed, [
+      { reason: 'Kept reason', rejected: 'kept rejected' },
+      { reason: 'New reason', rejected: '' },
+    ]);
+    assert.equal(
+      await readSupervisorMemoryFeedback(home),
+      'Kept reason\nRejected: kept rejected\n\nNew reason',
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
