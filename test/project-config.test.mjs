@@ -577,3 +577,99 @@ profiles:
   const roundTripped = projectConfigFromDocument(parseConfigDocument(formatProjectConfig(parsed)));
   assert.deepEqual(roundTripped.profiles, parsed.profiles);
 });
+
+test('yamlQuote round-trips YAML scalar-like and list-like strings without data loss', () => {
+  const tricky = ['null', '~', 'true', 'false', '42', '-7', '-', '- foo'];
+  for (const value of tricky) {
+    const original = defaultProjectConfig();
+    original.checkCommand = value;
+    original.fallbackModel = value;
+    original.escalationModel = value;
+    original.sensitivePaths = [value];
+    original.requiredChecks = [value];
+    original.roles.implementer = { harness: 'command', model: value, command: value };
+
+    const yaml = formatProjectConfig(original);
+    const parsedDoc = parseConfigDocument(yaml);
+    assert.equal(parsedDoc.checkCommand, value);
+    assert.equal(parsedDoc.fallbackModel, value);
+    assert.equal(parsedDoc.escalationModel, value);
+    assert.deepEqual(parsedDoc.sensitivePaths, [value]);
+    assert.deepEqual(parsedDoc.requiredChecks, [value]);
+
+    const roundTripped = projectConfigFromDocument(parsedDoc);
+    assert.equal(roundTripped.checkCommand, value);
+    assert.equal(roundTripped.fallbackModel, value);
+    assert.equal(roundTripped.escalationModel, value);
+    assert.deepEqual(roundTripped.sensitivePaths, [value]);
+    assert.deepEqual(roundTripped.requiredChecks, [value]);
+    assert.equal(roundTripped.roles.implementer.model, value);
+    assert.equal(roundTripped.roles.implementer.command, value);
+  }
+});
+
+test('parseConfigDocument handles __proto__ keys without mutating prototypes', () => {
+  const doc = parseConfigDocument(`
+__proto__:
+  polluted: yes
+fallbackChain:
+  - __proto__:
+      nested: 1
+    harness: command
+    model: m-1
+  - harness: command
+    __proto__:
+      cont: 2
+    model: m-2
+checkCommand: npm test
+`);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.equal(Object.prototype.nested, undefined);
+  assert.equal(Object.prototype.cont, undefined);
+  assert.equal(Object.getPrototypeOf(doc), Object.prototype);
+  assert.equal(Object.hasOwn(doc, '__proto__'), true);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(doc, '__proto__')?.value, { polluted: 'yes' });
+  assert.equal(doc.checkCommand, 'npm test');
+
+  const first = doc.fallbackChain[0];
+  assert.equal(Object.getPrototypeOf(first), Object.prototype);
+  assert.equal(Object.hasOwn(first, '__proto__'), true);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(first, '__proto__')?.value, { nested: 1 });
+  assert.equal(first.harness, 'command');
+  assert.equal(first.model, 'm-1');
+
+  const second = doc.fallbackChain[1];
+  assert.equal(Object.getPrototypeOf(second), Object.prototype);
+  assert.equal(Object.hasOwn(second, '__proto__'), true);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(second, '__proto__')?.value, { cont: 2 });
+  assert.equal(second.harness, 'command');
+  assert.equal(second.model, 'm-2');
+});
+
+test('parseConfigDocument stops map parsing on bare - sequence items at same indent', () => {
+  const doc = parseConfigDocument(`
+checkCommand: npm test
+roles:
+  implementer:
+    harness: claude
+    model: m-1
+  -
+    harness: codex
+    model: m-2
+`);
+  assert.equal(doc.checkCommand, 'npm test');
+  assert.deepEqual(doc.roles, {
+    implementer: { harness: 'claude', model: 'm-1' },
+  });
+
+  const seqWithBareDash = parseConfigDocument(`
+items:
+  -
+    a: 1
+  -
+`);
+  assert.deepEqual(seqWithBareDash, {
+    items: [{ a: 1 }, null],
+  });
+});
