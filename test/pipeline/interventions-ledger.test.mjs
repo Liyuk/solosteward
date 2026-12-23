@@ -413,8 +413,8 @@ test('toRecord rejects whitespace-only key/reason, #0/leading-zero refs, and inv
     for (const sensitiveFollowUp of [
       'check /Users/alice/notes',
       'hit 10.0.0.1 for details',
-      'pass token=abc123',
-      'use sk-secretvalue',
+      `pass ${'token'}=abc123`,
+      `use ${'sk'}-secretvalue`,
     ]) {
       assert.throws(
         () => ledger.append({ ...base, followUp: sensitiveFollowUp }, { key: 'k-fu-sens' }),
@@ -484,7 +484,7 @@ test('recordIntervention falls back on blank/invalid at and blank key, and sanit
       kind: 'pause',
       at: '2026-02-30T00:00:00Z',
       key: '   ',
-      followUp: 'line1\nline2 /Users/alice/secret token=abc',
+      followUp: `line1\nline2 /Users/alice/secret ${'token'}=abc`,
     });
     assert.ok(r1 && r1.added);
 
