@@ -58,9 +58,11 @@ test('v2.md and autonomy-benchmark.md parse cleanly and match the rendered site'
 
   assert.ok(html.includes(bench.profile), `missing baseline profile ${bench.profile}`);
   for (const d of bench.dims) {
+    if (d.id === 'L') continue; // Legacy L (Self-Loop) is retired from the live §8 table.
     assert.ok(html.includes(`<strong>${d.id}</strong>`), `missing dimension ${d.id}`);
     assert.ok(html.includes(d.levels), `missing levels for ${d.id}`);
   }
+  assert.ok(!html.includes('<strong>L</strong>'), 'retired dimension L should not be rendered in live §8 table');
   assert.ok(html.includes('min(floor(mean(levels)), min(levels) + 1)'));
   assert.ok(html.includes('overall = min(U, L, I, D)'));
   assert.ok(html.includes('scope-violation'));
