@@ -3,10 +3,27 @@ import { readEnvString, resolveSupervisorFlag, type CliContext } from './args.ts
 export async function handleInbox(ctx: CliContext): Promise<number> {
   const { cmd, parsed, home, env, stdout, stderr, deps } = ctx;
   const sub = parsed.positionals[1];
+  if (sub !== 'serve' && sub !== 'send' && sub !== 'list') {
+    stderr.write('solosteward inbox: subcommand must be send, list, or serve\n');
+    return 2;
+  }
+  if (parsed.positionals.length > 2) {
+    stderr.write(`solosteward inbox ${sub}: unexpected positional argument "${parsed.positionals[2]}"\n`);
+    return 2;
+  }
+
   if (sub === 'serve') {
     const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
     if (!supFlag.ok) return supFlag.code;
-    const host = parsed.values.host?.trim() || '127.0.0.1';
+    let host = '127.0.0.1';
+    if (parsed.values.host !== undefined) {
+      const rawHost = parsed.values.host.trim();
+      if (!rawHost) {
+        stderr.write('solosteward inbox serve: --host must not be empty\n');
+        return 2;
+      }
+      host = rawHost;
+    }
     let port = 0;
     if (parsed.values.port !== undefined) {
       const rawPort = parsed.values.port.trim();
@@ -18,9 +35,17 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
       port = parsedPort;
     }
     const rawSecret = parsed.values.secret;
-    const sharedSecret = (rawSecret === undefined || rawSecret === 'env'
-      ? readEnvString(env, 'SOLOSTEWARD_INBOX_SECRET', 'ROUNDTABLE_INBOX_SECRET')
-      : rawSecret)?.trim() || undefined;
+    let sharedSecret: string | undefined;
+    if (rawSecret === undefined || rawSecret === 'env') {
+      sharedSecret = readEnvString(env, 'SOLOSTEWARD_INBOX_SECRET', 'ROUNDTABLE_INBOX_SECRET') || undefined;
+    } else {
+      const trimmedSecret = rawSecret.trim();
+      if (!trimmedSecret) {
+        stderr.write('solosteward inbox serve: --secret must not be empty\n');
+        return 2;
+      }
+      sharedSecret = trimmedSecret;
+    }
 
     const { startInboundWebhookServer } = await import('../inbox-ingest.ts');
     const server = await startInboundWebhookServer({
@@ -34,8 +59,7 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     stdout.write(`solosteward inbox: listening on ${server.url}\n`);
     try {
       await deps.onInboxServerReady?.(server);
-      if (deps.runOnce) return 0;
-      if (!deps.abortSignal?.aborted) {
+      if (!deps.runOnce && !deps.abortSignal?.aborted) {
         await new Promise<void>((resolveWait) => {
           const onStop = () => {
             process.off('SIGINT', onStop);
@@ -48,10 +72,10 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
           deps.abortSignal?.addEventListener('abort', onStop, { once: true });
         });
       }
-      return 0;
     } finally {
       await server.close();
     }
+    return 0;
   }
   if (sub === 'send') {
     const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
@@ -60,6 +84,18 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     if (!text) {
       stderr.write('solosteward inbox send: --text is required\n');
       return 2;
+    }
+    const optionalSendFlags = [
+      ['channel', parsed.values.channel],
+      ['sender', parsed.values.sender],
+      ['external-id', parsed.values['external-id']],
+      ['slug', parsed.values.slug],
+    ] as const;
+    for (const [flag, value] of optionalSendFlags) {
+      if (value !== undefined && !value.trim()) {
+        stderr.write(`solosteward inbox send: --${flag} must not be empty\n`);
+        return 2;
+      }
     }
     let issue: number | undefined;
     if (parsed.values.issue !== undefined) {
@@ -123,7 +159,6 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     }
     return 0;
   }
-  stderr.write('solosteward inbox: subcommand must be send, list, or serve\n');
   return 2;
 }
 
@@ -204,9 +239,9 @@ export async function handleOutbox(ctx: CliContext): Promise<number> {
     Object.create(null),
     adapters,
   );
-  if (adapters.default) {
+  if (Object.hasOwn(adapters, 'default') && adapters.default) {
     for (const entry of outbox.pending(channel)) {
-      if (!Object.hasOwn(resolvedAdapters, entry.channel) || !resolvedAdapters[entry.channel]) {
+      if (!Object.hasOwn(resolvedAdapters, entry.channel)) {
         resolvedAdapters[entry.channel] = adapters.default;
       }
     }
