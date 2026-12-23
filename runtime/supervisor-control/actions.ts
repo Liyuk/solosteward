@@ -56,7 +56,10 @@ export async function executeSupervisorActions(
   let advanceFailed = false;
   let upgradeSha: string | undefined;
   let upgradeCheckout: string | undefined;
-  const maxNewGo = input.maxNewGo ?? MAX_NEW_GO_PER_WAKE;
+  const rawMaxNewGo = input.maxNewGo;
+  const maxNewGo = typeof rawMaxNewGo === 'number' && Number.isFinite(rawMaxNewGo)
+    ? Math.max(0, Math.floor(rawMaxNewGo))
+    : MAX_NEW_GO_PER_WAKE;
   let newGoCount = 0;
   const skippedPromotes: Array<{ issue: number; reason: string }> = [];
   const skippedCloses: Array<{ issue: number; reason: string }> = [];
@@ -80,8 +83,15 @@ export async function executeSupervisorActions(
     }
     if (action.type === 'restart') restart = true;
     if (action.type === 'upgrade') {
-      upgradeSha = action.sha;
-      upgradeCheckout = action.checkout ?? '';
+      const sha = action.sha.trim();
+      if (!sha) {
+        const reason = 'upgrade skipped: blank sha';
+        await recordPromoteSkip(input.home, reason, input.onNote, supervisor);
+        skippedActions.push({ type: action.type, reason });
+      } else {
+        upgradeSha = sha;
+        upgradeCheckout = (action.checkout ?? '').trim();
+      }
     }
     if (action.type === 'advance' && input.advance) {
       const outcome = await input.advance();
@@ -167,8 +177,14 @@ async function applyCreate(
   },
   remainingCap: number,
 ): Promise<{ created: number; skippedReason?: string }> {
+  const title = action.title.trim();
+  if (!title) {
+    const reason = 'create skipped: blank title';
+    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+    return { created: 0, skippedReason: reason };
+  }
   if (remainingCap <= 0) {
-    const reason = `create skipped: maxNewGo cap reached ("${oneLine(action.title, 80)}")`;
+    const reason = `create skipped: maxNewGo cap reached ("${oneLine(title, 80)}")`;
     await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
     return { created: 0, skippedReason: reason };
   }
@@ -186,7 +202,7 @@ async function applyCreate(
       lastForgeError = err;
       continue;
     }
-    const normalizedTitle = action.title.trim().toLowerCase();
+    const normalizedTitle = title.toLowerCase();
     const existing = (await forge.listIssues()).find(
       (row) => row.state === 'open' && row.title.trim().toLowerCase() === normalizedTitle,
     );
@@ -196,11 +212,11 @@ async function applyCreate(
       return { created: 0, skippedReason: reason };
     }
     const res = await forge.createIssue({
-      title: action.title,
+      title,
       body: standaloneIssueBody(action),
       labels: ['ss:go'],
     });
-    await input.onNote?.(`created #${res.number}: ${action.title}`);
+    await input.onNote?.(`created #${res.number}: ${oneLine(title, 120)}`);
     return { created: 1 };
   }
   if (!openedAny) {
@@ -249,7 +265,7 @@ async function applySplit(
       continue;
     }
     const parent = candidate;
-    const blockedLabels = parent.labels.filter((label) => SPLIT_BLOCKED_LABELS.has(label));
+    const blockedLabels = parent.labels.filter((label) => SPLIT_BLOCKED_LABELS.has(label.trim().toLowerCase()));
     if (blockedLabels.length) {
       const reason = `split #${parent.number} skipped: parent has blocked label ${blockedLabels.join(', ')}`;
       await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
@@ -265,13 +281,18 @@ async function applySplit(
     }
     const created: number[] = [];
     const skipped: string[] = [];
+    let blankTitleSkipped = 0;
     let capSkipped = 0;
     for (const child of action.children) {
+      const normalizedTitle = child.title.trim().toLowerCase();
+      if (!normalizedTitle) {
+        blankTitleSkipped += 1;
+        continue;
+      }
       if (created.length >= remainingCap) {
         capSkipped += 1;
         continue;
       }
-      const normalizedTitle = child.title.trim().toLowerCase();
       const existingNumber = openByTitle.get(normalizedTitle);
       if (existingNumber !== undefined) {
         skipped.push(`#${existingNumber} ("${oneLine(child.title, 80)}")`);
@@ -296,6 +317,11 @@ async function applySplit(
       await forge.comment(parent.number, `Split into child issues: ${created.map((n) => `#${n}`).join(', ')}.`);
     }
     const skipReasons: string[] = [];
+    if (blankTitleSkipped > 0) {
+      skipReasons.push(
+        `split #${parent.number} skipped ${blankTitleSkipped} child issue${blankTitleSkipped === 1 ? '' : 's'}: blank title`,
+      );
+    }
     if (skipped.length) {
       skipReasons.push(
         `split #${parent.number} skipped ${skipped.length} child issue${skipped.length === 1 ? '' : 's'}: open issue${skipped.length === 1 ? '' : 's'} already exist${skipped.length === 1 ? 's' : ''} with matching title (${skipped.join(', ')})`,
@@ -363,7 +389,7 @@ async function applyPromote(
       continue;
     }
     const issue = candidate;
-    const blockedLabels = issue.labels.filter((label) => PROMOTE_BLOCKED_LABELS.has(label));
+    const blockedLabels = issue.labels.filter((label) => PROMOTE_BLOCKED_LABELS.has(label.trim().toLowerCase()));
     if (blockedLabels.length) {
       const reason = `promote #${issue.number} skipped: blocked label ${blockedLabels.join(', ')}`;
       await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
@@ -444,6 +470,7 @@ async function applyClose(
     const issues = await forge.listIssues();
     const issue = issues.find((row) => row.number === action.issue);
     if (!issue) continue;
+    const reason = action.reason.trim();
     if (issue.state !== 'open') {
       const inbox = openSupervisorInbox(home, { now: input.now, supervisor: input.supervisor });
       resolveClosedIssueNotices({
@@ -451,7 +478,7 @@ async function applyClose(
         issue: issue.number,
         slug: project.slug,
         by: 'supervisor',
-        reply: action.reason || 'Issue closed',
+        reply: reason || 'Issue closed',
         now: input.now?.(),
       });
       return {};
@@ -470,7 +497,9 @@ async function applyClose(
       return { skippedReason: reason };
     }
 
-    await forge.comment(issue.number, action.reason);
+    if (reason) {
+      await forge.comment(issue.number, reason);
+    }
     await forge.closeIssue(issue.number);
     const inbox = openSupervisorInbox(home, { now: input.now, supervisor: input.supervisor });
     resolveClosedIssueNotices({
@@ -478,7 +507,7 @@ async function applyClose(
       issue: issue.number,
       slug: project.slug,
       by: 'supervisor',
-      reply: action.reason || 'Issue closed',
+      reply: reason || 'Issue closed',
       now: input.now?.(),
     });
     return {};
