@@ -261,6 +261,38 @@ test('roundtable outbox flush delivers via SOLOSTEWARD_WEBHOOK_URL and superviso
   assert.equal(after.get('t2')?.attempts, 1);
 });
 
+test('roundtable outbox flush applies default adapter for Object.prototype channel names', async (t) => {
+  const { home, env } = makeHome(t);
+  const now = 1_700_000_000_000;
+
+  const ob = openOutbox(outboxPath(home), { now: () => now });
+  ob.enqueue({ id: 'p1', channel: 'toString', kind: 'notice', payload: { text: 'toString channel' } });
+  ob.enqueue({ id: 'p2', channel: 'constructor', kind: 'notice', payload: { text: 'constructor channel' } });
+
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, id: body.id, channel: body.channel });
+    return { ok: true, status: 200 };
+  };
+
+  const io = captureStreams();
+  const code = await main(['outbox', 'flush'], {
+    home,
+    env: { ...env, SOLOSTEWARD_WEBHOOK_URL: 'https://hooks.example.test/default' },
+    fetch: mockFetch,
+    now: () => now,
+    stdout: io.stdout,
+    stderr: io.stderr,
+  });
+  assert.equal(code, 0, io.err);
+  assert.equal(io.out, 'outbox flush: delivered=2 retried=0 dead_lettered=0 skipped=0\n');
+  assert.deepEqual(calls, [
+    { url: 'https://hooks.example.test/default', id: 'p1', channel: 'toString' },
+    { url: 'https://hooks.example.test/default', id: 'p2', channel: 'constructor' },
+  ]);
+});
+
 test('bin/solosteward.ts executes outbox list and outbox flush end-to-end', async (t) => {
   const { home, env } = makeHome(t);
   const received = [];
