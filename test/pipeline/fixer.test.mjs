@@ -6,6 +6,8 @@ import test from 'node:test';
 
 import { openInbox } from '../../runtime/inbox.ts';
 import { issueBranchName, reviewJournalId, runImplementerPullRequest } from '../../runtime/pipeline.ts';
+import { DEFAULT_IMPLEMENTER_ATTEMPTS } from '../../runtime/pipeline/doctor.ts';
+import { runFixerForRedHead, runReviewerPullRequest } from '../../runtime/pipeline/pr-fix-review.ts';
 import { runLaneCycle } from '../../runtime/lanes.ts';
 import { defaultProjectConfig } from '../../runtime/project-config.ts';
 import { emptyState, loadState, projectDir } from '../../runtime/registry.ts';
@@ -631,4 +633,242 @@ test('old state.json without failureSigs loads and runs', async (t) => {
   assert.equal(fixerRuns, 1);
   assert.equal(h.comments.length, 1);
   assert.match(h.comments[0], /same failure twice after fixer round 1/);
+});
+
+test('runFixerForRedHead skips blank workspace, worktreePath, and headSha', async (t) => {
+  const layout = pinLayout(t);
+  const worktree = join(layout.workspace, 'wt', '101');
+  mkdirSync(worktree, { recursive: true });
+  let listCalls = 0;
+  const baseCtx = {
+    ...layout,
+    settings: SETTINGS,
+    forge: {
+      findPullRequestForBranch: async () => ({ number: 1, headSha: '   \t\n ' }),
+      listCheckRuns: async () => { listCalls += 1; return []; },
+      getIssue: async () => null,
+      addComment: async () => {},
+    },
+    git: {
+      checkoutHead: async () => { throw new Error('must not checkout'); },
+      pushBranch: async () => { throw new Error('must not push'); },
+    },
+    spawn: () => { throw new Error('must not spawn'); },
+    native: { run: async () => roleResult() },
+  };
+
+  assert.equal(await runFixerForRedHead({ ...baseCtx, workspace: '   ' }, 101, worktree), 'skipped');
+  assert.equal(await runFixerForRedHead(baseCtx, 101, '  \t '), 'skipped');
+  assert.equal(await runFixerForRedHead(baseCtx, 101, worktree), 'skipped');
+  assert.equal(listCalls, 0);
+});
+
+test('runFixerForRedHead trims headSha, runId, and ignores non-array/nullish checks while matching timed_out', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 102;
+  seedReady(layout.workspace, issueNumber);
+  const { state, ctx } = harness(layout, issueNumber, {
+    acceptanceRounds: 2,
+    checks: () => [
+      null,
+      undefined,
+      { name: 'check', status: 'completed', conclusion: 'timed_out', runId: '  77  ' },
+      { name: 'check', status: 'completed', conclusion: 'failure', runId: '   ' },
+      { name: 'check', status: 'completed', conclusion: 'failure', runId: 123 },
+    ],
+    fixerResult: () => roleResult({ status: 'error', head: null, runId: 'run-fixer-timeout' }),
+  });
+  const listHeads = [];
+  const logRunIds = [];
+  const origList = ctx.forge.listCheckRuns;
+  ctx.forge.listCheckRuns = async (h) => { listHeads.push(h); return origList(h); };
+  ctx.forge.getFailedCheckLog = async (runId) => { logRunIds.push(runId); return 'timeout log detail'; };
+  ctx.forge.findPullRequestForBranch = async () => ({ number: 871, headSha: `  ${OLD_HEAD}  ` });
+
+  const worktree = join(layout.workspace, 'wt', String(issueNumber));
+  const outcome = await runFixerForRedHead(ctx, issueNumber, worktree);
+
+  assert.equal(outcome, 'failed');
+  assert.deepEqual(listHeads, [OLD_HEAD]);
+  assert.deepEqual(state.checkedOut, [OLD_HEAD]);
+  assert.deepEqual(logRunIds, ['77']);
+  assert.match(state.prompts[0], new RegExp(`at head ${OLD_HEAD}:`));
+  assert.match(state.prompts[0], /timeout log detail/);
+  assert.equal(openInbox(layout.workspace).row(`fixer:fail:${issueNumber}:1`).body.head, OLD_HEAD);
+
+  // Non-array listCheckRuns result is safely ignored
+  ctx.forge.listCheckRuns = async () => null;
+  assert.equal(await runFixerForRedHead(ctx, issueNumber, worktree), 'skipped');
+});
+
+test('runFixerForRedHead ignores whitespace pending head and does not push whitespace result.head', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 103;
+  seedReady(layout.workspace, issueNumber);
+  const inbox = openInbox(layout.workspace);
+  inbox.append({
+    id: `fixer:run:${issueNumber}:1`,
+    kind: 'fixer_run',
+    body: { issue: issueNumber, head: '   \t ', runId: 'run-blank-pending', usage: null },
+  });
+  const { state, ctx } = harness(layout, issueNumber, {
+    checks: () => [{ name: 'check', status: 'completed', conclusion: 'failure', runId: '55' }],
+    fixerResult: () => roleResult({ runId: 'run-fixer-blank', head: '   ' }),
+  });
+
+  const worktree = join(layout.workspace, 'wt', String(issueNumber));
+  const outcome = await runFixerForRedHead(ctx, issueNumber, worktree);
+
+  assert.equal(outcome, 'fixed');
+  assert.equal(state.spawns, 1);
+  assert.equal(state.pushes.length, 0);
+  const row = openInbox(layout.workspace).row(`fixer:run:${issueNumber}:2`);
+  assert.equal(row.body.head, null);
+});
+
+test('runFixerForRedHead trims pending head and result.head for push journal keys', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 104;
+  seedReady(layout.workspace, issueNumber);
+  const branch = issueBranchName(issueNumber);
+  const inbox = openInbox(layout.workspace);
+  inbox.append({
+    id: `fixer:run:${issueNumber}:1`,
+    kind: 'fixer_run',
+    body: { issue: issueNumber, head: `  ${NEW_HEAD}  `, runId: 'run-pending-ws', usage: null },
+  });
+  const { state, ctx } = harness(layout, issueNumber, {
+    checks: () => [{ name: 'check', status: 'completed', conclusion: 'failure', runId: '55' }],
+    fixerResult: () => { throw new Error('must not spawn when pending push exists'); },
+  });
+
+  const worktree = join(layout.workspace, 'wt', String(issueNumber));
+  assert.equal(await runFixerForRedHead(ctx, issueNumber, worktree), 'fixed');
+  assert.equal(state.pushes.length, 1);
+  assert.ok(openInbox(layout.workspace).applied(`push:${branch}:${NEW_HEAD}`));
+});
+
+test('runFixerForRedHead trims result.head when recording and pushing', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 105;
+  seedReady(layout.workspace, issueNumber);
+  const branch = issueBranchName(issueNumber);
+  const { state, ctx } = harness(layout, issueNumber, {
+    checks: () => [{ name: 'check', status: 'completed', conclusion: 'failure', runId: '55' }],
+    fixerResult: () => roleResult({ runId: 'run-fixer-trim', head: `  ${NEW_HEAD}  ` }),
+  });
+
+  const worktree = join(layout.workspace, 'wt', String(issueNumber));
+  assert.equal(await runFixerForRedHead(ctx, issueNumber, worktree), 'fixed');
+  assert.equal(state.pushes.length, 1);
+  const inbox = openInbox(layout.workspace);
+  assert.equal(inbox.row(`fixer:run:${issueNumber}:1`).body.head, NEW_HEAD);
+  assert.ok(inbox.applied(`push:${branch}:${NEW_HEAD}`));
+});
+
+test('runFixerForRedHead normalizes non-finite and < 1 acceptanceRounds to 1', async (t) => {
+  for (const [idx, badCap] of [Number.NaN, Number.POSITIVE_INFINITY, 0, -2].entries()) {
+    const layout = pinLayout(t);
+    const issueNumber = 110 + idx;
+    seedReady(layout.workspace, issueNumber);
+    const { state, ctx } = harness(layout, issueNumber, {
+      acceptanceRounds: badCap,
+      checks: () => [{ name: 'check', status: 'completed', conclusion: 'failure', runId: '55' }],
+      fixerResult: () => roleResult({ status: 'error', head: null, runId: `run-fail-${issueNumber}` }),
+    });
+    const worktree = join(layout.workspace, 'wt', String(issueNumber));
+    assert.equal(await runFixerForRedHead(ctx, issueNumber, worktree), 'failed');
+    assert.equal(state.spawns, 1);
+    assert.ok(openInbox(layout.workspace).row(`block:fixer:${issueNumber}`));
+    assert.equal(await runFixerForRedHead(ctx, issueNumber, worktree), 'blocked');
+    assert.equal(state.spawns, 1);
+  }
+});
+
+test('runReviewerPullRequest ignores blank workspace and non-string/whitespace headSha', async (t) => {
+  const layout = pinLayout(t);
+  const baseCtx = {
+    ...layout,
+    settings: SETTINGS,
+    forge: {
+      findPullRequestForBranch: async () => ({ number: 1, headSha: '   ' }),
+      getIssue: async () => { throw new Error('must not fetch issue'); },
+      addComment: async () => {},
+    },
+    git: {
+      ensureWorktree: async () => { throw new Error('must not ensure worktree'); },
+      checkoutHead: async () => { throw new Error('must not checkout'); },
+    },
+    spawn: () => { throw new Error('must not spawn'); },
+    native: { run: async () => roleResult() },
+  };
+
+  await runReviewerPullRequest({ ...baseCtx, workspace: '  \t ' }, 201);
+  await runReviewerPullRequest(baseCtx, 201);
+  baseCtx.forge.findPullRequestForBranch = async () => ({ number: 1, headSha: 42 });
+  await runReviewerPullRequest(baseCtx, 201);
+});
+
+test('runReviewerPullRequest trims headSha and normalizes implementerAttempts against NaN/<1', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 202;
+  const worktree = join(layout.workspace, 'wt', String(issueNumber));
+  mkdirSync(worktree, { recursive: true });
+  const checkedOut = [];
+  const comments = [];
+  const labels = [];
+  let spawns = 0;
+
+  const settings = {
+    ...SETTINGS,
+    limits: { ...SETTINGS.limits, implementerAttempts: Number.NaN },
+  };
+  writeFileSync(join(layout.workspace, '.roundtable', 'settings.json'), JSON.stringify(settings));
+
+  const spawn = (_command, args) => {
+    spawns += 1;
+    const listeners = { close: [], error: [] };
+    const stdoutListeners = [];
+    const child = {
+      stdout: { on: (event, fn) => { if (event === 'data') stdoutListeners.push(fn); } },
+      stderr: { on: () => {} },
+      on(event, fn) { listeners[event]?.push(fn); },
+      kill() {},
+    };
+    queueMicrotask(() => {
+      const payload = roleResult({ runId: `rev-fail-${spawns}`, status: 'error', verdict: null, head: OLD_HEAD });
+      stdoutListeners.forEach((fn) => fn(Buffer.from(JSON.stringify(payload))));
+      for (const fn of listeners.close) fn(1, null);
+    });
+    return child;
+  };
+
+  const ctx = {
+    ...layout,
+    settings,
+    forge: {
+      findPullRequestForBranch: async () => ({ number: 202, headSha: `  ${OLD_HEAD}  ` }),
+      getIssue: async () => ({ number: issueNumber, body: 'Test review', labels: ['rt:go'] }),
+      addComment: async (_n, body) => { comments.push(body); },
+      addLabels: async (_n, next) => { labels.push(...next); },
+    },
+    git: {
+      ensureWorktree: async () => worktree,
+      checkoutHead: async (_wt, h) => { checkedOut.push(h); },
+    },
+    spawn,
+    native: { run: async () => roleResult() },
+  };
+
+  for (let i = 0; i < DEFAULT_IMPLEMENTER_ATTEMPTS + 1; i += 1) {
+    await runReviewerPullRequest(ctx, issueNumber);
+  }
+
+  assert.equal(spawns, DEFAULT_IMPLEMENTER_ATTEMPTS);
+  assert.deepEqual(checkedOut, Array(DEFAULT_IMPLEMENTER_ATTEMPTS).fill(OLD_HEAD));
+  assert.equal(comments.length, 1);
+  assert.deepEqual(labels, ['ss:blocked']);
+  const inbox = openInbox(layout.workspace);
+  assert.equal(inbox.row(`review:fail:${OLD_HEAD}:1`).body.head, OLD_HEAD);
+  assert.equal(inbox.row(`block:review:${OLD_HEAD}`).body.cap, DEFAULT_IMPLEMENTER_ATTEMPTS);
 });
