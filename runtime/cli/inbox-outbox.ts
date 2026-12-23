@@ -9,7 +9,8 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     const host = parsed.values.host?.trim() || '127.0.0.1';
     let port = 0;
     if (parsed.values.port !== undefined) {
-      const parsedPort = Number(parsed.values.port);
+      const rawPort = parsed.values.port.trim();
+      const parsedPort = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;
       if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
         stderr.write(`solosteward inbox serve: invalid --port "${parsed.values.port}"\n`);
         return 2;
@@ -62,11 +63,16 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     }
     let issue: number | undefined;
     if (parsed.values.issue !== undefined) {
-      if (!/^\d+$/.test(parsed.values.issue.trim())) {
+      const rawIssue = parsed.values.issue.trim();
+      if (!/^\d+$/.test(rawIssue)) {
         stderr.write('solosteward inbox send: --issue must be a non-negative integer\n');
         return 2;
       }
-      issue = Number(parsed.values.issue.trim());
+      issue = Number(rawIssue);
+      if (!Number.isSafeInteger(issue)) {
+        stderr.write('solosteward inbox send: --issue must be a non-negative integer\n');
+        return 2;
+      }
     }
     const { ingestInboundMessage } = await import('../inbox-ingest.ts');
     const result = ingestInboundMessage(
@@ -194,10 +200,13 @@ export async function handleOutbox(ctx: CliContext): Promise<number> {
     fetch: deps.fetch,
     ...(supFlag.supervisor ? { supervisor: supFlag.supervisor } : {}),
   });
-  const resolvedAdapters: Record<string, (typeof adapters)[string]> = { ...adapters };
+  const resolvedAdapters: Record<string, (typeof adapters)[string]> = Object.assign(
+    Object.create(null),
+    adapters,
+  );
   if (adapters.default) {
     for (const entry of outbox.pending(channel)) {
-      if (!resolvedAdapters[entry.channel]) {
+      if (!Object.hasOwn(resolvedAdapters, entry.channel) || !resolvedAdapters[entry.channel]) {
         resolvedAdapters[entry.channel] = adapters.default;
       }
     }
