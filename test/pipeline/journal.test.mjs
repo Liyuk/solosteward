@@ -125,9 +125,13 @@ test('parseInboxLine rejects malformed row and applied records with TypeError', 
     JSON.stringify({ type: 'unknown' }),
     JSON.stringify({ type: 'row', kind: 'poll', body: {}, at: 1 }),
     JSON.stringify({ type: 'row', id: '', kind: 'poll', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: '   ', kind: 'poll', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: '\t\n', kind: 'poll', body: {}, at: 1 }),
     JSON.stringify({ type: 'row', id: 123, kind: 'poll', body: {}, at: 1 }),
     JSON.stringify({ type: 'row', id: 'r1', body: {}, at: 1 }),
     JSON.stringify({ type: 'row', id: 'r1', kind: '', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: '  ', body: {}, at: 1 }),
+    JSON.stringify({ type: 'row', id: 'r1', kind: '\r\t', body: {}, at: 1 }),
     JSON.stringify({ type: 'row', id: 'r1', kind: 42, body: {}, at: 1 }),
     JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', at: 1 }),
     JSON.stringify({ type: 'row', id: 'r1', kind: 'poll', body: null, at: 1 }),
@@ -139,6 +143,8 @@ test('parseInboxLine rejects malformed row and applied records with TypeError', 
     '{"type":"row","id":"r1","kind":"poll","body":{},"at":1e309}',
     JSON.stringify({ type: 'applied', at: 1 }),
     JSON.stringify({ type: 'applied', id: '', at: 1 }),
+    JSON.stringify({ type: 'applied', id: '   ', at: 1 }),
+    JSON.stringify({ type: 'applied', id: '\t\n', at: 1 }),
     JSON.stringify({ type: 'applied', id: 99, at: 1 }),
     JSON.stringify({ type: 'applied', id: 'r1' }),
     JSON.stringify({ type: 'applied', id: 'r1', at: null }),
@@ -153,13 +159,65 @@ test('parseInboxLine rejects malformed row and applied records with TypeError', 
   }
 });
 
-test('markApplied throws TypeError for empty or non-string ids without writing to disk', () => {
+test('markApplied throws TypeError for empty, whitespace-only, or non-string ids without writing to disk', () => {
   const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
   const inbox = openInbox(root);
-  for (const bad of ['', null, undefined, 123, {}]) {
+  for (const bad of ['', '   ', '\t\n', null, undefined, 123, {}]) {
     assert.throws(() => inbox.markApplied(bad), TypeError);
   }
   assert.equal(existsSync(inbox.path), false);
+});
+
+test('append rejects non-object rows and whitespace-only id or kind without writing to disk', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const inbox = openInbox(root);
+  for (const badRow of [null, undefined, 42, 'row', true, []]) {
+    assert.throws(() => inbox.append(badRow), TypeError);
+  }
+  for (const bad of ['', '   ', '\t\n', null, undefined, 123]) {
+    assert.throws(() => inbox.append({ id: bad, kind: 'poll', body: {} }), TypeError);
+    assert.throws(() => inbox.append({ id: 'ok:1', kind: bad, body: {} }), TypeError);
+  }
+  assert.equal(existsSync(inbox.path), false);
+});
+
+test('append clones body on store and row()/rows() return isolated copies', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const inbox = openInbox(root);
+  const body = { nested: { count: 1 }, tags: ['a'] };
+  assert.equal(inbox.append({ id: 'clone:1', kind: 'poll', body }), true);
+
+  body.nested.count = 999;
+  body.tags.push('mutated-input');
+
+  const expected = { id: 'clone:1', kind: 'poll', body: { nested: { count: 1 }, tags: ['a'] } };
+  const fromRow = inbox.row('clone:1');
+  assert.deepEqual(fromRow, expected);
+
+  fromRow.body.nested.count = 2;
+  fromRow.body.tags.push('mutated-row');
+
+  const fromRows = inbox.rows();
+  assert.deepEqual(fromRows, [expected]);
+
+  fromRows[0].body.nested.count = 3;
+  fromRows[0].body.tags.push('mutated-rows');
+
+  assert.deepEqual(inbox.row('clone:1'), expected);
+  assert.deepEqual(openInbox(root).rows(), [expected]);
+});
+
+test('readJsonlJournal skips blank CRLF lines cleanly', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const first = JSON.stringify({ type: 'row', id: 'crlf:1', kind: 'poll', body: { n: 1 }, at: 1 });
+  const second = JSON.stringify({ type: 'row', id: 'crlf:2', kind: 'fix', body: { n: 2 }, at: 2 });
+  mkdirSync(defaultStateDir(root), { recursive: true });
+  writeFileSync(inboxPath(root), `\r\n${first}\r\n\r\n${second}\r\n\r\n`);
+  const inbox = openInbox(root);
+  assert.deepEqual(inbox.rows(), [
+    { id: 'crlf:1', kind: 'poll', body: { n: 1 } },
+    { id: 'crlf:2', kind: 'fix', body: { n: 2 } },
+  ]);
 });
 
 test('openInbox preserves first row on reload when duplicate row ids appear in the journal', () => {
