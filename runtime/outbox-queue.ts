@@ -99,6 +99,7 @@ const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_BASE_BACKOFF_MS = 1000;
 const DEFAULT_MAX_BACKOFF_MS = 300_000;
 const DEFAULT_WEBHOOK_TIMEOUT_MS = 10_000;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 
 export function outboxPath(home: string, supervisor?: string): string {
   return join(supervisorSessionDir(home, supervisor), 'outbox.jsonl');
@@ -236,12 +237,34 @@ function validateEnqueueInput(input: EnqueueOutboxInput): void {
   if (typeof input.payload !== 'object' || input.payload === null || Array.isArray(input.payload)) {
     throw new TypeError('payload must be a plain object');
   }
+  if (input.createdAt !== undefined && !isNonEmptyString(input.createdAt)) {
+    throw new TypeError('createdAt must be a non-empty string');
+  }
+}
+
+function isValidDateMs(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    !Number.isNaN(new Date(value).getTime())
+  );
+}
+
+function normalizeTimestampMs(value: unknown): number {
+  return isValidDateMs(value) ? value : Date.now();
+}
+
+function normalizeMaxAttempts(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return fallback;
 }
 
 function resolveNow(nowOpt: number | (() => number) | undefined, fallback: () => number): number {
-  if (typeof nowOpt === 'number') return nowOpt;
-  if (typeof nowOpt === 'function') return nowOpt();
-  return fallback();
+  const raw =
+    typeof nowOpt === 'number' ? nowOpt : typeof nowOpt === 'function' ? nowOpt() : fallback();
+  return normalizeTimestampMs(raw);
 }
 
 function computeBackoffMs(attempts: number, baseMs: number, maxMs: number): number {
@@ -258,7 +281,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
   const order: string[] = [];
   const inFlight = new Set<string>();
   const defaultNow = opts.now ?? Date.now;
-  const defaultMaxAttempts = opts.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+  const defaultMaxAttempts = normalizeMaxAttempts(opts.maxAttempts, DEFAULT_MAX_ATTEMPTS);
   const defaultBaseBackoffMs = opts.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
   const defaultMaxBackoffMs = opts.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
 
@@ -340,7 +363,8 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
     maxBackoffMs: number,
     result: FlushResult,
   ): Promise<void> => {
-    const attemptAt = new Date(nowMs).toISOString();
+    const safeNowMs = normalizeTimestampMs(nowMs);
+    const attemptAt = new Date(safeNowMs).toISOString();
     let sendResult: OutboxSendResult;
 
     try {
@@ -382,12 +406,18 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
     }
 
     const backoffMs = computeBackoffMs(nextAttempts, baseBackoffMs, maxBackoffMs);
+    const nextMs = safeNowMs + backoffMs;
+    const nextAttemptMs = isValidDateMs(nextMs)
+      ? nextMs
+      : Number.isFinite(nextMs) && nextMs > MAX_DATE_MS
+        ? MAX_DATE_MS
+        : safeNowMs;
     appendRecord({
       type: 'retry',
       id: entry.id,
       attempts: nextAttempts,
       at: attemptAt,
-      nextAttemptAt: new Date(nowMs + backoffMs).toISOString(),
+      nextAttemptAt: new Date(nextAttemptMs).toISOString(),
       error,
     });
     result.retried.push(entry.id);
@@ -408,7 +438,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
         payload: structuredClone(input.payload),
         status: 'pending',
         attempts: 0,
-        createdAt: input.createdAt ?? new Date(defaultNow()).toISOString(),
+        createdAt: input.createdAt ?? new Date(resolveNow(undefined, defaultNow)).toISOString(),
       };
       appendRecord({ type: 'enqueue', entry });
       return cloneEntry(entries.get(input.id)!);
@@ -434,7 +464,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
       };
 
       const nowMs = resolveNow(flushOpts.now, defaultNow);
-      const maxAttempts = flushOpts.maxAttempts ?? defaultMaxAttempts;
+      const maxAttempts = normalizeMaxAttempts(flushOpts.maxAttempts, defaultMaxAttempts);
       const baseBackoffMs = flushOpts.baseBackoffMs ?? defaultBaseBackoffMs;
       const maxBackoffMs = flushOpts.maxBackoffMs ?? defaultMaxBackoffMs;
 
