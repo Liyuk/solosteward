@@ -8,7 +8,8 @@ export function usagePauseJournalId(windowKey: string): string {
 }
 
 export function isoWeekKey(at: Date): string {
-  const d = new Date(Date.UTC(at.getFullYear(), at.getMonth(), at.getDate()));
+  const safe = at instanceof Date && Number.isFinite(at.getTime()) ? at : new Date();
+  const d = new Date(Date.UTC(safe.getFullYear(), safe.getMonth(), safe.getDate()));
   const dayNum = d.getUTCDay() || 7;
   d.setUTCDate(d.getUTCDate() + 4 - dayNum);
   const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
@@ -24,8 +25,19 @@ export function weeklyUsagePauseWindowKey(usageValue: unknown, at = new Date()):
 
 const USAGE_RESET_KEYS = ['resetsAt', 'weeklyResetAt', 'resetAt', 'resetDate', 'weeklyReset', 'reset'] as const;
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isValidPercent(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 function readUsageResetFromRecord(record: Record<string, unknown>): string | null {
   for (const key of USAGE_RESET_KEYS) {
+    if (!Object.hasOwn(record, key)) continue;
     const candidate = record[key];
     if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
   }
@@ -33,29 +45,33 @@ function readUsageResetFromRecord(record: Record<string, unknown>): string | nul
 }
 
 export function parseWeeklyUsageResetKey(value: unknown): string | null {
-  if (!value || typeof value !== 'object') return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const root = value as Record<string, unknown>;
   const top = readUsageResetFromRecord(root);
   if (top) return top;
+  if (!Object.hasOwn(root, 'plan')) return null;
   const plan = root.plan;
-  if (!plan || typeof plan !== 'object') return null;
-  const weeklyLimit = (plan as Record<string, unknown>).weeklyLimit;
-  if (!weeklyLimit || typeof weeklyLimit !== 'object') return null;
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return null;
+  const planRec = plan as Record<string, unknown>;
+  if (!Object.hasOwn(planRec, 'weeklyLimit')) return null;
+  const weeklyLimit = planRec.weeklyLimit;
+  if (!weeklyLimit || typeof weeklyLimit !== 'object' || Array.isArray(weeklyLimit)) return null;
   return readUsageResetFromRecord(weeklyLimit as Record<string, unknown>);
 }
 
 export function parseWeeklyUsagePercent(value: unknown): number | null {
-  if (!value || typeof value !== 'object') return null;
-  const root = value as Record<string, unknown>;
-  const usedPercent = root.usedPercent;
-  if (typeof usedPercent === 'number' && !Number.isNaN(usedPercent)) return usedPercent;
-  const plan = root.plan;
-  if (!plan || typeof plan !== 'object') return null;
-  const weeklyLimit = (plan as Record<string, unknown>).weeklyLimit;
-  if (!weeklyLimit || typeof weeklyLimit !== 'object') return null;
-  const percent = (weeklyLimit as Record<string, unknown>).percent;
-  if (typeof percent !== 'number' || Number.isNaN(percent)) return null;
-  return percent;
+  if (!isPlainRecord(value)) return null;
+  if (Object.hasOwn(value, 'usedPercent') && isValidPercent(value.usedPercent)) {
+    return value.usedPercent;
+  }
+  if (!Object.hasOwn(value, 'plan')) return null;
+  const plan = value.plan;
+  if (!isPlainRecord(plan)) return null;
+  if (!Object.hasOwn(plan, 'weeklyLimit')) return null;
+  const weeklyLimit = plan.weeklyLimit;
+  if (!isPlainRecord(weeklyLimit)) return null;
+  if (!Object.hasOwn(weeklyLimit, 'percent')) return null;
+  return isValidPercent(weeklyLimit.percent) ? weeklyLimit.percent : null;
 }
 
 export function weeklyUsagePauseReason(
@@ -72,7 +88,9 @@ export function weeklyUsagePauseReason(
 }
 
 export function usageShouldPause(percent: number | null, threshold: number): boolean {
-  return percent === null || percent >= threshold;
+  if (percent === null || !Number.isFinite(percent) || percent < 0) return true;
+  if (!Number.isFinite(threshold)) return true;
+  return percent >= threshold;
 }
 
 async function readGrokUsageStdout(
@@ -128,8 +146,9 @@ export async function readWeeklyUsage(ctx: RunContext): Promise<WeeklyUsageSnaps
   const at = ctx.usagePauseAt ?? new Date();
   const windowFromAt = ctx.usagePauseWindowKey ?? weeklyUsagePauseWindowKey(null, at);
   if (ctx.usagePercent) {
+    const raw = await ctx.usagePercent();
     return {
-      percent: await ctx.usagePercent(),
+      percent: isValidPercent(raw) ? raw : null,
       windowKey: windowFromAt,
     };
   }
