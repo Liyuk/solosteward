@@ -96,9 +96,10 @@ export function buildUpgradeHooks(workspace: string, spawnFn: ProcessSpawn): Upg
       await extractPinFromGitArchive(workspace, sha, destDir, spawnFn);
     },
     async runDoctor(entryPath, ws) {
-      const code = await new Promise<number>((resolveCode) => {
-        spawn(process.execPath, [entryPath, 'doctor', '--workspace', ws], { stdio: 'inherit' })
-          .on('exit', (c) => resolveCode(c ?? 1));
+      const code = await new Promise<number>((resolveCode, reject) => {
+        const child = spawn(process.execPath, [entryPath, 'doctor', '--workspace', ws], { stdio: 'inherit' });
+        child.on('error', reject);
+        child.on('exit', (c) => resolveCode(c ?? 1));
       });
       if (code === CONFIG_REFUSAL || code !== 0) {
         throw new Error(`doctor: exit ${code}`);
@@ -106,9 +107,10 @@ export function buildUpgradeHooks(workspace: string, spawnFn: ProcessSpawn): Upg
     },
     async runSmoke(entryPath) {
       const installRoot = dirname(dirname(entryPath));
-      const code = await new Promise<number>((resolveCode) => {
-        spawn(process.execPath, ['--test', SMOKE_TEST], { cwd: installRoot, stdio: 'inherit' })
-          .on('exit', (c) => resolveCode(c ?? 1));
+      const code = await new Promise<number>((resolveCode, reject) => {
+        const child = spawn(process.execPath, ['--test', SMOKE_TEST], { cwd: installRoot, stdio: 'inherit' });
+        child.on('error', reject);
+        child.on('exit', (c) => resolveCode(c ?? 1));
       });
       if (code !== 0) throw new Error(`smoke: exit ${code}`);
     },
@@ -167,28 +169,50 @@ export async function buildProductionRunContext(
   };
 }
 
+function resolveReleasesRootOption(
+  rawReleases: string | undefined,
+  cwd: string,
+  home: string,
+  env: NodeJS.ProcessEnv,
+  command: string,
+  stderr: CliContext['stderr'],
+): string | null {
+  if (rawReleases === undefined) {
+    return resolve(cwd, defaultReleasesRoot(home, env));
+  }
+  const trimmed = rawReleases.trim();
+  if (!trimmed) {
+    stderr.write(`solosteward ${command}: --releases must not be empty\n`);
+    return null;
+  }
+  return resolve(cwd, trimmed);
+}
+
 export async function handleLaunchdPlist(ctx: CliContext): Promise<number> {
   const { parsed, workspaceFlag, cwd, home, env, stdout, stderr } = ctx;
   if (parsed.values.global) {
-    const logDir = parsed.values['log-dir'];
+    const logDir = parsed.values['log-dir']?.trim();
     if (!logDir) {
       stderr.write('solosteward launchd-plist: --global requires --log-dir\n');
       return 2;
     }
+    const releasesRoot = resolveReleasesRootOption(parsed.values.releases, cwd, home, env, 'launchd-plist', stderr);
+    if (!releasesRoot) return 2;
     stdout.write(renderGlobalLaunchdPlist({
-      releasesRoot: resolve(parsed.values.releases ?? defaultReleasesRoot(home, env)),
-      logDir: resolve(logDir),
+      releasesRoot,
+      logDir: resolve(cwd, logDir),
       nodePath: collapseHomebrewNodePath(process.execPath),
       workingDirectory: defaultWorkingDirectory(home, env),
     }));
     return 0;
   }
-  if (!workspaceFlag) {
+  if (!workspaceFlag || !workspaceFlag.trim()) {
     stderr.write('solosteward launchd-plist: --workspace is required\n');
     return 2;
   }
   const workspace = await resolveWorkspace(cwd, workspaceFlag);
-  const releasesRoot = resolve(parsed.values.releases ?? defaultReleasesRoot(home, env));
+  const releasesRoot = resolveReleasesRootOption(parsed.values.releases, cwd, home, env, 'launchd-plist', stderr);
+  if (!releasesRoot) return 2;
   stdout.write(renderLaunchdPlist({
     workspace,
     releasesRoot,
@@ -198,19 +222,21 @@ export async function handleLaunchdPlist(ctx: CliContext): Promise<number> {
 }
 
 export async function handleSystemdUnit(ctx: CliContext): Promise<number> {
-  const { parsed, home, env, stdout, stderr } = ctx;
+  const { parsed, cwd, home, env, stdout, stderr } = ctx;
   if (!parsed.values.global) {
     stderr.write('solosteward systemd-unit: --global is required\n');
     return 2;
   }
-  const logDir = parsed.values['log-dir'];
+  const logDir = parsed.values['log-dir']?.trim();
   if (!logDir) {
     stderr.write('solosteward systemd-unit: --global requires --log-dir\n');
     return 2;
   }
+  const releasesRoot = resolveReleasesRootOption(parsed.values.releases, cwd, home, env, 'systemd-unit', stderr);
+  if (!releasesRoot) return 2;
   stdout.write(renderGlobalSystemdUnit({
-    releasesRoot: resolve(parsed.values.releases ?? defaultReleasesRoot(home, env)),
-    logDir: resolve(logDir),
+    releasesRoot,
+    logDir: resolve(cwd, logDir),
     nodePath: process.execPath,
   }));
   return 0;

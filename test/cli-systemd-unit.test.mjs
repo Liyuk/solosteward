@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
+  buildUpgradeHooks,
   checkMacosTccWarnings,
   collapseHomebrewNodePath,
   findTccProtectedFolder,
@@ -475,4 +476,115 @@ test('launchd plist and systemd unit PATH include Homebrew and ~/.local/bin and 
   assert.ok(cellarPlist.includes('/usr/local/bin'));
   assert.ok(cellarPlist.includes(localBin));
   assertUnique(cellarPlist);
+});
+
+test('launchd-plist and systemd-unit reject blank/whitespace --log-dir, --releases, and --workspace', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'ss-cli-validate-cwd-'));
+  const home = mkdtempSync(join(tmpdir(), 'ss-cli-validate-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, {
+      cwd,
+      home,
+      env: { ...process.env, SOLOSTEWARD_HOME: '', ROUNDTABLE_HOME: '', XDG_DATA_HOME: '' },
+      stdout: { write: (s) => { out += s; } },
+      stderr: { write: (s) => { err += s; } },
+    });
+    return { code, out, err };
+  };
+
+  for (const blank of ['', '   ', '\t']) {
+    // whitespace/empty --log-dir
+    const sysLog = await run(['systemd-unit', '--global', '--log-dir', blank]);
+    assert.equal(sysLog.code, 2);
+    assert.match(sysLog.err, /--global requires --log-dir/);
+
+    const launchdLog = await run(['launchd-plist', '--global', '--log-dir', blank]);
+    assert.equal(launchdLog.code, 2);
+    assert.match(launchdLog.err, /--global requires --log-dir/);
+
+    // blank/whitespace --releases
+    const sysRel = await run(['systemd-unit', '--global', '--log-dir', 'logs', '--releases', blank]);
+    assert.equal(sysRel.code, 2);
+    assert.match(sysRel.err, /--releases must not be empty/);
+
+    const launchdGlobalRel = await run(['launchd-plist', '--global', '--log-dir', 'logs', '--releases', blank]);
+    assert.equal(launchdGlobalRel.code, 2);
+    assert.match(launchdGlobalRel.err, /--releases must not be empty/);
+
+    const launchdWsRel = await run(['launchd-plist', '--workspace', repoRoot, '--releases', blank]);
+    assert.equal(launchdWsRel.code, 2);
+    assert.match(launchdWsRel.err, /--releases must not be empty/);
+
+    // blank/whitespace --workspace for non-global launchd-plist
+    const launchdWs = await run(['launchd-plist', '--workspace', blank]);
+    assert.equal(launchdWs.code, 2);
+    assert.match(launchdWs.err, /--workspace is required/);
+  }
+});
+
+test('launchd-plist and systemd-unit resolve relative --log-dir and --releases against ctx.cwd', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'ss-cli-rel-cwd-'));
+  const home = mkdtempSync(join(tmpdir(), 'ss-cli-rel-home-'));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const expectedLogDir = join(cwd, 'rel-logs');
+  const expectedReleases = join(cwd, 'rel-releases');
+  const expectedEntry = join(expectedReleases, CURRENT_LINK, PACKAGE_BIN);
+
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, {
+      cwd,
+      home,
+      env: { ...process.env, SOLOSTEWARD_HOME: '', ROUNDTABLE_HOME: '', XDG_DATA_HOME: '' },
+      stdout: { write: (s) => { out += s; } },
+      stderr: { write: (s) => { err += s; } },
+    });
+    return { code, out, err };
+  };
+
+  const sys = await run(['systemd-unit', '--global', '--log-dir', '  rel-logs  ', '--releases', '  rel-releases  ']);
+  assert.equal(sys.code, 0, sys.err);
+  assert.ok(sys.out.includes(expectedEntry), `expected ${expectedEntry} in:\n${sys.out}`);
+  assert.ok(sys.out.includes(`StandardOutput=append:${join(expectedLogDir, 'supervisor.out.log')}`));
+  assert.ok(sys.out.includes(`StandardError=append:${join(expectedLogDir, 'supervisor.err.log')}`));
+
+  const launchdGlobal = await run(['launchd-plist', '--global', '--log-dir', 'rel-logs', '--releases', 'rel-releases']);
+  assert.equal(launchdGlobal.code, 0, launchdGlobal.err);
+  assert.ok(launchdGlobal.out.includes(expectedEntry));
+  assert.ok(launchdGlobal.out.includes(join(expectedLogDir, 'supervisor.out.log')));
+  assert.ok(launchdGlobal.out.includes(join(expectedLogDir, 'supervisor.err.log')));
+
+  const launchdWs = await run(['launchd-plist', '--workspace', repoRoot, '--releases', 'rel-releases']);
+  assert.equal(launchdWs.code, 0, launchdWs.err);
+  assert.ok(launchdWs.out.includes(expectedEntry));
+});
+
+test('buildUpgradeHooks rejects cleanly on child spawn errors in runDoctor and runSmoke', async () => {
+  const hooks = buildUpgradeHooks('/tmp/unused-ws', async () => ({ code: 0, stdout: '', stderr: '' }));
+  const originalExecPath = process.execPath;
+  process.execPath = '/nonexistent/solosteward-missing-node-binary';
+  try {
+    await assert.rejects(
+      () => hooks.runDoctor('/nonexistent/releases/current/bin/solosteward.ts', '/tmp/unused-ws'),
+      /ENOENT/,
+    );
+    await assert.rejects(
+      () => hooks.runSmoke('/nonexistent/releases/current/bin/solosteward.ts'),
+      /ENOENT/,
+    );
+  } finally {
+    process.execPath = originalExecPath;
+  }
 });
