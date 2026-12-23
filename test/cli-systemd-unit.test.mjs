@@ -18,6 +18,7 @@ import {
   renderSystemdUnit,
 } from '../runtime/cli.ts';
 import { CURRENT_LINK, PACKAGE_BIN } from '../runtime/upgrade.ts';
+import { extractPlistProgramArguments } from '../runtime/service-units.ts';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -179,16 +180,58 @@ test('renderGlobalSystemdUnit escapes % specifiers in unquoted ExecStart args', 
   );
 });
 
-test('renderGlobalLaunchdPlist and renderLaunchdPlist reject empty paths and invalid XML 1.0 control characters', () => {
-  for (const bad of ['', '   ', '/bad\u0000', '/bad\u0008', '/bad\u000b', '/bad\u000c', '/bad\u000e', '/bad\u001f']) {
-    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: bad, logDir: '/var/log/ss', nodePath: '/usr/bin/node' }));
-    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: bad, nodePath: '/usr/bin/node' }));
-    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: bad }));
+test('renderGlobalLaunchdPlist and renderLaunchdPlist reject empty paths, CR/LF, and invalid XML 1.0 control characters', () => {
+  for (const bad of ['', '   ', '/bad\r', '/bad\n', '/bad\r\nDir', '/bad\u0000', '/bad\u0008', '/bad\u000b', '/bad\u000c', '/bad\u000e', '/bad\u001f']) {
+    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: bad, logDir: '/var/log/ss', nodePath: '/usr/bin/node', workingDirectory: '/Users/test/.solosteward' }));
+    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: bad, nodePath: '/usr/bin/node', workingDirectory: '/Users/test/.solosteward' }));
+    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: bad, workingDirectory: '/Users/test/.solosteward' }));
+    assert.throws(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: '/usr/bin/node', workingDirectory: bad }));
 
     assert.throws(() => renderLaunchdPlist({ workspace: bad, releasesRoot: '/opt/pins', nodePath: '/usr/bin/node' }));
     assert.throws(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: bad, nodePath: '/usr/bin/node' }));
     assert.throws(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: '/opt/pins', nodePath: bad }));
   }
+});
+
+test('renderSystemdUnit substitutes <workspace> and <entry> in a single pass without cross-substitution', () => {
+  const template = 'WorkingDirectory=<workspace>\nExecStart=<entry> run --workspace <workspace>\n';
+  const rendered = renderSystemdUnit(
+    { workspace: '/tmp/<entry>', entry: '/opt/<workspace>/bin/solosteward.ts' },
+    template,
+  );
+  assert.equal(
+    rendered,
+    'WorkingDirectory=/tmp/<entry>\nExecStart=/opt/<workspace>/bin/solosteward.ts run --workspace /tmp/<entry>\n',
+  );
+  assert.throws(() => renderSystemdUnit(
+    { workspace: '/ws', entry: '/opt/pins/current/bin/solosteward.ts' },
+    `${template}Environment=<unknown>\n`,
+  ), /unresolved systemd unit placeholder/);
+});
+
+test('extractPlistProgramArguments decodes XML entities in a single pass and handles hex, quotes, astral, and out-of-range code points', () => {
+  const plist = [
+    '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>',
+    '<key>ProgramArguments</key><array>',
+    '<string>&#38;lt;not-double-decoded&#38;gt;</string>',
+    '<string>&#x26;lt;hex-amp&#x26;gt;</string>',
+    '<string>&amp;lt;named-amp&amp;gt;</string>',
+    '<string>&quot;quoted&quot; &amp; &apos;apos&apos;</string>',
+    '<string>&#65;&#x42;&#x63;</string>',
+    '<string>&#128512; &#x1F600;</string>',
+    '<string>&#x110000; &#999999999999999999999; &unknown;</string>',
+    '</array></dict></plist>',
+  ].join('\n');
+
+  assert.deepEqual(extractPlistProgramArguments(plist), [
+    '&lt;not-double-decoded&gt;',
+    '&lt;hex-amp&gt;',
+    '&lt;named-amp&gt;',
+    '"quoted" & \'apos\'',
+    'ABc',
+    '😀 😀',
+    '&#x110000; &#999999999999999999999; &unknown;',
+  ]);
 });
 
 test('collapseHomebrewNodePath collapses Cellar paths to opt or bin symlinks and preserves non-Cellar paths', () => {
