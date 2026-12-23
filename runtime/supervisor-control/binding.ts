@@ -62,16 +62,22 @@ async function bindingFromFile(
   if (!baseRow && !overrideRow) return null;
 
   const str = (row: Record<string, unknown> | null, key: string) =>
-    row && typeof row[key] === 'string' ? (row[key] as string).trim() : '';
-  const num = (row: Record<string, unknown> | null, key: string) =>
-    row && typeof row[key] === 'number' && Number.isFinite(row[key] as number) ? row[key] as number : undefined;
+    row && Object.hasOwn(row, key) && typeof row[key] === 'string' ? (row[key] as string).trim() : '';
+  const posNum = (row: Record<string, unknown> | null, key: string) => {
+    if (!row || !Object.hasOwn(row, key)) return undefined;
+    const value = row[key];
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+  };
 
   const harness = str(overrideRow, 'harness') || str(baseRow, 'harness');
   const model = str(overrideRow, 'model') || str(baseRow, 'model');
   const owned = await projectsForSupervisor(home, supervisor);
+  const ownedWorktree = owned
+    .map((project) => (typeof project.checkout === 'string' ? project.checkout.trim() : ''))
+    .find(Boolean) ?? '';
   const worktree = isNamed
-    ? str(overrideRow, 'worktree') || owned[0]?.checkout || str(baseRow, 'worktree')
-    : str(baseRow, 'worktree') || owned[0]?.checkout || '';
+    ? str(overrideRow, 'worktree') || ownedWorktree || str(baseRow, 'worktree')
+    : str(baseRow, 'worktree') || ownedWorktree;
 
   if (!harness || !model || !worktree) {
     throw new Error('supervisor.json requires harness, model, and worktree');
@@ -81,20 +87,20 @@ async function bindingFromFile(
   if (effort) role.effort = effort;
   const command = str(overrideRow, 'command') || str(baseRow, 'command');
   if (command) role.command = command;
-  const jsonSchema = overrideRow && typeof overrideRow.jsonSchema === 'boolean'
+  const jsonSchema = overrideRow && Object.hasOwn(overrideRow, 'jsonSchema') && typeof overrideRow.jsonSchema === 'boolean'
     ? overrideRow.jsonSchema
-    : baseRow?.jsonSchema === true;
+    : baseRow !== null && Object.hasOwn(baseRow, 'jsonSchema') && baseRow.jsonSchema === true;
   if (jsonSchema) role.jsonSchema = true;
 
-  const timeoutSec = num(overrideRow, 'timeoutSec') ?? num(baseRow, 'timeoutSec');
+  const timeoutSec = posNum(overrideRow, 'timeoutSec') ?? posNum(baseRow, 'timeoutSec');
   const binding = bindingFromRole(role, worktree, deps, timeoutSec);
-  const threshold = num(overrideRow, 'contextThresholdTokens') ?? num(baseRow, 'contextThresholdTokens');
-  if (threshold !== undefined && threshold > 0) {
+  const threshold = posNum(overrideRow, 'contextThresholdTokens') ?? posNum(baseRow, 'contextThresholdTokens');
+  if (threshold !== undefined) {
     binding.contextThresholdTokens = threshold;
   }
-  const rawChain = overrideRow && Array.isArray(overrideRow.fallbackChain)
+  const rawChain = overrideRow && Object.hasOwn(overrideRow, 'fallbackChain') && Array.isArray(overrideRow.fallbackChain)
     ? overrideRow.fallbackChain
-    : baseRow && Array.isArray(baseRow.fallbackChain)
+    : baseRow && Object.hasOwn(baseRow, 'fallbackChain') && Array.isArray(baseRow.fallbackChain)
       ? baseRow.fallbackChain
       : undefined;
   const chainEntries = parseFallbackChain(rawChain);
@@ -113,19 +119,27 @@ async function bindingFromProjects(
   const globalConfig = await loadGlobalConfig(home).catch((): GlobalConfig => ({}));
   let fallback: { role: RoleConfig; worktree: string } | null = null;
   for (const project of projects) {
+    const worktree = typeof project.checkout === 'string' ? project.checkout.trim() : '';
+    if (!worktree) continue;
     let config;
     try {
-      config = await loadProjectConfig(project.checkout);
+      config = await loadProjectConfig(worktree);
     } catch {
       config = undefined;
     }
-    const supervisor = resolveSupervisorRole(config, globalConfig);
+    const resolvedSupervisor = resolveSupervisorRole(config, globalConfig);
     const chainEntries = config?.fallbackChain ?? globalConfig.fallbackChain;
-    if (supervisor?.harness && supervisor.model) {
+    const supervisorHarness = typeof resolvedSupervisor?.harness === 'string' ? resolvedSupervisor.harness.trim() : '';
+    const supervisorModel = typeof resolvedSupervisor?.model === 'string' ? resolvedSupervisor.model.trim() : '';
+    if (resolvedSupervisor && supervisorHarness && supervisorModel) {
       try {
-        const binding = bindingFromRole(supervisor, project.checkout, deps);
+        const binding = bindingFromRole(
+          { ...resolvedSupervisor, harness: supervisorHarness, model: supervisorModel },
+          worktree,
+          deps,
+        );
         if (chainEntries?.length) {
-          const chain = buildSupervisorFallbackChain(chainEntries, project.checkout, deps, undefined, false);
+          const chain = buildSupervisorFallbackChain(chainEntries, worktree, deps, undefined, false);
           if (chain.length) binding.fallbackChain = chain;
         }
         return binding;
@@ -134,8 +148,11 @@ async function bindingFromProjects(
         throw err;
       }
     }
-    if (!fallback && config?.roles.implementer.harness && config.roles.implementer.model) {
-      fallback = { role: config.roles.implementer, worktree: project.checkout };
+    const implRole = config?.roles.implementer;
+    const implHarness = typeof implRole?.harness === 'string' ? implRole.harness.trim() : '';
+    const implModel = typeof implRole?.model === 'string' ? implRole.model.trim() : '';
+    if (!fallback && implRole && implHarness && implModel) {
+      fallback = { role: { ...implRole, harness: implHarness, model: implModel }, worktree };
     }
   }
   if (!fallback) return null;
@@ -179,12 +196,15 @@ function bindingFromRole(role: RoleConfig, worktree: string, deps: ControlDeps, 
   if (!adapter.runSession) {
     throw new Error(`harness "${adapter.name}" does not support resumable sessions`);
   }
+  const normalizedTimeout = typeof timeoutSec === 'number' && Number.isFinite(timeoutSec) && timeoutSec > 0
+    ? timeoutSec
+    : undefined;
   return {
     adapter,
     model: resolvedRole.model,
     effort: resolvedRole.effort,
     worktree,
-    timeoutSec,
+    timeoutSec: normalizedTimeout,
   };
 }
 
