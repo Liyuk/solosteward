@@ -6,6 +6,8 @@ import test from 'node:test';
 
 import { openInbox } from '../../runtime/inbox.ts';
 import {
+  implementerFailBody,
+  implementerRunId,
   issueBranchName,
   reviewJournalId,
   reviewPassesMergeGate,
@@ -14,6 +16,7 @@ import {
   runLoop,
   runReviewerPullRequest,
 } from '../../runtime/pipeline.ts';
+import { reviewFailCount } from '../../runtime/pipeline/journal.ts';
 
 const SETTINGS = {
   version: 1,
@@ -431,4 +434,95 @@ test('a non-terminal reviewer result journals review_fail and blocks at the atte
   await runReviewerPullRequest(ctx, issueNumber);
   assert.equal(spawns, 2);
   assert.equal(comments.length, 1);
+});
+
+test('issueBranchName validates positive safe integer issue numbers', () => {
+  assert.equal(issueBranchName(42), 'ss/42');
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => issueBranchName(bad), RangeError);
+  }
+});
+
+test('reviewJournalId trims valid heads and rejects blank or control-character heads', () => {
+  assert.equal(reviewJournalId('  abc123  '), 'review:abc123');
+  for (const bad of ['', '   ', '\t\n', 'abc\ndef', 'abc\x00def', 'abc\x7fdef']) {
+    assert.throws(() => reviewJournalId(bad), TypeError);
+  }
+});
+
+test('implementerRunId rejects invalid issue numbers and trims run IDs', () => {
+  const rows = new Map([
+    ['implementer:run:10', { id: 'implementer:run:10', kind: 'implementer_run', body: { runId: '  run-10  ' } }],
+    ['implementer:run:11', { id: 'implementer:run:11', kind: 'implementer_run', body: { runId: '   \t ' } }],
+    ['implementer:run:-1', { id: 'implementer:run:-1', kind: 'implementer_run', body: { runId: 'run-neg' } }],
+  ]);
+  const fakeInbox = { row: (id) => rows.get(id) };
+
+  assert.equal(implementerRunId(fakeInbox, 10), 'run-10');
+  assert.equal(implementerRunId(fakeInbox, 11), null);
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(implementerRunId(fakeInbox, bad), null);
+  }
+});
+
+test('reviewPassesMergeGate trims run IDs and rejects blank or matching IDs', () => {
+  const makeRow = (runId) => ({
+    id: reviewJournalId(IMPLEMENTER_HEAD),
+    kind: 'review',
+    body: { status: 'ok', verdict: 'pass', runId },
+  });
+
+  assert.equal(reviewPassesMergeGate(makeRow('   '), 'impl-1'), false);
+  assert.equal(reviewPassesMergeGate(makeRow('  impl-1  '), 'impl-1'), false);
+  assert.equal(reviewPassesMergeGate(makeRow('impl-1'), '  impl-1  '), false);
+  assert.equal(reviewPassesMergeGate(makeRow('  fixer-1  '), 'impl-1', 'fixer-1'), false);
+  assert.equal(reviewPassesMergeGate(makeRow('fixer-1'), 'impl-1', '  fixer-1  '), false);
+  assert.equal(reviewPassesMergeGate(makeRow('  rev-1  '), 'impl-1', 'fixer-1'), true);
+});
+
+test('reviewIsTerminal only accepts pass, reject, or block when status is ok', () => {
+  const makeRow = (status, verdict) => ({
+    id: reviewJournalId(IMPLEMENTER_HEAD),
+    kind: 'review',
+    body: { status, verdict },
+  });
+
+  for (const verdict of ['pass', 'reject', 'block']) {
+    assert.equal(reviewIsTerminal(makeRow('ok', verdict)), true);
+  }
+  for (const verdict of [null, undefined, '', '   ', 'unknown', 'PASS', 123]) {
+    assert.equal(reviewIsTerminal(makeRow('ok', verdict)), false);
+  }
+  assert.equal(reviewIsTerminal(makeRow('timeout', null)), true);
+  assert.equal(reviewIsTerminal(makeRow('error', 'pass')), false);
+});
+
+test('reviewFailCount trims head and returns 0 for blank heads', () => {
+  const fakeInbox = {
+    rows: () => [
+      { id: 'review:fail:abc1111:1', kind: 'review_fail', body: { head: 'abc1111' } },
+      { id: 'review:fail:abc1111:2', kind: 'review_fail', body: { head: 'abc1111' } },
+      { id: 'review:fail:blank:1', kind: 'review_fail', body: { head: '' } },
+    ],
+  };
+
+  assert.equal(reviewFailCount(fakeInbox, ''), 0);
+  assert.equal(reviewFailCount(fakeInbox, '   '), 0);
+  assert.equal(reviewFailCount(fakeInbox, '  abc1111  '), 2);
+});
+
+test('implementerFailBody omits whitespace-only detail', () => {
+  const base = {
+    runId: 'run-fail-1',
+    status: 'error',
+    verdict: null,
+    head: IMPLEMENTER_HEAD,
+    artifacts: [],
+    evidence: [],
+    usage: null,
+  };
+
+  assert.equal('detail' in implementerFailBody(1, { ...base, detail: '' }), false);
+  assert.equal('detail' in implementerFailBody(1, { ...base, detail: '  \t\n  ' }), false);
+  assert.equal(implementerFailBody(1, { ...base, detail: 'boom' }).detail, 'boom');
 });

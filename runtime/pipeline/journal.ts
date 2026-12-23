@@ -9,7 +9,13 @@ export const IMPLEMENTER_BLOCK_COMMENT = 'SoloSteward: the implementer failed re
 export const REVIEW_BLOCK_COMMENT = 'SoloSteward: the reviewer failed repeatedly. This issue is ss:blocked until owner intervention.';
 export const FIXER_BLOCK_COMMENT = 'SoloSteward: fixer rounds for red checks are exhausted. This issue is ss:blocked until owner intervention.';
 
+const TERMINAL_REVIEW_VERDICTS = new Set(['pass', 'reject', 'block']);
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
 export function issueBranchName(issueNumber: number): string {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+    throw new RangeError(`Expected a positive safe integer issue number, got ${String(issueNumber)}`);
+  }
   return `ss/${issueNumber}`;
 }
 
@@ -43,7 +49,11 @@ export async function blockLabeled(
 }
 
 export function reviewJournalId(head: string): string {
-  return `review:${head}`;
+  const trimmed = head.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) {
+    throw new TypeError(`Invalid review head: ${JSON.stringify(head)}`);
+  }
+  return `review:${trimmed}`;
 }
 
 export function implementerRunBody(issueNumber: number, result: RoleResult): Record<string, unknown> {
@@ -63,7 +73,7 @@ export function implementerFailBody(issueNumber: number, result: RoleResult): Re
     usage: result.usage,
   };
   const detail = (result as { detail?: unknown }).detail;
-  if (typeof detail === 'string' && detail.length > 0) body.detail = detail;
+  if (typeof detail === 'string' && detail.trim().length > 0) body.detail = detail;
   return body;
 }
 
@@ -89,14 +99,19 @@ export function reviewIsTerminal(row: InboxRow | undefined): boolean {
   if (!row || row.kind !== INBOX_KIND.review) return false;
   const status = row.body.status;
   if (status === 'timeout') return true;
-  if (status === 'ok' && row.body.verdict != null) return true;
+  if (status === 'ok' && typeof row.body.verdict === 'string' && TERMINAL_REVIEW_VERDICTS.has(row.body.verdict)) {
+    return true;
+  }
   return false;
 }
 
 export function implementerRunId(inbox: InboxHandle, issueNumber: number): string | null {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) return null;
   const runRow = inbox.row(`implementer:run:${issueNumber}`);
   const runId = runRow?.body?.runId;
-  return typeof runId === 'string' && runId.length > 0 ? runId : null;
+  if (typeof runId !== 'string') return null;
+  const trimmed = runId.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function reviewPassesMergeGate(
@@ -107,12 +122,18 @@ export function reviewPassesMergeGate(
   if (!row || row.kind !== INBOX_KIND.review) return false;
   if (row.body.status !== 'ok' || row.body.verdict !== 'pass') return false;
   const runId = row.body.runId;
-  if (typeof runId !== 'string' || runId.length === 0) return false;
-  if (implementerId && runId === implementerId) return false;
-  if (fixerId && runId === fixerId) return false;
+  if (typeof runId !== 'string') return false;
+  const trimmedRunId = runId.trim();
+  if (trimmedRunId.length === 0) return false;
+  const trimmedImplementerId = typeof implementerId === 'string' ? implementerId.trim() : '';
+  const trimmedFixerId = typeof fixerId === 'string' ? fixerId.trim() : '';
+  if (trimmedImplementerId.length > 0 && trimmedRunId === trimmedImplementerId) return false;
+  if (trimmedFixerId.length > 0 && trimmedRunId === trimmedFixerId) return false;
   return true;
 }
 
 export function reviewFailCount(inbox: InboxHandle, head: string): number {
-  return inbox.rows().filter((row) => row.kind === INBOX_KIND.reviewFail && row.body.head === head).length;
+  const trimmed = head.trim();
+  if (trimmed.length === 0) return 0;
+  return inbox.rows().filter((row) => row.kind === INBOX_KIND.reviewFail && row.body.head === trimmed).length;
 }
