@@ -220,11 +220,13 @@ test('redactDiff normalizes sensitivePaths needles and redacts secrets in preser
   assert.match(out, /diff --git a\/secrets-public\/ok\.ts b\/secrets-public\/ok\.ts\n@@ -1 \+1 @@\n\+export const ok = true;/);
 });
 
-test('clipRedacted guards max <= 0, non-finite max, fractional max, and surrogate-pair boundaries', () => {
+test('clipRedacted guards max <= 0, non-number max, non-finite max, fractional max, and surrogate-pair boundaries', () => {
   assert.equal(clipRedacted('hello world', 0), '');
   assert.equal(clipRedacted('hello world', -5), '');
   assert.equal(clipRedacted('hello world', -0), '');
   assert.equal(clipRedacted('hello world', Number.NEGATIVE_INFINITY), '');
+  assert.equal(clipRedacted('hello world', /** @type {any} */ ('5')), '');
+  assert.equal(clipRedacted('hello world', /** @type {any} */ (null)), '');
   assert.equal(clipRedacted('hello world', 0.5), '');
   assert.equal(clipRedacted('abcdef', 3.9), 'def');
 
@@ -314,14 +316,14 @@ test('redactDiff matches sensitivePaths with backslashes, leading /, duplicate /
     '+export const ok = true;',
   ].join('\n');
 
-  for (const needle of ['secrets\\prod.env', '/secrets', 'secrets//prod.env', 'secrets/./prod.env']) {
+  for (const needle of ['secrets\\prod.env', '/secrets', 'secrets//prod.env', 'secrets/./prod.env', '  .\\secrets\\  ', '  secrets//prod.env  ']) {
     const out = redactDiff(diff, [needle]);
     assert.match(out, /^diff --git a\/secrets\/prod\.env b\/secrets\/prod\.env\n\[redacted sensitive path\]\n/, needle);
     assert.doesNotMatch(out, /SECRET_PROD_VALUE/, needle);
     assert.match(out, /diff --git a\/src\/app\.ts b\/src\/app\.ts\n@@ -1 \+1 @@\n\+export const ok = true;/, needle);
   }
 
-  for (const ignored of ['', '/', '///', '.', './']) {
+  for (const ignored of ['', '   ', '/', '///', '.', './']) {
     assert.equal(redactDiff(diff, [ignored]), diff, `ignored needle ${JSON.stringify(ignored)}`);
   }
 });
@@ -347,4 +349,18 @@ test('redactSecrets does not match auth scheme or key/value patterns across newl
 
   const apiKeySameLine = `${'api' + '_key'}:\tinline_key_val\nkeep_me`;
   assert.equal(redactSecrets(apiKeySameLine), '[redacted]\nkeep_me');
+});
+
+test('diffHasSecret does not match auth scheme or key/value patterns across newlines', () => {
+  const diff = [
+    'diff --git a/doc.md b/doc.md',
+    '--- a/doc.md',
+    '+++ b/doc.md',
+    '@@ -1 +1,4 @@',
+    `+${AUTH_SCHEME}`,
+    '+ordinary next line',
+    `+${'tok' + 'en'}:`,
+    '+another ordinary line',
+  ].join('\n');
+  assert.equal(diffHasSecret(diff), false);
 });
