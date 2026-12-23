@@ -91,8 +91,8 @@
 <p>Every harness returns a typed <code>RoleResult</code>. Passing <code>review</code> requires a distinct <code>runId</code> from <code>implement</code> or <code>fix</code> on the same <code>head</code>, preventing self-approval. Usage probes gate lane starts and retryable errors step through <code>fallbackModel</code> and <code>escalationModel</code>.</p>
 </li>
 <li class="card highlight-card">
-<div class="highlight-head"><span class="highlight-no" aria-hidden="true">05</span><h3>Recalibrated U/D/Q Autonomy with Diagnostic L/I/C &amp; Safety Veto</h3></div>
-<p>Live <code>rt-bench</code> scores <code>overall</code> from <strong>U</strong> (unsupervised), <strong>D</strong> (self-decision), and <strong>Q</strong> (quality) rather than penalizing idle queues, while tracking <strong>I</strong>, <strong>C</strong>, and <strong>L</strong> as diagnostics. Any safety veto caps overall at <code>0</code> for 7 days.</p>
+<div class="highlight-head"><span class="highlight-no" aria-hidden="true">05</span><h3>Recalibrated U/D/Q Autonomy with Diagnostic I/C &amp; Safety Veto</h3></div>
+<p>Live <code>rt-bench</code> scores <code>overall</code> from <strong>U</strong> (unsupervised), <strong>D</strong> (self-decision), and <strong>Q</strong> (quality), while tracking <strong>I</strong> (self-iteration) and <strong>C</strong> (cost) as diagnostics. Legacy forced Self-Loop (<code>L</code>) is retired. Any safety veto caps overall at <code>0</code> for 7 days.</p>
 </li>
 <li class="card highlight-card">
 <div class="highlight-head"><span class="highlight-no" aria-hidden="true">06</span><h3>v0.4.0 Guardrails, MCP Interop &amp; Modular Strict TypeScript</h3></div>
@@ -508,13 +508,13 @@
 
 <section id="optimization" aria-labelledby="opt-h">
 <h2 id="opt-h"><span class="sec-num" aria-hidden="true">§8</span> U/L/I/D Baseline &amp; Sub-Metric Table</h2>
-<p>Sub-metric breakdown comparing the committed baseline profile (<code>U0 L1 I1 D2</code>, overall <strong>0</strong>) and the live <code>v0.4.0</code> <code>rt-bench</code> snapshot (<code>U3 D4 Q5 (I4 C4 L0)</code>, <strong>679</strong> merged PRs / <strong>645</strong> autonomous) against Level-5 targets.</p>
+<p>Sub-metric breakdown comparing the committed baseline profile (<code>U0 L1 I1 D2</code>, overall <strong>0</strong>) and the live <code>v0.4.0</code> <code>rt-bench</code> snapshot (<code>U3 D4 Q5 (I4 C4)</code>, <strong>679</strong> merged PRs / <strong>645</strong> autonomous) against Level-5 targets.</p>
 <div class="abstract-box" role="note" aria-label="Progress since baseline">
 <p><strong>Progress since 2026-11-16 baseline:</strong> Unsupervised stability moved <strong>U 0 → 3</strong> (<code>U1</code> MTBI <code>128.3 h</code>, <code>U3</code> manual starts <code>21 → 0</code>, <code>U4</code> freeze recovery <code>62% → 100.0%</code>). Self-decision rose <strong>D 2 → 4</strong> (<code>D1</code> <code>0</code>, <code>D2</code> max wait <code>0.0 h</code>, <code>D3</code> <code>100.0%</code>, <code>D4</code> rollback <code>0.0%</code>, <code>D5</code> <code>98.7%</code>). Newly wired quality and iteration metrics hit <strong>Q = 5</strong> (<code>1.3%</code> rework, <code>100.0%</code> 14d survival), <strong>I = 4</strong> (<code>98.1%</code> PR-shipped, <code>0.987</code> first-pass), and <strong>C = 4</strong> (<code>52,546</code> tokens/issue). Raw <code>min(U, D, Q) = 3</code>; 5 secret-leak scan refusals blocked unsafe diffs in the last 7d, triggering the 7-day veto cap (overall = 0).</p>
 </div>
 <div class="table-wrap">
 <table>
-<caption>Autonomy benchmark dimensions: Baseline (2026-11-16, U0 L1 I1 D2) vs. Live (2026-12-22, U3 D4 Q5 (I4 C4 L0)) and Level-5 targets</caption>
+<caption>Autonomy benchmark dimensions: Baseline (2026-11-16, U0 L1 I1 D2) vs. Live (2026-12-22, U3 D4 Q5 (I4 C4)) and Level-5 targets</caption>
 <thead>
 <tr>
 <th scope="col">Dimension</th>
@@ -531,13 +531,6 @@
 <td data-label="Baseline (2026-11-16)">1, 1, 0, 1, 2, 0 (score <strong>0</strong>)</td>
 <td data-label="Live (2026-12-22)">5, 5, 5, 5, 2, 2 (score <strong>3</strong>)<br><small>U1 MTBI 128.3 h · U2 streak 128.3 h · U3 0 manual · U4 100.0%</small></td>
 <td data-label="Level-5 target">≥72 h MTBI &amp; streak, 0 manual starts, 100% recovery, 7/7 slices</td>
-</tr>
-<tr>
-<th scope="row"><strong>L</strong> — Self-Loop</th>
-<td data-label="Sub-metrics">L1 self-merge days, L2 acceptance, L3 merge share, L4 external/day, L5 idle hours</td>
-<td data-label="Baseline (2026-11-16)">2, 1, 1, 0, 2 (score <strong>1</strong>)</td>
-<td data-label="Live (2026-12-22)">0, n/m, 0, 0, 0 (score <strong>0</strong>)<br><small>0/7 ss:self merges · 39.7 h idle (diagnostic only)</small></td>
-<td data-label="Level-5 target">7/7 days, ≥80% acceptance, ≥40% share, ≤3 external/wk, ≤1 h idle</td>
 </tr>
 <tr>
 <th scope="row"><strong>I</strong> — Self-Iteration</th>
