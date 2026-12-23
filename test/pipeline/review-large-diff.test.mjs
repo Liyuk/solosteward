@@ -142,6 +142,100 @@ test('summarizeDiffStat counts +++ / --- hunk lines accurately and parses git-qu
   ].join('\n'));
 });
 
+test('boundReviewDiff handles non-positive, NaN, Infinity, and fractional maxBytes', () => {
+  const sample = modifiedFileDiff('src/app.ts', 5);
+  assert.equal(boundReviewDiff(sample, 0), '');
+  assert.equal(boundReviewDiff(sample, -1), '');
+  assert.equal(boundReviewDiff(sample, -100), '');
+  assert.equal(boundReviewDiff(sample, -Infinity), '');
+  assert.equal(boundReviewDiff(sample, NaN), '');
+  assert.equal(boundReviewDiff(sample, 0.9), '');
+  assert.equal(boundReviewDiff(sample, Infinity), sample);
+
+  const longLine = 'a'.repeat(500);
+  const fractionalLimit = 200.9;
+  const bounded = boundReviewDiff(longLine, fractionalLimit);
+  assert.ok(Buffer.byteLength(bounded, 'utf8') <= Math.floor(fractionalLimit));
+  assert.match(bounded, /exceeded 200 byte inline limit/);
+});
+
+test('summarizeDiffStat preserves non-BMP characters in quoted git paths', () => {
+  const diff = [
+    'diff --git "a/dir/😀 rocket 🚀.txt" "b/dir/😀 rocket 🚀.txt"',
+    'index 1111111..2222222 100644',
+    '--- "a/dir/😀 rocket 🚀.txt"',
+    '+++ "b/dir/😀 rocket 🚀.txt"',
+    '@@ -1,0 +1,1 @@',
+    '+hello',
+    '',
+  ].join('\n');
+
+  const stat = summarizeDiffStat(diff);
+  assert.equal(stat, [
+    ' dir/😀 rocket 🚀.txt | 1 (+1/-0)',
+    ' 1 file changed, 1 insertions(+), 0 deletions(-)',
+  ].join('\n'));
+});
+
+test('summarizeDiffStat and boundReviewDiff handle CRLF diffs cleanly', () => {
+  const crlfDiff = [
+    'diff --git a/src/plain.ts b/src/plain.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/plain.ts',
+    '+++ b/src/plain.ts',
+    '@@ -1,1 +1,2 @@',
+    '-old',
+    '+new',
+    '+more',
+    'diff --git "a/dir/with space.txt" "b/dir/with space.txt"',
+    'index 1111111..2222222 100644',
+    '--- "a/dir/with space.txt"',
+    '+++ "b/dir/with space.txt"',
+    '@@ -1,0 +1,1 @@',
+    '+hi',
+    'diff --git a/assets/logo.png b/assets/logo.png',
+    'index 1111111..2222222 100644',
+    'GIT binary patch',
+    'literal 4',
+    'LcmZ',
+    'diff --git a/legacy/gone.txt b/legacy/gone.txt',
+    'index 1111111..0000000 100644',
+    '--- a/legacy/gone.txt',
+    '+++ /dev/null',
+    '@@ -1,2 +0,0 @@',
+    '-line one',
+    '-line two',
+    '',
+  ].join('\r\n');
+
+  const stat = summarizeDiffStat(crlfDiff);
+  assert.equal(stat, [
+    ' src/plain.ts | 3 (+2/-1)',
+    ' dir/with space.txt | 1 (+1/-0)',
+    ' assets/logo.png | Bin',
+    ' legacy/gone.txt | 2 (+0/-2)',
+    ' 4 files changed, 3 insertions(+), 3 deletions(-)',
+  ].join('\n'));
+  assert.ok(!stat.includes('\r'));
+
+  const deletedCrlf = [
+    'diff --git a/legacy/old.txt b/legacy/old.txt',
+    'index 1111111..0000000 100644',
+    '--- a/legacy/old.txt',
+    '+++ /dev/null',
+    '@@ -1,3 +0,0 @@',
+    '-first deleted line ' + 'x'.repeat(100),
+    '-second deleted line ' + 'x'.repeat(100),
+    '-third deleted line ' + 'x'.repeat(100),
+    '',
+  ].join('\r\n');
+  const maxBytes = Buffer.byteLength(deletedCrlf, 'utf8') - 1;
+  const bounded = boundReviewDiff(deletedCrlf, maxBytes);
+  assert.ok(Buffer.byteLength(bounded, 'utf8') <= maxBytes);
+  assert.match(bounded, /^diff --git a\/legacy\/old\.txt b\/legacy\/old\.txt\n\[deleted file hunk collapsed \(3 deleted lines\);/);
+  assert.ok(!bounded.includes('\r'));
+});
+
 test('boundReviewDiff does not split UTF-16 surrogate pairs when truncating without newline fallback', () => {
   const emojiDiff = '😀'.repeat(100);
   const originalBytes = Buffer.byteLength(emojiDiff, 'utf8');

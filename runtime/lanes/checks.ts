@@ -18,6 +18,8 @@ export const MAX_CI_RERUNS = 3;
 
 /** Exact name, or GitHub Actions matrix suffix (`check` ↔ `check (ubuntu-latest)`). */
 export function matchesRequiredCheck(checkName: string, required: string): boolean {
+  if (typeof checkName !== 'string' || typeof required !== 'string') return false;
+  if (!required.trim()) return false;
   return checkName === required || checkName.startsWith(`${required} (`);
 }
 
@@ -31,10 +33,14 @@ export function isUnassignedCancelled(check: CheckCard): boolean {
 }
 
 export function checksPhase(checks: CheckCard[], required: readonly string[]): 'pending' | 'red' | 'green' {
-  if (!required.length) return 'green';
+  const activeRequired = Array.isArray(required)
+    ? required.filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
+    : [];
+  if (!activeRequired.length) return 'green';
+  const checkList = Array.isArray(checks) ? checks : [];
   let pending = false;
-  for (const name of required) {
-    const hits = checks.filter((check) => matchesRequiredCheck(check.name, name));
+  for (const name of activeRequired) {
+    const hits = checkList.filter((check) => matchesRequiredCheck(check.name, name));
     if (!hits.length) {
       pending = true;
       continue;
@@ -54,8 +60,12 @@ export async function describeFailedChecks(
   required: readonly string[],
   forge: LaneForge,
 ): Promise<{ summary: string; brief: string }> {
-  const failing = checks.filter((check) =>
-    required.some((req) => matchesRequiredCheck(check.name, req))
+  const activeRequired = Array.isArray(required)
+    ? required.filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
+    : [];
+  const checkList = Array.isArray(checks) ? checks : [];
+  const failing = checkList.filter((check) =>
+    activeRequired.some((req) => matchesRequiredCheck(check.name, req))
     && check.status === 'completed'
     && check.conclusion !== 'success'
     && !isUnassignedCancelled(check),
@@ -83,8 +93,13 @@ export async function describeFailedChecks(
 
 export const MAX_REVIEW_DIFF_BYTES = 100 * 1024;
 
+function stripCr(line: string): string {
+  return line.endsWith('\r') ? line.slice(0, -1) : line;
+}
+
 function isDeletedFileBlock(block: string): boolean {
-  for (const line of block.split('\n')) {
+  for (const rawLine of block.split('\n')) {
+    const line = stripCr(rawLine);
     if (line.startsWith('@@ ')) break;
     if (line.startsWith('deleted file mode ') || line === '+++ /dev/null') return true;
   }
@@ -93,11 +108,11 @@ function isDeletedFileBlock(block: string): boolean {
 
 function summarizeDeletedFileBlock(block: string): string {
   const lines = block.split('\n');
-  const header = lines[0] ?? '';
+  const header = stripCr(lines[0] ?? '');
   let inHunk = false;
   let deletedLines = 0;
   for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i];
+    const line = stripCr(lines[i]);
     if (line.startsWith('@@ ')) {
       inHunk = true;
       continue;
@@ -110,38 +125,42 @@ function summarizeDeletedFileBlock(block: string): string {
 }
 
 function unquoteGitPath(escaped: string): string {
+  const simple: Record<string, number> = {
+    a: 0x07,
+    b: 0x08,
+    t: 0x09,
+    n: 0x0a,
+    v: 0x0b,
+    f: 0x0c,
+    r: 0x0d,
+    '"': 0x22,
+    '\\': 0x5c,
+  };
   const bytes: number[] = [];
-  for (let i = 0; i < escaped.length; i += 1) {
-    const ch = escaped[i];
-    if (ch !== '\\' || i + 1 >= escaped.length) {
+  for (let i = 0; i < escaped.length; ) {
+    const cp = escaped.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    const step = ch.length;
+    if (ch !== '\\' || i + step >= escaped.length) {
       bytes.push(...Buffer.from(ch, 'utf8'));
+      i += step;
       continue;
     }
-    const next = escaped[i + 1];
+    const next = escaped[i + step];
     if (next >= '0' && next <= '7') {
-      const oct = escaped.slice(i + 1, i + 4);
+      const oct = escaped.slice(i + step, i + step + 3);
       if (/^[0-7]{3}$/.test(oct)) {
         bytes.push(parseInt(oct, 8));
-        i += 3;
+        i += step + 3;
         continue;
       }
     }
-    const simple: Record<string, number> = {
-      a: 0x07,
-      b: 0x08,
-      t: 0x09,
-      n: 0x0a,
-      v: 0x0b,
-      f: 0x0c,
-      r: 0x0d,
-      '"': 0x22,
-      '\\': 0x5c,
-    };
-    if (next in simple) {
+    if (Object.hasOwn(simple, next)) {
       bytes.push(simple[next]);
-      i += 1;
+      i += step + 1;
     } else {
       bytes.push(...Buffer.from(ch, 'utf8'));
+      i += step;
     }
   }
   return Buffer.from(bytes).toString('utf8');
@@ -164,8 +183,9 @@ function readQuotedToken(text: string, start: number): { value: string; end: num
 }
 
 function extractDiffStatFile(headerLine: string | undefined): string {
-  if (!headerLine?.startsWith('diff --git ')) return 'unknown';
-  const rest = headerLine.slice('diff --git '.length);
+  const line = headerLine !== undefined ? stripCr(headerLine) : undefined;
+  if (!line?.startsWith('diff --git ')) return 'unknown';
+  const rest = line.slice('diff --git '.length);
   if (rest.startsWith('"')) {
     const first = readQuotedToken(rest, 0);
     if (!first || rest[first.end] !== ' ') return 'unknown';
@@ -203,7 +223,7 @@ export function summarizeDiffStat(diff: string): string {
     let binary = false;
     let inHunk = false;
     for (let i = 1; i < lines.length; i += 1) {
-      const line = lines[i];
+      const line = stripCr(lines[i]);
       if (line.startsWith('@@ ')) {
         inHunk = true;
         continue;
@@ -236,8 +256,13 @@ export function summarizeDiffStat(diff: string): string {
  * truncates any remaining excess with a clear note pointing to `git diff`.
  */
 export function boundReviewDiff(diff: string, maxBytes = MAX_REVIEW_DIFF_BYTES): string {
+  if (Number.isNaN(maxBytes) || maxBytes <= 0) return '';
+  if (maxBytes === Infinity) return diff;
+  const limit = Math.floor(maxBytes);
+  if (limit <= 0) return '';
+
   const originalBytes = Buffer.byteLength(diff, 'utf8');
-  if (originalBytes <= maxBytes) return diff;
+  if (originalBytes <= limit) return diff;
 
   const blocks = diff.split(/(?=^diff --git )/m);
   let collapsed = false;
@@ -249,20 +274,20 @@ export function boundReviewDiff(diff: string, maxBytes = MAX_REVIEW_DIFF_BYTES):
     return block;
   }).join('');
 
-  if (Buffer.byteLength(processed, 'utf8') <= maxBytes) {
+  if (Buffer.byteLength(processed, 'utf8') <= limit) {
     if (!collapsed) return processed;
     const note = `\n[note: deleted-file hunks were collapsed to keep the prompt bounded; inspect the full diff in the worktree via \`git diff\`]\n`;
-    if (Buffer.byteLength(processed + note, 'utf8') <= maxBytes) {
+    if (Buffer.byteLength(processed + note, 'utf8') <= limit) {
       return processed + note;
     }
     return processed;
   }
 
-  const note = `\n\n[diff truncated: ${originalBytes} bytes exceeded ${maxBytes} byte inline limit. Inspect the full diff in the worktree via \`git diff\`.]\n`;
+  const note = `\n\n[diff truncated: ${originalBytes} bytes exceeded ${limit} byte inline limit. Inspect the full diff in the worktree via \`git diff\`.]\n`;
   const noteBytes = Buffer.byteLength(note, 'utf8');
-  const budget = Math.max(0, maxBytes - noteBytes);
+  const budget = Math.max(0, limit - noteBytes);
   if (budget === 0) {
-    return note.slice(0, maxBytes);
+    return note.slice(0, limit);
   }
 
   let lo = 0;
