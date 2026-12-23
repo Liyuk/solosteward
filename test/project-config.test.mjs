@@ -650,6 +650,180 @@ checkCommand: npm test
   assert.equal(second.model, 'm-2');
 });
 
+test('__proto__-only documents do not inject checkCommand, lanes, role commands, or supervisor', () => {
+  const protoNames = Object.getOwnPropertyNames(Object.prototype);
+  const onlyProto = (body) => `__proto__:\n${body}`;
+  const cases = [
+    ['checkCommand', '  checkCommand: echo injected\n'],
+    ['lanes', '  lanes: 1\n'],
+    ['roles.implementer.command', '  roles:\n    implementer:\n      harness: command\n      model: injected\n      command: echo injected\n'],
+    ['roles.supervisor', '  roles:\n    supervisor:\n      harness: command\n      model: injected\n      command: echo injected\n'],
+    ['supervisor', '  supervisor:\n    harness: command\n    model: injected\n    command: echo injected\n'],
+  ];
+  for (const [name, body] of cases) {
+    const doc = parseConfigDocument(onlyProto(body));
+    assert.equal(Object.getPrototypeOf(doc), Object.prototype, name);
+    assert.equal(Object.hasOwn(doc, '__proto__'), true, name);
+    assert.equal(doc.checkCommand, undefined, name);
+    const config = projectConfigFromDocument(doc);
+    assert.deepEqual(config, defaultProjectConfig(), name);
+    assert.equal({}.checkCommand, undefined, name);
+    assert.equal({}.lanes, undefined, name);
+    assert.equal({}.command, undefined, name);
+  }
+
+  const nestedRoles = projectConfigFromDocument(parseConfigDocument(`
+roles:
+  __proto__:
+    implementer:
+      harness: command
+      model: injected
+      command: echo injected
+`));
+  assert.deepEqual(nestedRoles, defaultProjectConfig());
+  assert.equal(nestedRoles.roles.implementer.command, undefined);
+
+  const nestedProfiles = projectConfigFromDocument(parseConfigDocument(`
+profiles:
+  __proto__:
+    deep:
+      model: injected
+      command: echo injected
+      roles:
+        implementer:
+          command: echo injected
+`));
+  assert.equal(nestedProfiles.profiles, undefined);
+
+  const global = globalConfigFromDocument(parseConfigDocument(`
+__proto__:
+  supervisor:
+    harness: command
+    model: injected
+    command: echo injected
+  roles:
+    supervisor:
+      harness: command
+      model: injected
+      command: echo injected
+  fallbackChain:
+    - harness: command
+      model: injected
+      command: echo injected
+`));
+  assert.deepEqual(global, {});
+
+  const alongside = projectConfigFromDocument(parseConfigDocument(`
+checkCommand: npm test
+__proto__:
+  lanes: 1
+  checkCommand: echo injected
+roles:
+  implementer:
+    harness: pi
+    model: kept
+  __proto__:
+    reviewer:
+      harness: command
+      model: injected
+      command: echo injected
+`));
+  assert.equal(alongside.checkCommand, 'npm test');
+  assert.equal(alongside.lanes, DEFAULT_LANES);
+  assert.equal(alongside.roles.implementer.model, 'kept');
+  assert.deepEqual(alongside.roles.reviewer, { harness: '', model: '' });
+  assert.equal(alongside.roles.supervisor, undefined);
+
+  assert.equal(Object.prototype.checkCommand, undefined);
+  assert.equal(Object.prototype.lanes, undefined);
+  assert.equal(Object.prototype.command, undefined);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.deepEqual(Object.getOwnPropertyNames(Object.prototype), protoNames);
+});
+
+test('config readers ignore inherited command and supervisor fields', () => {
+  const injectedRole = {
+    harness: 'command',
+    model: 'injected',
+    effort: 'high',
+    command: 'echo injected',
+    jsonSchema: true,
+  };
+  const inheritedRoot = Object.create({
+    checkCommand: 'echo injected',
+    checkTimeoutSec: 1,
+    implementTimeoutSec: 2,
+    fixTimeoutSec: 3,
+    reviewTimeoutSec: 4,
+    lanes: 1,
+    sensitivePaths: ['secret'],
+    requiredChecks: ['evil'],
+    roles: {
+      implementer: injectedRole,
+      reviewer: injectedRole,
+      fixer: injectedRole,
+      splitter: injectedRole,
+      supervisor: injectedRole,
+    },
+    profiles: {
+      deep: {
+        model: 'injected',
+        command: 'echo injected',
+        roles: { implementer: injectedRole },
+      },
+    },
+    fallbackModel: 'injected',
+    escalationModel: 'injected',
+    fallbackChain: [injectedRole],
+    pinAfterMerge: true,
+    quotaFiveHourMin: 0,
+    quotaWeeklyMin: 0,
+    cycleMs: 1000,
+    maxFixRounds: 9,
+    askTimeout: '1s',
+    limits: {
+      maxLaneInvocations: 1,
+      maxLaneTokens: 1,
+      maxDailyInvocations: 1,
+      maxDailyTokens: 1,
+    },
+    maxLaneInvocations: 2,
+    supervisor: injectedRole,
+  });
+  assert.deepEqual(projectConfigFromDocument(inheritedRoot), defaultProjectConfig());
+  assert.deepEqual(globalConfigFromDocument(inheritedRoot), {});
+
+  const roles = Object.create({ implementer: injectedRole, supervisor: injectedRole });
+  roles.reviewer = { harness: 'pi', model: 'kept' };
+  const profiles = Object.create({
+    deep: { model: 'injected', command: 'echo injected', roles: { implementer: injectedRole } },
+  });
+  profiles.standard = { effort: 'low', roles: { reviewer: { model: 'kept-review' } } };
+  const mixed = projectConfigFromDocument({
+    checkCommand: 'npm test',
+    roles,
+    profiles,
+    limits: Object.create({ maxLaneInvocations: 9, maxDailyTokens: 9 }),
+  });
+  assert.equal(mixed.checkCommand, 'npm test');
+  assert.deepEqual(mixed.roles.implementer, { harness: '', model: '' });
+  assert.equal(mixed.roles.implementer.command, undefined);
+  assert.equal(mixed.roles.supervisor, undefined);
+  assert.equal(mixed.roles.reviewer.harness, 'command');
+  assert.equal(mixed.roles.reviewer.model, 'kept');
+  assert.equal(mixed.profiles.deep, undefined);
+  assert.deepEqual(mixed.profiles.standard, {
+    effort: 'low',
+    roles: { reviewer: { model: 'kept-review' } },
+  });
+  assert.equal(mixed.maxLaneInvocations, undefined);
+  assert.equal(mixed.maxDailyTokens, undefined);
+
+  const globalRoles = Object.create({ supervisor: injectedRole });
+  assert.deepEqual(globalConfigFromDocument({ roles: globalRoles }), {});
+  assert.deepEqual(globalConfigFromDocument(Object.create({ supervisor: injectedRole, fallbackChain: [injectedRole] })), {});
+});
+
 test('parseConfigDocument stops map parsing on bare - sequence items at same indent', () => {
   const doc = parseConfigDocument(`
 checkCommand: npm test
