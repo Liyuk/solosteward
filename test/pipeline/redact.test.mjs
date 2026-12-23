@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { diffHasSecret, failureSignature, failureSignatureLine, redactDiff } from '../../runtime/redact.ts';
+import { clipRedacted, diffHasSecret, failureSignature, failureSignatureLine, redactDiff } from '../../runtime/redact.ts';
 
 // Build synthetic secret tokens via concatenation so this test file's own diff passes diffHasSecret.
 const AUTH_SCHEME = 'Bea' + 'rer';
@@ -218,4 +218,74 @@ test('redactDiff normalizes sensitivePaths needles and redacts secrets in preser
   assert.doesNotMatch(out, /secret_val/);
   assert.doesNotMatch(out, /HIDDEN_CONTENT/);
   assert.match(out, /diff --git a\/secrets-public\/ok\.ts b\/secrets-public\/ok\.ts\n@@ -1 \+1 @@\n\+export const ok = true;/);
+});
+
+test('clipRedacted guards max <= 0, non-finite max, and surrogate-pair boundaries', () => {
+  assert.equal(clipRedacted('hello world', 0), '');
+  assert.equal(clipRedacted('hello world', -5), '');
+  assert.equal(clipRedacted('hello world', -0), '');
+  assert.equal(clipRedacted('hello world', 0.5), '');
+
+  const long = 'a'.repeat(2500);
+  assert.equal(clipRedacted(long, Number.NaN).length, 2000);
+  assert.equal(clipRedacted(long, Number.POSITIVE_INFINITY).length, 2000);
+  assert.equal(clipRedacted(long, Number.NEGATIVE_INFINITY).length, 2000);
+
+  // '😀' is a UTF-16 surrogate pair (\uD83D\uDE00, length 2)
+  assert.equal(clipRedacted('a😀', 1), '');
+  assert.equal(clipRedacted('a😀', 2), '😀');
+  assert.equal(clipRedacted('ab😀c', 2), 'c');
+  assert.equal(clipRedacted('ab😀c', 3), '😀c');
+});
+
+test('redactDiff normalizes backslashes, repeated slashes, and dot segments in diff paths', () => {
+  const dotDotEnv = [
+    'diff --git a/foo/../.env b/foo/../.env',
+    '@@ -1 +1 @@',
+    '+SECRET_ENV_VALUE',
+  ].join('\n');
+  assert.equal(
+    redactDiff(dotDotEnv, ['.env']),
+    'diff --git a/foo/../.env b/foo/../.env\n[redacted sensitive path]\n',
+  );
+
+  const doubleSlash = [
+    'diff --git a/secrets//key.pem b/secrets//key.pem',
+    '@@ -1 +1 @@',
+    '+PRIVATE_PEM_BODY',
+  ].join('\n');
+  assert.equal(
+    redactDiff(doubleSlash, ['secrets']),
+    'diff --git a/secrets//key.pem b/secrets//key.pem\n[redacted sensitive path]\n',
+  );
+
+  const backslash = [
+    'diff --git a/secrets\\key.pem b/secrets\\key.pem',
+    '@@ -1 +1 @@',
+    '+WINDOWS_SECRET_KEY',
+  ].join('\n');
+  assert.equal(
+    redactDiff(backslash, ['secrets/key.pem']),
+    'diff --git a/secrets\\key.pem b/secrets\\key.pem\n[redacted sensitive path]\n',
+  );
+
+  const leadingParent = [
+    'diff --git a/../.env b/../.env',
+    '@@ -1 +1 @@',
+    '+PARENT_SECRET_ENV',
+  ].join('\n');
+  assert.equal(
+    redactDiff(leadingParent, ['./.env']),
+    'diff --git a/../.env b/../.env\n[redacted sensitive path]\n',
+  );
+
+  const needleNormalized = [
+    'diff --git a/secrets/sub/key.pem b/secrets/sub/key.pem',
+    '@@ -1 +1 @@',
+    '+NESTED_SECRET',
+  ].join('\n');
+  assert.equal(
+    redactDiff(needleNormalized, ['foo/../secrets\\']),
+    'diff --git a/secrets/sub/key.pem b/secrets/sub/key.pem\n[redacted sensitive path]\n',
+  );
 });
