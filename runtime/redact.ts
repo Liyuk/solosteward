@@ -18,11 +18,15 @@ export function redactSecrets(text: string): string {
 }
 
 const DEFAULT_CLIP_MAX = 2000;
+const DEFAULT_ONE_LINE_MAX = 240;
 
 export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
-  const limit = Number.isFinite(max) ? Math.floor(max) : DEFAULT_CLIP_MAX;
-  if (limit <= 0) return '';
+  const raw = Number.isNaN(max) ? DEFAULT_CLIP_MAX : max;
+  if (raw <= 0) return '';
   const clean = redactSecrets(text).replace(/\r/g, '').trim();
+  if (raw === Number.POSITIVE_INFINITY) return clean;
+  const limit = Math.floor(raw);
+  if (limit <= 0) return '';
   if (clean.length <= limit) return clean;
   const sliced = clean.slice(-limit);
   const firstCode = sliced.charCodeAt(0);
@@ -32,8 +36,9 @@ export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
   return sliced;
 }
 
-export function oneLine(text: string, max = 240): string {
-  return clipRedacted(text, max).replace(/\s+/g, ' ').trim();
+export function oneLine(text: string, max = DEFAULT_ONE_LINE_MAX): string {
+  const limit = Number.isNaN(max) ? DEFAULT_ONE_LINE_MAX : max;
+  return clipRedacted(text, limit).replace(/\s+/g, ' ').trim();
 }
 
 export function diffHasSecret(diff: string): boolean {
