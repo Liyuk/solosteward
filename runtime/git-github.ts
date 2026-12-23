@@ -30,9 +30,17 @@ async function git(args: string[], opts: GitGitHubOptions, cwd?: string): Promis
   return stdout;
 }
 
+function assertIssueId(issue: number): void {
+  if (!Number.isSafeInteger(issue) || issue <= 0) {
+    throw new TypeError(`invalid issue id: ${String(issue)}`);
+  }
+}
+
 async function defaultBranch(opts: GitGitHubOptions): Promise<string> {
-  const ref = await git(['symbolic-ref', 'refs/remotes/origin/HEAD'], opts);
-  const name = ref.trim().split('/').pop();
+  const ref = (await git(['symbolic-ref', 'refs/remotes/origin/HEAD'], opts)).trim();
+  const prefix = 'refs/remotes/origin/';
+  if (!ref.startsWith(prefix)) throw new Error('cannot resolve default branch');
+  const name = ref.slice(prefix.length);
   if (!name) throw new Error('cannot resolve default branch');
   return name;
 }
@@ -114,6 +122,7 @@ export async function createGitClient(opts: GitGitHubOptions) {
 
   return {
     async ensureWorktree(issue: number, branch: string) {
+      assertIssueId(issue);
       const path = join(worktreesRoot, String(issue));
       if (await hasWorktree(opts, path)) return path;
       const base = await defaultBranch(opts);
@@ -130,8 +139,11 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async pushBranch(branch: string, worktree: string) {
+      if (typeof branch !== 'string' || !branch.trim()) {
+        throw new Error('refusing to push an empty branch name');
+      }
       const base = await defaultBranch(opts);
-      if (branch === base) {
+      if (branch === base || branch.trim() === base) {
         throw new Error('refusing to push the default branch');
       }
       await execFile('git', ['-C', worktree, 'push', 'origin', `HEAD:refs/heads/${branch}`], {
@@ -146,13 +158,14 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async resetToDefaultHead(issue: number, branch: string) {
+      assertIssueId(issue);
       const path = join(worktreesRoot, String(issue));
       const base = await defaultBranch(opts);
       assertLanePush(branch, base);
+      await git(['fetch', 'origin', base], opts);
       if (!(await hasWorktree(opts, path))) {
         await git(['worktree', 'add', '--no-track', '-B', branch, path, `origin/${base}`], opts);
       }
-      await git(['fetch', 'origin', base], opts);
       let remoteHasBranch = false;
       try {
         await git(['fetch', 'origin', branch], opts);
@@ -256,6 +269,7 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async removeWorktree(issue: number, branch?: string): Promise<void> {
+      assertIssueId(issue);
       const path = join(worktreesRoot, String(issue));
       if (await hasWorktree(opts, path)) {
         try {
