@@ -565,10 +565,12 @@ export function createWebhookAdapter(url: string, opts: WebhookAdapterOptions = 
             createdAt: entry.createdAt,
           };
 
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-        ...opts.headers,
-      };
+      const hasContentType =
+        opts.headers !== undefined &&
+        Object.keys(opts.headers).some((key) => key.toLowerCase() === 'content-type');
+      const headers: Record<string, string> = hasContentType
+        ? { ...opts.headers }
+        : { 'content-type': 'application/json', ...opts.headers };
 
       const signal =
         Number.isFinite(timeoutMs) &&
