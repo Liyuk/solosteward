@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { CONFIG_REFUSAL, doctor, runLoop } from '../../runtime/pipeline.ts';
+import { CONFIG_REFUSAL, ConfigRefusal, doctor, loadSettings, normalizeSettings, runLoop } from '../../runtime/pipeline.ts';
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -159,6 +159,136 @@ test('doctor with dispatch grok roles never invokes the native runner', async (t
     native,
   });
   assert.equal(nativeCalled, false);
+});
+
+test('doctor refuses entries inside workspace when a segment contains ..', async (t) => {
+  for (const relEntry of ['v1..v2/entry.mjs', '..entry/cli.mjs', 'v1..v2/roundtable']) {
+    const layout = layoutFor(t);
+    const entryPath = join(layout.workspace, relEntry);
+    mkdirSync(join(entryPath, '..'), { recursive: true });
+    writeFileSync(entryPath, '#!/usr/bin/env node\n');
+    layout.entryPath = entryPath;
+    const { code, polled } = await runWith(layout, validSettings());
+    assert.equal(code, CONFIG_REFUSAL, `expected refusal for ${relEntry}`);
+    assert.equal(polled.value, false, `must not poll for ${relEntry}`);
+  }
+});
+
+test('doctor allows an entry outside workspace in a sibling directory containing ..', async (t) => {
+  const layout = layoutFor(t);
+  const sibling = `${layout.workspace}..sibling`;
+  const entryPath = join(sibling, 'roundtable');
+  mkdirSync(sibling, { recursive: true });
+  writeFileSync(entryPath, '#!/usr/bin/env node\n');
+  t.after(() => rmSync(sibling, { recursive: true, force: true }));
+  layout.entryPath = entryPath;
+  const { code, polled } = await runWith(layout, validSettings());
+  assert.equal(code, 0);
+  assert.equal(polled.value, true);
+});
+
+test('loadSettings, normalizeSettings, and doctor refuse non-object settings and missing sections', async (t) => {
+  const invalidValues = [null, 'str', 42, true, []];
+  for (const bad of invalidValues) {
+    const layout = layoutFor(t);
+    writeProjectSettings(layout.workspace, bad);
+    await assert.rejects(
+      () => loadSettings(layout.workspace),
+      (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+    );
+    assert.throws(
+      () => normalizeSettings(bad),
+      (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+    );
+    const code = await runLoop({
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: bad,
+      pathEntries: layout.pathEntries,
+      polled: { value: false },
+    });
+    assert.equal(code, CONFIG_REFUSAL);
+  }
+
+  for (const section of ['e2e', 'merge', 'limits', 'roles']) {
+    for (const badSection of [undefined, null, 'str', 42, []]) {
+      const layout = layoutFor(t);
+      const settings = validSettings();
+      if (badSection === undefined) {
+        delete settings[section];
+      } else {
+        settings[section] = badSection;
+      }
+      writeProjectSettings(layout.workspace, settings);
+      await assert.rejects(
+        () => loadSettings(layout.workspace),
+        (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+        `loadSettings ${section}=${JSON.stringify(badSection)}`,
+      );
+      const code = await runLoop({
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings,
+        pathEntries: layout.pathEntries,
+        polled: { value: false },
+      });
+      assert.equal(code, CONFIG_REFUSAL, `runLoop ${section}=${JSON.stringify(badSection)}`);
+    }
+  }
+});
+
+test('doctor refuses non-finite, non-number, and out-of-range numeric limits', async (t) => {
+  const cases = [
+    ['usageCap', -1],
+    ['usageCap', NaN],
+    ['usageCap', Infinity],
+    ['usageCap', -Infinity],
+    ['usageCap', '100'],
+    ['usageCap', null],
+    ['usageCap', undefined],
+    ['acceptanceRounds', 0],
+    ['acceptanceRounds', NaN],
+    ['acceptanceRounds', Infinity],
+    ['acceptanceRounds', -Infinity],
+    ['acceptanceRounds', undefined],
+    ['acceptanceRounds', '3'],
+    ['maxTurns', 0],
+    ['maxTurns', NaN],
+    ['maxTurns', Infinity],
+    ['maxTurns', -Infinity],
+    ['maxTurns', undefined],
+    ['maxTurns', '8'],
+    ['implementerAttempts', 0],
+    ['implementerAttempts', -2],
+    ['implementerAttempts', NaN],
+    ['implementerAttempts', Infinity],
+    ['implementerAttempts', -Infinity],
+    ['implementerAttempts', '3'],
+    ['usagePausePercent', 0],
+    ['usagePausePercent', 100],
+    ['usagePausePercent', NaN],
+    ['usagePausePercent', Infinity],
+    ['usagePausePercent', -Infinity],
+    ['usagePausePercent', undefined],
+    ['usagePausePercent', '90'],
+  ];
+
+  for (const [key, value] of cases) {
+    const layout = layoutFor(t);
+    const settings = validSettings();
+    settings.limits[key] = value;
+    const { code, polled } = await runWith(layout, settings);
+    assert.equal(code, CONFIG_REFUSAL, `expected refusal for limits.${key}=${String(value)}`);
+    assert.equal(polled.value, false, `must not poll for limits.${key}=${String(value)}`);
+  }
+
+  // Boundary valid case: usageCap === 0 is allowed
+  const layout = layoutFor(t);
+  const settings = validSettings();
+  settings.limits.usageCap = 0;
+  const { code, polled } = await runWith(layout, settings);
+  assert.equal(code, 0);
+  assert.equal(polled.value, true);
 });
 
 function layoutFor(t) {
