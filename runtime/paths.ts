@@ -33,7 +33,7 @@ const within = (root: string, path: string): boolean => path === root || path.st
  * The work root itself must already exist.
  */
 export async function createConfinement(workRoot: string): Promise<Confinement> {
-  if (typeof workRoot !== 'string' || workRoot === '') throw new TypeError('workRoot must be a non-empty string');
+  if (typeof workRoot !== 'string' || workRoot === '' || workRoot.includes('\0')) throw new TypeError('workRoot must be a non-empty string');
   const lexicalRoot = resolve(workRoot);
   const realRoot = await realpath(lexicalRoot);
   const rootStat = await lstat(realRoot);
@@ -81,7 +81,7 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
       const parent = resolve(current, '..');
       if (parent === current) throw new PathEscapeError(`No existing ancestor for: ${parts.join('/')}`);
       retries = 0;
-      tail.push(current.slice(parent.length + 1));
+      tail.push(basename(current));
       current = parent;
     }
   }
@@ -98,7 +98,9 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
     { create = false, fs = { mkdir } }: { create?: boolean; fs?: { mkdir: typeof mkdir } } = {},
   ): Promise<T> {
     const lexical = await this.resolve(path);
+    if (lexical === lexicalRoot) throw new PathEscapeError(`Cannot access parent of work root: ${path}`);
     const components = relative(lexicalRoot, dirname(lexical)).split(sep).filter(Boolean);
+    if (components.includes('..')) throw new PathEscapeError(`Parent path escapes work root: ${path}`);
     const handles: FileHandle[] = [];
     try {
       const rootHandle = await open(realRoot, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
