@@ -56,13 +56,28 @@ export async function emitToOutbox(
   }
 }
 
+function normalizeChannel(channel: string | undefined): string {
+  const trimmed = typeof channel === 'string' ? channel.trim() : '';
+  return trimmed || 'default';
+}
+
+function normalizeNowMs(raw: unknown): { now: number; nowIso: string } {
+  const candidate = typeof raw === 'number' && Number.isFinite(raw) ? raw : Date.now();
+  const date = new Date(candidate);
+  if (Number.isNaN(date.getTime())) {
+    const fallback = Date.now();
+    return { now: fallback, nowIso: new Date(fallback).toISOString() };
+  }
+  return { now: candidate, nowIso: date.toISOString() };
+}
+
 export function noticeOutboxEntries(pending: SupervisorNotice[]): OutboxEntry[] {
   const entries: OutboxEntry[] = [];
   for (const notice of pending) {
     if (notice.kind !== 'ask' && notice.kind !== 'block') continue;
     entries.push({
       id: `notice:${notice.id}`,
-      channel: notice.channel ?? 'default',
+      channel: normalizeChannel(notice.channel),
       kind: notice.kind,
       payload: {
         noticeId: notice.id,
@@ -86,13 +101,15 @@ export async function recordPromoteSkip(
   onNote?: (line: string) => void | Promise<void>,
   supervisor?: string,
 ): Promise<void> {
+  const line = oneLine(reason, 500);
+  if (!line) return;
   if (onNote) {
-    await onNote(reason);
+    await onNote(line);
     return;
   }
   const dir = join(supervisorDir(home, supervisor), 'logs');
   await mkdir(dir, { recursive: true });
-  await appendFile(join(dir, 'supervisor.log'), `${oneLine(reason, 500)}\n`);
+  await appendFile(join(dir, 'supervisor.log'), `${line}\n`);
 }
 
 export async function resolveActionProjects(
@@ -104,11 +121,15 @@ export async function resolveActionProjects(
   const owned = await projectsForSupervisor(home, supName);
   const rawProject = typeof action.project === 'string' ? action.project.trim() : '';
   const rawSlug = typeof action.slug === 'string' ? action.slug.trim() : '';
-  const issueLabel = action.issue != null ? ` #${action.issue}` : '';
+  const issueLabel =
+    typeof action.issue === 'number' && Number.isSafeInteger(action.issue) && action.issue > 0
+      ? ` #${action.issue}`
+      : '';
 
   const refuse = async (reason: string): Promise<{ projects: ProjectRecord[]; skippedReason: string }> => {
-    await recordPromoteSkip(home, reason, options.onNote, supName);
-    return { projects: [], skippedReason: reason };
+    const sanitized = oneLine(reason, 500);
+    await recordPromoteSkip(home, sanitized, options.onNote, supName);
+    return { projects: [], skippedReason: sanitized };
   };
 
   if (rawProject && rawSlug && rawProject !== rawSlug) {
@@ -172,7 +193,8 @@ export async function applySessionDecision(
     return { skippedReason: reason };
   }
   const targetProject = opened[0].project;
-  const now = typeof input.now === 'function' ? input.now() : typeof input.now === 'number' ? input.now : Date.now();
+  const rawNow = typeof input.now === 'function' ? input.now() : typeof input.now === 'number' ? input.now : Date.now();
+  const { now, nowIso } = normalizeNowMs(rawNow);
   const inbox = openSupervisorInbox(home, { now: () => now, supervisor: input.supervisor });
   const resolved = inbox.reply(
     { issue: action.issue, slug: targetProject.slug },
@@ -180,7 +202,7 @@ export async function applySessionDecision(
       reply: action.reply,
       by: action.by,
       action: action.type === 'unblock' ? 'resume' : 'block',
-      resolvedAt: new Date(now).toISOString(),
+      resolvedAt: nowIso,
     },
   );
   let applied = false;
@@ -210,11 +232,11 @@ export async function applySessionDecision(
         source,
         kind: action.type === 'unblock' ? 'resume' : 'pause',
         internalized: 'no',
-        at: new Date(now).toISOString(),
+        at: nowIso,
       });
       if (action.type === 'block' || source === 'self') {
         await appendDecisionEvent(home, project.slug, {
-          at: new Date(now).toISOString(),
+          at: nowIso,
           verdict: action.type === 'unblock' ? 'resolve' : 'ask-owner',
           ref: `#${action.issue}`,
           reason: action.reply,
@@ -230,7 +252,7 @@ export async function applySessionDecision(
     : `reply:${action.type}:${targetProject.slug}:${action.issue}`;
   await emitToOutbox(input.outbox, [{
     id: replyId,
-    channel: resolved?.channel ?? 'default',
+    channel: normalizeChannel(resolved?.channel),
     kind: 'reply',
     payload: {
       issue: action.issue,
