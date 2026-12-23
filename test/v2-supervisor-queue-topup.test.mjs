@@ -326,7 +326,7 @@ test('executeSupervisorActions deduplicates create against existing open issue b
     );
 
     assert.equal(createdCalls.length, 1);
-    assert.equal(createdCalls[0].title, '  OLD CLOSED TASK ');
+    assert.equal(createdCalls[0].title, 'OLD CLOSED TASK');
     assert.equal(result.skippedActions?.length, 1);
     assert.equal(result.skippedActions?.[0].type, 'create');
     assert.match(result.skippedActions?.[0].reason ?? '', /#42/);
@@ -865,6 +865,253 @@ test('collectSupervisorSnapshot excludes hold, deferred, and pending-inbox ss:go
     assert.match(queueStatus, /2 idle lane\(s\) outnumber 1 queued ss:go issue\(s\)/);
     assert.match(queueStatus, /up to 1 new ss:go issue\(s\)/);
     assert.match(queueStatus, /#18 \[enhancement\] Candidate for promotion/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeSupervisorActions normalizes non-finite, negative, and fractional maxNewGo values', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-maxnewgo-norm-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const makeForge = () => {
+      const created = [];
+      let nextNumber = 100;
+      return {
+        created,
+        forge: {
+          ...mockForge([]),
+          async createIssue(input) {
+            const number = nextNumber++;
+            created.push({ number, ...input });
+            return { number };
+          },
+        },
+      };
+    };
+
+    const makeCreates = (prefix, count) =>
+      Array.from({ length: count }, (_, i) => ({
+        type: 'create',
+        title: `${prefix} ${i + 1}`,
+        body: 'Body',
+        files: [`f${i}.ts`],
+      }));
+
+    // NaN, Infinity, -Infinity fall back to MAX_NEW_GO_PER_WAKE (3)
+    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const { created, forge } = makeForge();
+      const res = await executeSupervisorActions(makeCreates('nf', 4), {
+        home,
+        maxNewGo: nonFinite,
+        openForge: async () => forge,
+      });
+      assert.equal(created.length, 3, `expected fallback cap of 3 for maxNewGo=${String(nonFinite)}`);
+      assert.equal(res.skippedActions?.length, 1);
+      assert.match(res.skippedActions?.[0].reason ?? '', /maxNewGo cap reached/);
+    }
+
+    // Negative clamps to 0
+    {
+      const { created, forge } = makeForge();
+      const res = await executeSupervisorActions(makeCreates('neg', 2), {
+        home,
+        maxNewGo: -2,
+        openForge: async () => forge,
+      });
+      assert.equal(created.length, 0);
+      assert.equal(res.skippedActions?.length, 2);
+    }
+
+    // Fractional floors to integer
+    {
+      const { created, forge } = makeForge();
+      const res = await executeSupervisorActions(makeCreates('frac', 3), {
+        home,
+        maxNewGo: 1.9,
+        openForge: async () => forge,
+      });
+      assert.equal(created.length, 1);
+      assert.equal(res.skippedActions?.length, 2);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeSupervisorActions skips blank upgrade.sha and trims upgrade.sha and upgrade.checkout', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-upgrade-trim-'));
+  try {
+    const notes = [];
+    const skippedRes = await executeSupervisorActions(
+      [{ type: 'upgrade', sha: '   \t\n  ', checkout: '  /tmp/repo  ' }],
+      { home, onNote: (line) => { notes.push(line); } },
+    );
+    assert.equal(skippedRes.upgradeSha, undefined);
+    assert.equal(skippedRes.upgradeCheckout, undefined);
+    assert.equal(skippedRes.skippedActions?.length, 1);
+    assert.equal(skippedRes.skippedActions?.[0].type, 'upgrade');
+    assert.match(skippedRes.skippedActions?.[0].reason ?? '', /upgrade skipped: blank sha/);
+    assert.ok(notes.some((n) => n.includes('upgrade skipped: blank sha')));
+
+    const trimmedRes = await executeSupervisorActions(
+      [{ type: 'upgrade', sha: '  abc123def  ', checkout: '  /tmp/repo  ' }],
+      { home },
+    );
+    assert.equal(trimmedRes.upgradeSha, 'abc123def');
+    assert.equal(trimmedRes.upgradeCheckout, '/tmp/repo');
+    assert.equal(trimmedRes.skippedActions, undefined);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeSupervisorActions guards blank titles in create/split and sanitizes create onNote', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-blank-titles-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const issues = [
+      { number: 10, title: 'Parent', body: 'Split me', labels: ['ss:go'], state: 'open' },
+    ];
+    const createdCalls = [];
+    let nextNumber = 100;
+    const forge = {
+      ...mockForge(issues),
+      async createIssue(input) {
+        const number = nextNumber++;
+        createdCalls.push({ number, ...input });
+        issues.push({ number, title: input.title, body: input.body, labels: input.labels, state: 'open' });
+        return { number };
+      },
+    };
+
+    const notes = [];
+    const multilineLongTitle = `  First line\nSecond line ${'x'.repeat(130)}  `;
+    const res = await executeSupervisorActions(
+      [
+        { type: 'create', title: '   \n\t  ', body: 'Blank title', files: ['a.ts'] },
+        { type: 'create', title: multilineLongTitle, body: 'Valid body', files: ['b.ts'] },
+        {
+          type: 'split',
+          issue: 10,
+          children: [
+            { title: '   ', body: 'Blank child', files: ['c.ts'] },
+            { title: '\t\n', body: 'Another blank child', files: ['d.ts'] },
+            { title: 'Valid child', body: 'Real work', files: ['e.ts'] },
+          ],
+        },
+      ],
+      {
+        home,
+        openForge: async () => forge,
+        onNote: (line) => { notes.push(line); },
+      },
+    );
+
+    assert.equal(createdCalls.length, 2);
+    assert.equal(createdCalls[0].title, multilineLongTitle.trim());
+    assert.equal(createdCalls[1].title, 'Valid child');
+
+    const createdNote = notes.find((n) => n.startsWith('created #100: '));
+    assert.ok(createdNote, 'expected onNote for created #100');
+    assert.ok(!createdNote.includes('\n'), 'expected single-line sanitized onNote');
+    const noteTitle = createdNote.slice('created #100: '.length);
+    assert.ok(noteTitle.length <= 120, `expected note title <= 120 chars, got ${noteTitle.length}`);
+
+    assert.equal(res.skippedActions?.length, 2);
+    assert.equal(res.skippedActions?.[0].type, 'create');
+    assert.match(res.skippedActions?.[0].reason ?? '', /create skipped: blank title/);
+    assert.equal(res.skippedActions?.[1].type, 'split');
+    assert.equal(res.skippedActions?.[1].issue, 10);
+    assert.match(res.skippedActions?.[1].reason ?? '', /split #10 skipped 2 child issues: blank title/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeSupervisorActions matches blocked labels case-insensitively with trimming in split and promote', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-blocked-case-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const issues = [
+      { number: 10, title: 'Blocked split', body: 'Body', labels: ['  SS:Deferred '], state: 'open' },
+      { number: 20, title: 'Blocked promote', body: 'Body', labels: [' RT:Hold '], state: 'open' },
+    ];
+    const forge = mockForge(issues);
+
+    const res = await executeSupervisorActions(
+      [
+        { type: 'split', issue: 10, children: [{ title: 'Child', body: 'Work', files: ['a.ts'] }] },
+        { type: 'promote', issue: 20 },
+      ],
+      { home, openForge: async () => forge },
+    );
+
+    assert.equal(res.skippedActions?.length, 2);
+    assert.match(res.skippedActions?.[0].reason ?? '', /split #10 skipped: parent has blocked label   SS:Deferred /);
+    assert.match(res.skippedActions?.[1].reason ?? '', /promote #20 skipped: blocked label  RT:Hold /);
+    assert.equal(res.skippedPromotes?.length, 1);
+    assert.equal(res.skippedPromotes?.[0].issue, 20);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('executeSupervisorActions trims close reason, skips blank comments, and falls back to Issue closed', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-close-blank-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const inbox = openSupervisorInbox(home, { now: () => 1_700_000_000_000 });
+    inbox.enqueue({ kind: 'ask', issue: 40, slug: 'acme__widget', laneId: 'lane-1', title: 'Open blank', reason: 'q' });
+    inbox.enqueue({ kind: 'ask', issue: 41, slug: 'acme__widget', laneId: 'lane-1', title: 'Closed blank', reason: 'q' });
+    inbox.enqueue({ kind: 'ask', issue: 42, slug: 'acme__widget', laneId: 'lane-1', title: 'Open trimmed', reason: 'q' });
+
+    const issues = [
+      { number: 40, title: 'Open blank', body: '', labels: [], state: 'open' },
+      { number: 41, title: 'Closed blank', body: '', labels: [], state: 'closed' },
+      { number: 42, title: 'Open trimmed', body: '', labels: [], state: 'open' },
+    ];
+    const comments = [];
+    const closed = [];
+    const forge = {
+      ...mockForge(issues),
+      async comment(issue, body) { comments.push({ issue, body }); },
+      async closeIssue(issue) { closed.push(issue); },
+    };
+
+    const res = await executeSupervisorActions(
+      [
+        { type: 'close', issue: 40, reason: '   \t\n  ' },
+        { type: 'close', issue: 41, reason: '   ' },
+        { type: 'close', issue: 42, reason: '  duplicate of #10  ' },
+      ],
+      { home, openForge: async () => forge, now: () => 1_700_000_000_500 },
+    );
+
+    assert.equal(res.skippedActions, undefined);
+    assert.deepEqual(closed, [40, 42]);
+    assert.deepEqual(comments, [{ issue: 42, body: 'duplicate of #10' }]);
+
+    const notices = openSupervisorInbox(home).list();
+    const byIssue = new Map(notices.map((n) => [n.issue, n]));
+    assert.equal(byIssue.get(40)?.status, 'resolved');
+    assert.equal(byIssue.get(40)?.resolution?.reply, 'Issue closed');
+    assert.equal(byIssue.get(41)?.status, 'resolved');
+    assert.equal(byIssue.get(41)?.resolution?.reply, 'Issue closed');
+    assert.equal(byIssue.get(42)?.status, 'resolved');
+    assert.equal(byIssue.get(42)?.resolution?.reply, 'duplicate of #10');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
