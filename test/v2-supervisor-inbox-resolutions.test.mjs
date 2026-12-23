@@ -828,8 +828,18 @@ test('loadSupervisorInboxCursor rejects blank updatedAt and invalid lastId types
   }
 });
 
-test('non-finite now and nowMs values fall back to Date.now() instead of throwing RangeError', async () => {
-  for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+test('non-finite and out-of-range finite now and nowMs values fall back to Date.now() instead of throwing RangeError', async () => {
+  for (const badNow of [
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    8.64e15 + 1,
+    -(8.64e15 + 1),
+    1e16,
+    -1e16,
+    Number.MAX_SAFE_INTEGER,
+    Number.MIN_SAFE_INTEGER,
+  ]) {
     const inbox = createInMemorySupervisorInbox({ now: () => badNow });
     const notice = inbox.enqueue({ kind: 'ask', issue: 90, slug: 'acme__widget', reason: 'Non-finite now' });
     assert.ok(!Number.isNaN(Date.parse(notice.createdAt)));
@@ -865,5 +875,54 @@ test('non-finite now and nowMs values fall back to Date.now() instead of throwin
     });
     assert.deepEqual(appliedRes, { resumed: [92], blocked: [] });
     assert.ok(!Number.isNaN(Date.parse(inbox.get(applyTarget.id).appliedAt)));
+  }
+});
+
+test('blank or whitespace timestamp overrides fall back to valid ISO timestamps and reload cleanly', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-blank-ts-'));
+  try {
+    const fixedNow = Date.UTC(2026, 0, 2, 3, 4, 5);
+    const expectedIso = new Date(fixedNow).toISOString();
+    const inbox = openSupervisorInbox(home, { now: () => fixedNow });
+
+    const n1 = inbox.enqueue({ kind: 'ask', issue: 400, slug: 'acme__widget', createdAt: '' });
+    assert.equal(n1.createdAt, expectedIso);
+    const r1 = inbox.reply(n1.id, { by: 'owner', reply: 'ok', resolvedAt: '   \t\n  ' });
+    assert.equal(r1?.resolution?.resolvedAt, expectedIso);
+    assert.equal(inbox.markApplied(n1.id, ''), true);
+    assert.equal(inbox.get(n1.id)?.appliedAt, expectedIso);
+
+    const n2 = inbox.enqueue({ kind: 'block', issue: 401, slug: 'acme__widget', createdAt: '   ' });
+    assert.equal(n2.createdAt, expectedIso);
+    const r2 = inbox.reply(n2.id, { by: 'owner', reply: 'ok', resolvedAt: '' });
+    assert.equal(r2?.resolution?.resolvedAt, expectedIso);
+    assert.equal(inbox.markApplied(n2.id, '   '), true);
+    assert.equal(inbox.get(n2.id)?.appliedAt, expectedIso);
+
+    const reloaded = openSupervisorInbox(home);
+    assert.equal(reloaded.get(n1.id)?.createdAt, expectedIso);
+    assert.equal(reloaded.get(n1.id)?.resolution?.resolvedAt, expectedIso);
+    assert.equal(reloaded.get(n1.id)?.appliedAt, expectedIso);
+    assert.equal(reloaded.get(n2.id)?.createdAt, expectedIso);
+    assert.equal(reloaded.get(n2.id)?.resolution?.resolvedAt, expectedIso);
+    assert.equal(reloaded.get(n2.id)?.appliedAt, expectedIso);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('enqueue throws TypeError on invalid kind without writing to journal', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-invalid-kind-'));
+  try {
+    const inbox = openSupervisorInbox(home);
+    for (const badKind of ['note', '', 'ASK', null, undefined, 123, {}]) {
+      assert.throws(() => {
+        inbox.enqueue({ kind: badKind, issue: 500, slug: 'acme__widget', reason: 'Invalid kind' });
+      }, TypeError);
+    }
+    assert.equal(inbox.list().length, 0);
+    assert.equal(openSupervisorInbox(home).list().length, 0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
