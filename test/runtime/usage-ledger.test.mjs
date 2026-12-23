@@ -119,3 +119,55 @@ test('loadUsageLedger returns an empty ledger for non-array JSON payloads and fi
   assert.equal(tokensSince(malformedInMemory, { issue: '705', afterAt: 0 }), 10);
   assert.equal(rollup(malformedInMemory, 'issue')['705'].calls, 1);
 });
+
+test('issueTotals, roleTotals, tokensSince, and rollup treat negative numeric metrics as 0', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 800, role: 'fixer', harness: 'pi', mode: 'auto', model: 'a', inputTokens: 10, outputTokens: 5, cacheReadTokens: 4, cacheWriteTokens: 2, wallMs: 100, cost: 0.25, at: 1 });
+  recordUsage(ledger, { issue: 800, role: 'fixer', harness: 'pi', mode: 'auto', model: 'a', inputTokens: -10, outputTokens: -5, cacheReadTokens: -4, cacheWriteTokens: -2, wallMs: -50, cost: -0.5, at: 2 });
+
+  assert.deepEqual(issueTotals(ledger, 800), { calls: 2, inputTokens: 10, outputTokens: 5, wallMs: 100, cost: 0.25 });
+  assert.deepEqual(roleTotals(ledger, 800, 'fixer'), { calls: 2, inputTokens: 10, outputTokens: 5, wallMs: 100, cost: 0.25 });
+  assert.equal(tokensSince(ledger, { issue: 800, afterAt: 0 }), 15);
+  assert.equal(tokensSince(ledger, { issue: 800, afterAt: 1 }), 0);
+  assert.deepEqual(rollup(ledger, 'harness'), {
+    pi: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 4, cacheWriteTokens: 2, wallMs: 100, cost: 0.25 },
+  });
+});
+
+test('tokensSince ignores rows with non-finite timestamps while supporting afterAt: -Infinity', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 801, role: 'fixer', model: 'a', inputTokens: 10, outputTokens: 5, wallMs: 1, cost: 0, at: 10 });
+  recordUsage(ledger, { issue: 801, role: 'fixer', model: 'a', inputTokens: 100, outputTokens: 0, wallMs: 1, cost: 0, at: Infinity });
+  recordUsage(ledger, { issue: 801, role: 'fixer', model: 'a', inputTokens: 200, outputTokens: 0, wallMs: 1, cost: 0, at: -Infinity });
+  recordUsage(ledger, { issue: 801, role: 'fixer', model: 'a', inputTokens: 300, outputTokens: 0, wallMs: 1, cost: 0, at: NaN });
+
+  assert.equal(tokensSince(ledger, { issue: 801, afterAt: 0 }), 15);
+  assert.equal(tokensSince(ledger, { issue: 801, afterAt: 10 }), 0);
+  assert.equal(tokensSince(ledger, { issue: 801, afterAt: -Infinity }), 15);
+});
+
+test('rollup normalizes whitespace-only harness and mode to unknown', () => {
+  const ledger = createLedger();
+  recordUsage(ledger, { issue: 802, role: 'fixer', harness: '   ', mode: '\t\n', model: 'a', inputTokens: 7, outputTokens: 3, wallMs: 10, cost: 0.1, at: 1 });
+  recordUsage(ledger, { issue: 802, role: 'fixer', harness: '\n ', mode: '   ', model: 'a', inputTokens: 3, outputTokens: 2, wallMs: 5, cost: 0.2, at: 2 });
+
+  assert.deepEqual(rollup(ledger, 'harness'), {
+    unknown: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 15, cost: 0.30000000000000004 },
+  });
+  assert.deepEqual(rollup(ledger, 'mode'), {
+    unknown: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 15, cost: 0.30000000000000004 },
+  });
+});
+
+test('loadUsageLedger returns an empty ledger on malformed JSON and recordUsageRow recovers', async (t) => {
+  const workRoot = await mkdtemp(join(tmpdir(), 'rt-ledger-corrupt-'));
+  t.after(() => rm(workRoot, { recursive: true, force: true }));
+  await mkdir(join(workRoot, 'state', 'usage'), { recursive: true });
+
+  await writeFile(join(workRoot, 'state', 'usage', '803.json'), '[{"issue":"803"');
+  assert.deepEqual(await loadUsageLedger(workRoot, '803'), { rows: [] });
+
+  const row = { issue: '803', role: 'fixer', model: 'm', inputTokens: 4, outputTokens: 6, wallMs: 10, cost: 0.1, at: 1 };
+  await recordUsageRow(workRoot, row);
+  assert.deepEqual((await loadUsageLedger(workRoot, '803')).rows, [row]);
+});
