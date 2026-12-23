@@ -1,5 +1,6 @@
 /** Poll GitHub for admissible work and claim one admitted issue when usage allows. */
 import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 
 import type { Settings } from './pipeline.ts';
 import { hasActiveClaim, openInbox, type InboxRow } from './inbox.ts';
@@ -133,9 +134,13 @@ export function issueHasLabel(issue: ForgeIssue, name: string): boolean {
 
 function issueHasTag(issue: ForgeIssue, tag: string): boolean { return issueHasLabel(issue, `ss:${tag}`) || issueHasLabel(issue, `rt:${tag}`); }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export function bodyHasField(body: string, field: string): boolean {
   const name = field.endsWith(':') ? field.slice(0, -1) : field;
-  return new RegExp(`^${name}\\s*:`, 'mi').test(body);
+  return new RegExp(`^${escapeRegExp(name)}\\s*:`, 'mi').test(body);
 }
 
 export function parseRequirementNumber(body: string): number | null {
@@ -350,15 +355,29 @@ export function buildPrompt(issue: IntakeIssue): string {
     .trim();
 }
 
+function normalizeRepoPath(raw: string): string {
+  let normalized = posix.normalize(raw.replace(/\\/g, '/'));
+  while (normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  return normalized;
+}
+
+function isOutsideRepoRoot(normalizedPath: string): boolean {
+  return normalizedPath === '..' || normalizedPath.startsWith('../') || normalizedPath.startsWith('/');
+}
+
 export function pathMatches(pattern: string, filePath: string): boolean {
-  if (pattern.endsWith("/**")) {
-    const prefix = pattern.slice(0, -3);
-    return filePath === prefix || filePath.startsWith(`${prefix}/`);
+  const normalizedPattern = normalizeRepoPath(pattern);
+  const normalizedFile = normalizeRepoPath(filePath);
+  if (normalizedPattern.endsWith('/**')) {
+    const prefix = normalizedPattern.slice(0, -3);
+    return normalizedFile === prefix || normalizedFile.startsWith(`${prefix}/`);
   }
-  if (pattern.endsWith("/")) {
-    return filePath.startsWith(pattern);
+  if (normalizedPattern.endsWith('/')) {
+    return normalizedFile.startsWith(normalizedPattern);
   }
-  return filePath === pattern;
+  return normalizedFile === normalizedPattern;
 }
 
 /** Minimal path-derived tier for D4; full tier rules land in D9. */
@@ -373,6 +392,9 @@ export function mergeTier(
     }
   }
   for (const filePath of changedPaths) {
+    if (isOutsideRepoRoot(normalizeRepoPath(filePath))) {
+      return "approve-first";
+    }
     if (!autoPaths.some((p) => pathMatches(p, filePath))) {
       return "approve-first";
     }
