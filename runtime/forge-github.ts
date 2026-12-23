@@ -80,7 +80,7 @@ function parseExistingPullNumber(errText: string): number | null {
   const match = errText.match(/\/pull\/(\d+)/);
   if (!match) return null;
   const num = Number(match[1]);
-  return Number.isFinite(num) && num > 0 ? num : null;
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
 function isGhNotFound(err: unknown): boolean {
@@ -95,7 +95,7 @@ function parseParentNumber(body: string): number | null {
   const match = body.match(/^Parent:\s*#(\d+)\s*$/im);
   if (!match) return null;
   const num = Number(match[1]);
-  return Number.isFinite(num) ? num : null;
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
 function issueMatchesParent(body: string, requirement: number): boolean {
@@ -104,8 +104,12 @@ function issueMatchesParent(body: string, requirement: number): boolean {
 }
 
 function newerCheckRun(a: RawCheckRun, b: RawCheckRun): boolean {
-  if (a.started_at && b.started_at && a.started_at !== b.started_at) {
-    return a.started_at > b.started_at;
+  if (a.started_at && b.started_at) {
+    const ta = Date.parse(a.started_at);
+    const tb = Date.parse(b.started_at);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+      return ta > tb;
+    }
   }
   return a.id > b.id;
 }
@@ -210,7 +214,7 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     const r = await repo();
     // REST git refs expose object.sha. object.oid is the GraphQL name; accept it only as a fallback.
     const ref = await ghJson<{ object?: { sha?: unknown; oid?: unknown } }>(
-      ['api', `repos/${r.owner}/${r.repo}/git/ref/heads/${r.defaultBranch}`, '--method', 'GET'],
+      ['api', `repos/${r.owner}/${r.repo}/git/ref/heads/${encodeRepoPath(r.defaultBranch)}`, '--method', 'GET'],
       opts,
     );
     const sha = fortyHex(ref.object?.sha) ?? fortyHex(ref.object?.oid);
@@ -316,7 +320,7 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
         throw err;
       }
       const num = Number((url.match(/\/(\d+)\s*$/) ?? [])[1]);
-      if (!Number.isFinite(num)) throw new Error('pull request create did not return a number');
+      if (!Number.isSafeInteger(num) || num <= 0) throw new Error('pull request create did not return a number');
       return { number: num };
     },
 
@@ -407,8 +411,9 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async fileExistsOnDefaultBranch(path: string) {
-      const r = await repo();
       const encoded = encodeRepoPath(path);
+      if (!encoded) return false;
+      const r = await repo();
       const url = `repos/${r.owner}/${r.repo}/contents/${encoded}?ref=${encodeURIComponent(r.defaultBranch)}`;
       try {
         await gh(['api', url, '--method', 'GET'], opts);
@@ -435,6 +440,9 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async prepareRevertBranch(mergeSha: string) {
+      if (!fortyHex(mergeSha)) {
+        throw new TypeError(`prepareRevertBranch: mergeSha must be a 40-hex commit SHA, got ${String(mergeSha)}`);
+      }
       const r = await repo();
       const branch = `ss/revert-${mergeSha.slice(0, 7)}`;
       await run('git', ['-C', opts.workspace, 'fetch', 'origin'], opts);
@@ -446,6 +454,12 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
       const prepRoot = join(stateDir, 'revert-prep');
       await mkdir(prepRoot, { recursive: true });
       const prepDir = join(prepRoot, branch.replace(/\//g, '_'));
+      try {
+        await run('git', ['-C', opts.workspace, 'worktree', 'remove', '--force', prepDir], opts);
+      } catch {
+        // Ignore if not a registered worktree.
+      }
+      await rm(prepDir, { recursive: true, force: true });
       await run('git', ['-C', opts.workspace, 'worktree', 'add', '-B', branch, prepDir, `origin/${r.defaultBranch}`], opts);
       try {
         const gitUser = ['-c', 'user.email=solosteward@invalid', '-c', 'user.name=solosteward'];
@@ -518,7 +532,7 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
       for (const label of input.labels) args.push('--label', label);
       const url = await gh(args, opts);
       const num = Number((url.match(/\/(\d+)\s*$/) ?? [])[1]);
-      if (!Number.isFinite(num)) throw new Error('issue create did not return a number');
+      if (!Number.isSafeInteger(num) || num <= 0) throw new Error('issue create did not return a number');
       return { number: num };
     },
 
