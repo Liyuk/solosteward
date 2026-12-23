@@ -1,5 +1,6 @@
 /** Secret redaction and failure signatures shared by lane prompts, notes, and logs. */
 import { createHash } from 'node:crypto';
+import { posix as pathPosix } from 'node:path';
 
 const SECRET = [
   /\bgithub_pat_[A-Za-z0-9_]+/g,
@@ -16,10 +17,19 @@ export function redactSecrets(text: string): string {
   return out;
 }
 
-export function clipRedacted(text: string, max = 2000): string {
+const DEFAULT_CLIP_MAX = 2000;
+
+export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
+  const limit = Number.isFinite(max) ? Math.floor(max) : DEFAULT_CLIP_MAX;
+  if (limit <= 0) return '';
   const clean = redactSecrets(text).replace(/\r/g, '').trim();
-  if (clean.length <= max) return clean;
-  return clean.slice(-max);
+  if (clean.length <= limit) return clean;
+  const sliced = clean.slice(-limit);
+  const firstCode = sliced.charCodeAt(0);
+  if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+    return sliced.slice(1);
+  }
+  return sliced;
 }
 
 export function oneLine(text: string, max = 240): string {
@@ -36,7 +46,9 @@ export function diffHasSecret(diff: string): boolean {
 }
 
 function normalizeSensitivePath(p: string): string {
-  return p.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+  const withSlashes = p.replace(/\\/g, '/');
+  if (!withSlashes) return '';
+  return pathPosix.normalize(`/${withSlashes}`).replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
 function unquoteGitPath(input: string, startIndex: number): { value: string; nextIndex: number } | null {
