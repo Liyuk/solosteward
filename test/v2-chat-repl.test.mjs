@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import { main } from '../runtime/cli.ts';
+import { createSupervisorChatContext, runSupervisorChat, stringField } from '../runtime/cli/chat.ts';
 import { outboxPath } from '../runtime/outbox.ts';
 import {
   addProject,
@@ -498,4 +499,192 @@ test('TTY supervisor REPL routes outbox and webhooks by selected supervisor', as
   assert.equal(fetchCalls[0].body.payload.text, 'Beta reply via webhook');
   assert.equal(existsSync(outboxPath(home, 'beta')), true);
   assert.equal(existsSync(outboxPath(home)), false);
+});
+
+test('chat rejects blank or whitespace flags with exit code 2 and trims valid values', async (t) => {
+  const { home, wsA } = makeTempDirs(t);
+  await addProject(home, {
+    slug: 'acme__alpha',
+    owner: 'acme',
+    repo: 'alpha',
+    checkout: wsA,
+  });
+
+  const { adapter, calls } = mockAdapter(async () => ({
+    ok: true,
+    sessionId: 'sess-chat-1',
+    text: 'ok',
+    retryable: false,
+    timedOut: false,
+    tokens: {},
+  }));
+
+  const invalidCases = [
+    ['--workspace', '   '],
+    ['--workspace', ''],
+    ['--harness', '   '],
+    ['--model', '  \t '],
+    ['--effort', '   '],
+    ['--message', '   '],
+    ['-m', ''],
+  ];
+
+  for (const [flag, value] of invalidCases) {
+    const io = createStreams(false);
+    const code = await main(['chat', flag, value], {
+      home,
+      cwd: wsA,
+      stdin: io.stdin,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      isTTY: false,
+      supervisorAdapter: adapter,
+    });
+    const expectedFlag = flag === '-m' ? '--message' : flag;
+    assert.equal(code, 2, `expected exit 2 for ${flag} ${JSON.stringify(value)}`);
+    assert.match(io.getErr(), new RegExp(`solosteward chat: ${expectedFlag} must not be empty`));
+    io.stdin.destroy();
+  }
+  assert.equal(calls.length, 0);
+
+  const ioValid = createStreams(false);
+  const code = await main([
+    'chat',
+    '--workspace', `  ${wsA}  `,
+    '--harness', '  agy  ',
+    '--model', '  gemini-2.5-pro  ',
+    '--effort', '  high  ',
+    '--message', '  hello supervisor  ',
+  ], {
+    home,
+    cwd: tmpdir(),
+    stdin: ioValid.stdin,
+    stdout: ioValid.stdout,
+    stderr: ioValid.stderr,
+    isTTY: false,
+    supervisorAdapter: adapter,
+  });
+  assert.equal(code, 0, ioValid.getErr());
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].prompt, /hello supervisor/);
+  assert.equal(calls[0].worktree, wsA);
+  ioValid.stdin.destroy();
+});
+
+test('createSupervisorChatContext trims workspaceFlag and rejects blank workspaceFlag', async (t) => {
+  const { home, wsA } = makeTempDirs(t);
+  const { adapter } = mockAdapter(async () => ({
+    ok: true,
+    sessionId: 'sess-ctx',
+    text: 'ok',
+    retryable: false,
+    timedOut: false,
+    tokens: {},
+  }));
+  const io = createStreams(false);
+
+  await assert.rejects(
+    () => createSupervisorChatContext({
+      home,
+      cwd: wsA,
+      env: {},
+      stdin: io.stdin,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      isTTY: false,
+      spawnFn: () => { throw new Error('unexpected spawn'); },
+      workspaceFlag: '   ',
+      prompt: 'hi',
+      supervisorAdapter: adapter,
+    }),
+    /--workspace must not be empty/,
+  );
+
+  const ctx = await createSupervisorChatContext({
+    home,
+    cwd: tmpdir(),
+    env: {},
+    stdin: io.stdin,
+    stdout: io.stdout,
+    stderr: io.stderr,
+    isTTY: false,
+    spawnFn: () => { throw new Error('unexpected spawn'); },
+    workspaceFlag: `  ${wsA}  `,
+    prompt: 'hi',
+    supervisorAdapter: adapter,
+  });
+  assert.equal(ctx.binding.worktree, wsA);
+  io.stdin.destroy();
+});
+
+test('stringField guards prototype property lookups with Object.hasOwn', () => {
+  const proto = { inherited: '  from-proto  ' };
+  const row = Object.create(proto);
+  row.own = '  from-own  ';
+  row.num = 42;
+
+  assert.equal(stringField(row, 'own'), 'from-own');
+  assert.equal(stringField(row, 'inherited'), '');
+  assert.equal(stringField(row, 'toString'), '');
+  assert.equal(stringField(row, 'num'), '');
+  assert.equal(stringField(null, 'own'), '');
+});
+
+test('runSupervisorChat forwards normalized explicitSupervisor to createDefaultOutboxSink', async (t) => {
+  const { home, wsA } = makeTempDirs(t);
+  await addSupervisor(home, 'beta');
+  await addProject(home, {
+    slug: 'acme__beta',
+    owner: 'acme',
+    repo: 'beta',
+    checkout: wsA,
+  });
+  await bindProjectSupervisor(home, 'acme__beta', 'beta');
+
+  mkdirSync(supervisorDir(home, 'beta'), { recursive: true });
+  writeFileSync(
+    supervisorConfigPath(home, 'beta'),
+    JSON.stringify({ webhookUrl: 'https://beta.example/webhook' }),
+  );
+  writeFileSync(
+    supervisorConfigPath(home),
+    JSON.stringify({ webhookUrl: 'https://global.example/webhook' }),
+  );
+
+  const fetchCalls = [];
+  const fakeFetch = async (url, init) => {
+    fetchCalls.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, status: 200, async json() { return { id: 'ok' }; } };
+  };
+
+  const { adapter } = mockAdapter(async () => ({
+    ok: true,
+    sessionId: 'sess-beta-norm',
+    text: 'Normalized supervisor reply',
+    retryable: false,
+    timedOut: false,
+    tokens: {},
+  }));
+
+  const io = createStreams(false);
+  const code = await runSupervisorChat('chat', {
+    home,
+    cwd: wsA,
+    env: {},
+    stdin: io.stdin,
+    stdout: io.stdout,
+    stderr: io.stderr,
+    isTTY: false,
+    spawnFn: () => { throw new Error('unexpected spawn'); },
+    supervisor: '  beta  ',
+    prompt: 'ping beta',
+    fetch: fakeFetch,
+    supervisorAdapter: adapter,
+  });
+
+  assert.equal(code, 0, io.getErr());
+  assert.deepEqual(fetchCalls.map((c) => c.url), ['https://beta.example/webhook']);
+  assert.equal(existsSync(outboxPath(home, 'beta')), true);
+  assert.equal(existsSync(outboxPath(home)), false);
+  io.stdin.destroy();
 });
