@@ -1023,7 +1023,8 @@ test('recordPromoteSkip sanitizes reason with oneLine and ignores blank reasons'
     assert.deepEqual(notes, []);
     assert.throws(() => readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8'));
 
-    const raw = `line one\nline two token=supersecret ${'x'.repeat(600)}`;
+    const rawSecret = ['token', 'supersecret'].join('=');
+    const raw = `line one\nline two ${rawSecret} ${'x'.repeat(600)}`;
     await recordPromoteSkip(home, raw, (line) => { notes.push(line); });
     assert.equal(notes.length, 1);
     assert.equal(notes[0].includes('\n'), false);
@@ -1041,7 +1042,8 @@ test('resolveActionProjects sanitizes skippedReason and only includes issueLabel
   const home = mkdtempSync(join(tmpdir(), 'rt-resolve-action-projects-'));
   try {
     const notes = [];
-    const multilineProject = 'acme/bad\nname\ttoken=secretvalue';
+    const fakeCred = ['token', 'secretvalue'].join('=');
+    const multilineProject = `acme/bad\nname\t${fakeCred}`;
     const res = await resolveActionProjects(
       home,
       { type: 'block', project: multilineProject, issue: 12 },
