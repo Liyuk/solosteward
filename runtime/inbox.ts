@@ -70,24 +70,32 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
   };
 
   const append = (row: InboxRow): boolean => {
-    if (typeof row.id !== 'string' || row.id.length === 0) {
+    if (!isPlainObject(row)) {
+      throw new TypeError('row must be a plain object');
+    }
+    if (!isNonEmptyString(row.id)) {
       throw new TypeError('id must be a non-empty string');
     }
-    if (typeof row.kind !== 'string' || row.kind.length === 0) {
+    if (!isNonEmptyString(row.kind)) {
       throw new TypeError('kind must be a non-empty string');
     }
     if (!isPlainObject(row.body)) {
       throw new TypeError('body must be a plain object');
     }
     if (rows.has(row.id)) return false;
-    const stored: StoredRow = { id: row.id, kind: row.kind, body: row.body, at: Date.now() };
+    const stored: StoredRow = {
+      id: row.id,
+      kind: row.kind,
+      body: structuredClone(row.body),
+      at: Date.now(),
+    };
     appendLine({ type: 'row', ...stored });
     rows.set(stored.id, stored);
     return true;
   };
 
   const markApplied = (id: string) => {
-    if (typeof id !== 'string' || id.length === 0) {
+    if (!isNonEmptyString(id)) {
       throw new TypeError('id must be a non-empty string');
     }
     if (applied.has(id)) return;
@@ -100,7 +108,7 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
       .filter((row) => !applied.has(row.id))
       .sort((a, b) => a.at - b.at);
     for (const row of pending) {
-      await effect({ id: row.id, kind: row.kind, body: row.body });
+      await effect({ id: row.id, kind: row.kind, body: structuredClone(row.body) });
       markApplied(row.id);
     }
   };
@@ -111,12 +119,12 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
     markApplied,
     row: (id: string) => {
       const hit = rows.get(id);
-      return hit ? { id: hit.id, kind: hit.kind, body: hit.body } : undefined;
+      return hit ? { id: hit.id, kind: hit.kind, body: structuredClone(hit.body) } : undefined;
     },
     rows: () =>
       [...rows.values()]
         .sort((a, b) => a.at - b.at)
-        .map((row) => ({ id: row.id, kind: row.kind, body: row.body })),
+        .map((row) => ({ id: row.id, kind: row.kind, body: structuredClone(row.body) })),
     applied: (id: string) => applied.has(id),
     path: file,
   };
@@ -135,7 +143,11 @@ export function readJsonlJournal<T>(file: string, parseLine: (slice: Buffer) => 
   while (start < buf.length) {
     const newline = buf.indexOf(0x0a, start);
     if (newline === -1) break;
-    const slice = buf.subarray(start, newline);
+    let end = newline;
+    if (end > start && buf[end - 1] === 0x0d) {
+      end -= 1;
+    }
+    const slice = buf.subarray(start, end);
     start = newline + 1;
     if (slice.length === 0) {
       validEnd = start;
@@ -156,7 +168,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function isFiniteNumber(value: unknown): value is number {
