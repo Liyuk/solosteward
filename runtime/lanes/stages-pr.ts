@@ -18,6 +18,20 @@ import { activeLaneBranch, cleanupLaneWorktree, failureCause, findLanePull, isTe
 import { blockOrRecover, needIssue, worktreeFor } from './reconcile.ts';
 import type { LaneRuntime, Step } from './types.ts';
 
+function safeIsoTimestamp(ms: number): string {
+  if (Number.isFinite(ms)) {
+    const date = new Date(ms);
+    if (Number.isFinite(date.getTime())) {
+      return date.toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
+
+function normalizeNonNegativeInt(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+}
+
 export async function openPr(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   const issue = await needIssue(rt, lane);
   if (!issue) return 'stop';
@@ -31,7 +45,7 @@ export async function openPr(rt: LaneRuntime, lane: LaneState): Promise<Step> {
     if (rt.deps.home && rt.deps.slug) {
       try {
         await appendVetoEvent(rt.deps.home, rt.deps.slug, {
-          at: new Date().toISOString(),
+          at: safeIsoTimestamp(rt.nowMs()),
           kind: 'secret-leak',
           ref: lane.pr ? `pr:${lane.pr}` : `issue:${issue.number}`,
           reason: 'secret scan refused the diff',
@@ -41,14 +55,16 @@ export async function openPr(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       }
     }
     const { sig, repeated } = rt.recordCheckFailure(lane, 'pr', 'secret-scan', 'secret scan refused the diff');
-    if (lane.fixRound >= rt.config.maxFixRounds) {
+    const fixRound = normalizeNonNegativeInt(lane.fixRound);
+    lane.fixRound = fixRound;
+    if (fixRound >= rt.config.maxFixRounds) {
       await rt.blockLane(lane, 'secret scan refused the diff', 'decision');
       return 'stop';
     }
     if (repeated) {
-      return blockOrRecover(rt, lane, rt.sameFailureReason(lane.fixRound, sig));
+      return blockOrRecover(rt, lane, rt.sameFailureReason(fixRound, sig));
     }
-    lane.fixRound += 1;
+    lane.fixRound = fixRound + 1;
     lane.failedRounds = lane.fixRound - 1;
     lane.stage = 'fix';
     lane.lastLog = 'secret scan refused the diff';
@@ -88,12 +104,16 @@ export async function ciWait(rt: LaneRuntime, lane: LaneState): Promise<Step> {
         lane.ciRerunHead = lane.head;
       }
       const names = unassignedCancelled.map((check) => check.name).join(', ');
-      const used = lane.ciReruns ?? 0;
+      const used = normalizeNonNegativeInt(lane.ciReruns);
       if (used < MAX_CI_RERUNS && rt.forge.rerunWorkflowRun) {
         const rerunIds = [...new Set(
           unassignedCancelled
-            .map((check) => check.workflowRunId ?? check.runId)
-            .filter((id): id is string => Boolean(id)),
+            .map((check) => {
+              const workflowRunId = typeof check.workflowRunId === 'string' ? check.workflowRunId.trim() : '';
+              if (workflowRunId) return workflowRunId;
+              return typeof check.runId === 'string' ? check.runId.trim() : '';
+            })
+            .filter((id) => id.length > 0),
         )];
         let reran = 0;
         for (const id of rerunIds) {
@@ -128,13 +148,15 @@ export async function ciWait(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   if (phase === 'red') {
     const failure = await describeFailedChecks(checks, rt.config.requiredChecks, rt.forge);
     const { sig, repeated } = rt.recordCheckFailure(lane, 'ci-wait', 'ci-red', failure.summary);
-    if (lane.fixRound >= rt.config.maxFixRounds) {
+    const fixRound = normalizeNonNegativeInt(lane.fixRound);
+    lane.fixRound = fixRound;
+    if (fixRound >= rt.config.maxFixRounds) {
       return blockOrRecover(rt, lane, `CI stayed red after ${rt.config.maxFixRounds} fixer rounds (${failure.brief})`);
     }
     if (repeated) {
-      return blockOrRecover(rt, lane, rt.sameFailureReason(lane.fixRound, sig));
+      return blockOrRecover(rt, lane, rt.sameFailureReason(fixRound, sig));
     }
-    lane.fixRound += 1;
+    lane.fixRound = fixRound + 1;
     lane.failedRounds = lane.fixRound - 1;
     lane.stage = 'fix';
     lane.lastLog = oneLine(`CI red (${failure.brief}), fixer round ${lane.fixRound}`);
@@ -163,8 +185,14 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
     : `${oneLine(rt.config.checkCommand || 'none', 200)} (not recorded)`;
   const checks = lane.head ? await rt.forge.checks(lane.head) : [];
   const checkParts: string[] = [];
-  if (rt.config.requiredChecks.length) {
-    for (const req of rt.config.requiredChecks) {
+  const activeRequired = Array.isArray(rt.config.requiredChecks)
+    ? rt.config.requiredChecks
+        .filter((req): req is string => typeof req === 'string')
+        .map((req) => req.trim())
+        .filter((req) => req.length > 0)
+    : [];
+  if (activeRequired.length) {
+    for (const req of activeRequired) {
       const hits = checks.filter((c) => matchesRequiredCheck(c.name, req));
       if (!hits.length) checkParts.push(`${req}: missing`);
       else for (const hit of hits) checkParts.push(`${hit.name}: ${hit.conclusion ?? hit.status}`);
@@ -214,7 +242,8 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       effort: rt.config.roles.reviewer.effort,
       timeoutSec,
     });
-    const durationMs = Math.max(0, rt.nowMs() - started);
+    const rawDurationMs = rt.nowMs() - started;
+    const durationMs = Number.isFinite(rawDurationMs) ? Math.max(0, rawDurationMs) : 0;
     const headAfter = await rt.safeHead(worktree, headBefore);
     const statusAfter = await snapshotWorktreeStatus(rt.git, worktree);
     const mutation = detectWorktreeMutation(
@@ -254,7 +283,7 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
         }
         try {
           await appendVetoEvent(rt.deps.home, rt.deps.slug, {
-            at: new Date(rt.nowMs()).toISOString(),
+            at: safeIsoTimestamp(rt.nowMs()),
             kind: 'scope-violation',
             ref: lane.pr ? `pr:${lane.pr}` : `issue:${issue.number}`,
             reason,
@@ -320,7 +349,7 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       const reason = (firstEvidence && oneLine(firstEvidence)) || 'review-reject';
       try {
         await appendOutcomeEvent(rt.deps.home, rt.deps.slug, {
-          at: new Date(rt.nowMs()).toISOString(),
+          at: safeIsoTimestamp(rt.nowMs()),
           pr: lane.pr,
           kind: 'rework',
           issue: lane.issue,
@@ -331,11 +360,13 @@ export async function review(rt: LaneRuntime, lane: LaneState): Promise<Step> {
       }
     }
     rt.recordFailure(lane, 'review', 'review-reject', outcome.result.evidence.join('\n') || 'review rejected');
-    if (lane.fixRound >= rt.config.maxFixRounds) {
+    const fixRound = normalizeNonNegativeInt(lane.fixRound);
+    lane.fixRound = fixRound;
+    if (fixRound >= rt.config.maxFixRounds) {
       await rt.blockLane(lane, `review rejected after ${rt.config.maxFixRounds} fixer rounds`, 'decision');
       return 'stop';
     }
-    lane.fixRound += 1;
+    lane.fixRound = fixRound + 1;
     lane.failedRounds = lane.fixRound - 1;
     lane.stage = 'fix';
     lane.lastLog = 'review rejected';
@@ -358,11 +389,13 @@ export async function merge(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   const updated = await rt.git.updateFromDefault(worktree);
   if (updated.status === 'conflict') {
     rt.recordFailure(lane, 'merge', 'conflict', 'merge from the default branch conflicted');
-    if (lane.fixRound >= rt.config.maxFixRounds) {
+    const fixRound = normalizeNonNegativeInt(lane.fixRound);
+    lane.fixRound = fixRound;
+    if (fixRound >= rt.config.maxFixRounds) {
       await rt.blockLane(lane, 'update from the default branch conflicted');
       return 'stop';
     }
-    lane.fixRound += 1;
+    lane.fixRound = fixRound + 1;
     lane.failedRounds = lane.fixRound - 1;
     lane.stage = 'fix';
     lane.lastLog = 'conflict with default branch';
@@ -381,8 +414,14 @@ export async function merge(rt: LaneRuntime, lane: LaneState): Promise<Step> {
   lane.lastLog = `merged #${issue}`;
   if (rt.config.pinAfterMerge) {
     try {
-      rt.state.pendingPin = await rt.forge.defaultHead();
-      rt.state.pendingPinIssue = issue;
+      const rawHead = await rt.forge.defaultHead();
+      const sha = typeof rawHead === 'string' ? rawHead.trim() : '';
+      if (sha) {
+        rt.state.pendingPin = sha;
+        rt.state.pendingPinIssue = issue;
+      } else {
+        rt.log(`lane ${lane.id} defaultHead() returned empty SHA after merge #${issue}`);
+      }
     } catch (err) {
       rt.log(`lane ${lane.id} defaultHead() failed after merge #${issue}: ${oneLine(err instanceof Error ? err.message : String(err))}`);
     }
