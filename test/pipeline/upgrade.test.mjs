@@ -914,3 +914,115 @@ test('recordSupervisedStart ignores whitespace-only and non-finite lines and rej
   }
   assert.equal(readFileSync(startsFile, 'utf8'), `${now - 10_000}\n${now}\n`);
 });
+
+test('runUpgradeOneShot skips writePreviousSha for unsafe pinnedSha and restores current symlink on post-swap failure', async (t) => {
+  // 1. Unsafe pinnedSha values do not throw or overwrite previous
+  for (const unsafePinned of ['', CURRENT_LINK, '../escape']) {
+    const layout = pinTree(t, { currentSha: 'aaa1111', previousSha: 'zzz0000' });
+    const state = { head: 'bbb2222', doctorOk: true, smokeOk: true, installs: [], removed: [], issues: [] };
+    const outcome = await runUpgradeOneShot({
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: { ...VALID_SETTINGS, upgrade: { follow: true } },
+      releasesRoot: layout.releases,
+      pinnedSha: unsafePinned,
+      forge: forgeStub(state),
+      hooks: hooksStub(state),
+    });
+
+    assert.equal(outcome, 'upgraded');
+    assert.equal(await readActiveSha(layout.releases), 'bbb2222');
+    assert.equal(await readPreviousSha(layout.releases), 'zzz0000');
+    assert.equal(readlinkSync(join(layout.releases, CURRENT_LINK)), 'bbb2222');
+  }
+
+  // 2. Post-swap activation failure (writeActiveSha fails) restores current symlink before removing destDir
+  {
+    const layout = pinTree(t, { currentSha: 'aaa1111', previousSha: 'zzz0000' });
+    // Replace active file with a non-empty directory so writeActiveSha fails after swapCurrentSymlink
+    rmSync(join(layout.releases, 'active'), { force: true });
+    mkdirSync(join(layout.releases, 'active', 'blocker'), { recursive: true });
+    const state = { head: 'bbb2222', doctorOk: true, smokeOk: true, installs: [], removed: [], issues: [] };
+    const dest = candidateInstallDir(layout.releases, 'bbb2222');
+
+    const outcome = await runUpgradeOneShot({
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: { ...VALID_SETTINGS, upgrade: { follow: true } },
+      releasesRoot: layout.releases,
+      pinnedSha: layout.currentSha,
+      forge: forgeStub(state),
+      hooks: hooksStub(state),
+    });
+
+    assert.equal(outcome, 'failed');
+    assert.equal(readlinkSync(join(layout.releases, CURRENT_LINK)), 'aaa1111');
+    assert.equal(state.removed.length, 1);
+    assert.equal(state.removed[0], dest);
+    await assert.rejects(access(dest), /ENOENT/);
+    assert.equal(state.issues.length, 1);
+  }
+});
+
+test('recordSupervisedStart drops future timestamps strictly greater than now', async (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'rt-starts-future-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const startsFile = supervisedStartsPath(workspace);
+  mkdirSync(dirname(startsFile), { recursive: true });
+
+  const now = 2_000_000;
+  writeFileSync(
+    startsFile,
+    [
+      now - 10_000,
+      now,
+      now + 1,
+      now + 60_000,
+    ].join('\n') + '\n',
+  );
+
+  const count = await recordSupervisedStart(workspace, now);
+  assert.equal(count, 3);
+  assert.equal(readFileSync(startsFile, 'utf8'), `${now - 10_000}\n${now}\n${now}\n`);
+});
+
+test('extractPinFromGitArchive preserves slash-containing default branch name from origin/HEAD', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-pin-slash-branch-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const destDir = join(root, 'releases', 'candidate');
+  const targetSha = 'abcdef0123456789abcdef0123456789abcdef01';
+  const fetchedBranches = [];
+
+  const spawnFn = (command, args) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+
+    if (command === 'git' && args.includes('cat-file')) {
+      queueMicrotask(() => child.emit('close', 1, null));
+      return child;
+    }
+    if (command === 'git' && args.includes('symbolic-ref')) {
+      queueMicrotask(() => {
+        child.stdout.write('refs/remotes/origin/release/v1\n');
+        child.stdout.end();
+        child.emit('close', 0, null);
+      });
+      return child;
+    }
+    if (command === 'git' && args.includes('fetch')) {
+      const ref = args[args.length - 1];
+      fetchedBranches.push(ref);
+      queueMicrotask(() => child.emit('close', 1, null));
+      return child;
+    }
+    throw new Error(`unexpected spawn ${command} ${args.join(' ')}`);
+  };
+
+  await assert.rejects(
+    extractPinFromGitArchive(root, targetSha, destDir, spawnFn),
+    /install: git object .* not found/,
+  );
+  assert.deepEqual(fetchedBranches, [targetSha, 'release/v1']);
+});
