@@ -199,6 +199,15 @@ function isUnquotedMapEntry(text: string): { key: string; rest: string } | null 
   return { key, rest };
 }
 
+function setYamlKey(target: { [key: string]: Yaml }, key: string, value: Yaml): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
 function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value: Yaml; next: number } {
   if (index >= lines.length || lines[index].indent < indent) return { value: {}, next: index };
   if (lines[index].text === '-' || lines[index].text.startsWith('- ')) {
@@ -217,18 +226,20 @@ function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value:
         if (!entry.rest) {
           if (cursor < lines.length && lines[cursor].indent > indent + 2) {
             const nested = parseYamlAt(lines, cursor, lines[cursor].indent);
-            item[entry.key] = nested.value;
+            setYamlKey(item, entry.key, nested.value);
             cursor = nested.next;
           } else {
-            item[entry.key] = {};
+            setYamlKey(item, entry.key, {});
           }
         } else {
-          item[entry.key] = parseScalar(entry.rest);
+          setYamlKey(item, entry.key, parseScalar(entry.rest));
         }
         if (cursor < lines.length && lines[cursor].indent > indent) {
           const restMap = parseYamlAt(lines, cursor, lines[cursor].indent);
           if (restMap.value && typeof restMap.value === 'object' && !Array.isArray(restMap.value)) {
-            Object.assign(item, restMap.value);
+            for (const [key, val] of Object.entries(restMap.value)) {
+              setYamlKey(item, key, val);
+            }
           }
           cursor = restMap.next;
         }
@@ -251,7 +262,12 @@ function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value:
   }
   const map: { [key: string]: Yaml } = {};
   let cursor = index;
-  while (cursor < lines.length && lines[cursor].indent === indent && !lines[cursor].text.startsWith('- ')) {
+  while (
+    cursor < lines.length
+    && lines[cursor].indent === indent
+    && lines[cursor].text !== '-'
+    && !lines[cursor].text.startsWith('- ')
+  ) {
     const line = lines[cursor].text;
     const colon = line.indexOf(':');
     if (colon < 0) throw new Error(`invalid config line: ${line}`);
@@ -261,13 +277,13 @@ function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value:
     if (!rest) {
       if (cursor < lines.length && lines[cursor].indent > indent) {
         const nested = parseYamlAt(lines, cursor, lines[cursor].indent);
-        map[key] = nested.value;
+        setYamlKey(map, key, nested.value);
         cursor = nested.next;
       } else {
-        map[key] = {};
+        setYamlKey(map, key, {});
       }
     } else {
-      map[key] = parseScalar(rest);
+      setYamlKey(map, key, parseScalar(rest));
     }
   }
   return { value: map, next: cursor };
@@ -511,8 +527,15 @@ function yamlQuote(value: string): string {
     /[:#\n\r\t"\\']/.test(value) ||
     value === '' ||
     value === '[]' ||
+    value === 'true' ||
+    value === 'false' ||
+    value === 'null' ||
+    value === '~' ||
+    value === '-' ||
+    value.startsWith('- ') ||
     value.startsWith(' ') ||
-    value.endsWith(' ')
+    value.endsWith(' ') ||
+    /^-?\d+$/.test(value)
   ) {
     return JSON.stringify(value);
   }
