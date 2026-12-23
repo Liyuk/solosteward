@@ -20,13 +20,14 @@ const ROLLBACK_UNIT_TEMPLATE_URL = new URL('../deploy/systemd/user/solosteward-r
 
 export type UnitInput = { workspace: string; entry: string };
 
-export type LaunchdPlistInput = { workspace: string; releasesRoot: string; nodePath?: string };
+export type LaunchdPlistInput = { workspace: string; releasesRoot: string; nodePath?: string; home?: string };
 
 export type GlobalServiceUnitInput = {
   releasesRoot: string;
   logDir: string;
   nodePath?: string;
   workingDirectory?: string;
+  home?: string;
 };
 
 const INVALID_XML_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/;
@@ -65,8 +66,25 @@ function assertNoUnresolvedPlaceholders(content: string): void {
   if (/<[a-z-]+>/.test(executable)) throw new Error('unresolved systemd unit placeholder');
 }
 
-function defaultServicePath(nodePath: string): string {
-  return `${dirname(nodePath)}:/usr/bin:/bin:/usr/sbin:/sbin`;
+function defaultServicePath(nodePath: string, home: string = homedir()): string {
+  const candidates = [
+    dirname(nodePath),
+    ...(home.trim() ? [join(home, '.local', 'bin')] : []),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ];
+  const seen = new Set<string>();
+  const entries: string[] = [];
+  for (const entry of candidates) {
+    if (!entry || seen.has(entry)) continue;
+    seen.add(entry);
+    entries.push(entry);
+  }
+  return entries.join(':');
 }
 
 function escapeXml(value: string): string {
@@ -137,7 +155,7 @@ export function renderGlobalSystemdUnit(input: GlobalServiceUnitInput): string {
   assertValidSystemdPath('logDir', input.logDir);
   assertValidSystemdPath('nodePath', nodePath);
   const entry = unitEntryPath(input.releasesRoot);
-  const pathValue = defaultServicePath(nodePath);
+  const pathValue = defaultServicePath(nodePath, input.home);
   const execStart = `${quoteSystemdArg(nodePath)} ${quoteSystemdArg(entry)} supervise`;
   const content = [
     '[Unit]',
@@ -287,7 +305,7 @@ export function renderGlobalLaunchdPlist(input: GlobalServiceUnitInput): string 
     stdoutPath: join(input.logDir, 'supervisor.out.log'),
     stderrPath: join(input.logDir, 'supervisor.err.log'),
     throttleInterval: 10,
-    pathValue: defaultServicePath(nodePath),
+    pathValue: defaultServicePath(nodePath, input.home),
   });
 }
 
@@ -307,6 +325,6 @@ export function renderLaunchdPlist(input: LaunchdPlistInput): string {
     stdoutPath: join(logDir, 'solosteward.out.log'),
     stderrPath: join(logDir, 'solosteward.err.log'),
     throttleInterval: 720,
-    pathValue: defaultServicePath(nodePath),
+    pathValue: defaultServicePath(nodePath, input.home),
   });
 }
