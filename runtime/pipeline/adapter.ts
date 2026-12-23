@@ -90,8 +90,8 @@ export function assertDispatchTarget(
 ): { harness: string; model: string } {
   const row = resolveRoleRow(settings, role);
   if (row.mode !== 'dispatch') throw new Error(`role "${role}" is not dispatch`);
-  const harness = row.harness ?? '';
-  const model = row.model ?? '';
+  const harness = (row.harness ?? '').trim();
+  const model = (row.model ?? '').trim();
   if (attempt.harness !== undefined && attempt.harness !== harness) {
     throw new Error(`role "${role}" is dispatched to harness "${harness}"; refusing "${attempt.harness}"`);
   }
@@ -118,11 +118,10 @@ function redactSecrets(text: string): string {
 }
 
 export function clipRedacted(text: string, max = EXCERPT_LIMIT): string {
-  if (Number.isNaN(max) || max <= 0) return '';
-  const clean = redactSecrets(text).trim();
-  if (max === Infinity) return clean;
-  const limit = Math.floor(max);
+  if (max <= 0) return '';
+  const limit = Number.isFinite(max) ? Math.floor(max) : EXCERPT_LIMIT;
   if (limit <= 0) return '';
+  const clean = redactSecrets(text).trim();
   return clean.length <= limit ? clean : clean.slice(-limit);
 }
 
@@ -309,7 +308,7 @@ async function dispatchRole(
   const runId = randomUUID();
   const { harness, model } = assertDispatchTarget(deps.settings, request.role);
   const row = HARNESS_ROWS[harness];
-  const command = harness === 'grok' ? (deps.grokCommand ?? row.command) : row.command;
+  const command = harness === 'grok' ? (deps.grokCommand?.trim() || row.command) : row.command;
   const safetyPaths = deps.settings.merge?.safetyPaths ?? [];
   const tmpDir = await mkdtemp(join(tmpdir(), 'rt-adapter-'));
 
@@ -332,7 +331,12 @@ async function dispatchRole(
       rolePrompt: ROLE_PROMPTS[request.role],
     });
 
-    if (args.some((a) => a === '--worktree' || a === '--worktree-ref')) {
+    if (args.some((a) => (
+      a === '--worktree'
+      || a.startsWith('--worktree=')
+      || a === '--worktree-ref'
+      || a.startsWith('--worktree-ref=')
+    ))) {
       throw new Error('worktree flags are not allowed');
     }
 
