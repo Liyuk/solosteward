@@ -1,9 +1,10 @@
 // Builders and validators for `solosteward init` and the doctor config checks. Each builder merges the requested specs into the
 // current file content, validates the merged result with the runtime's own validator, and returns the value to write.
 // Written values are settings and environment variable names only, never secret values.
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadAutonomy, mergeAutonomy, type AutonomyConfig } from './autonomy.ts';
 import { FAMILY_MODEL } from './claude-code-native.ts';
@@ -41,16 +42,28 @@ export async function readJson<T = unknown>(file: string, fallback?: T): Promise
 
 /** Writes the JSON only when the content differs; returns 'written' or 'unchanged'. */
 export async function writeJson(file: string, value: unknown): Promise<'written' | 'unchanged'> {
-  const text = `${JSON.stringify(value, null, 2)}\n`;
+  const serialized = JSON.stringify(value, null, 2);
+  if (serialized === undefined) throw new Error(`cannot write non-JSON-serializable value to ${file}`);
+  const text = `${serialized}\n`;
   if ((await readFile(file, 'utf8').catch(() => null)) === text) return 'unchanged';
   await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, text);
+  const tmp = join(dirname(file), `.${basename(file)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    await writeFile(tmp, text);
+    await rename(tmp, file);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    throw err;
+  }
   return 'written';
 }
 
 // `role=native` or `role=dispatch:harness:model`. A non-codex dispatch row gets the role's family: its `families` label from the
 // table (else the #567 default), as the concrete family. The merged table is validated by the settings-table validator.
 export function harnessTable(table: HarnessConfig, specs: string[]): HarnessConfig {
+  if (!isPlainObject(table)) throw new Error('harness config must be a plain object');
+  if (table.roles !== undefined && !isPlainObject(table.roles)) throw new Error('harness roles must be a plain object');
+  if (table.families !== undefined && !isPlainObject(table.families)) throw new Error('harness families must be a plain object');
   const roles: Record<string, unknown> = Object.create(null);
   for (const spec of specs) {
     const [role, value] = splitOnce(spec, '=');
@@ -80,7 +93,7 @@ export function validateIntake(config: unknown): IntakeConfig {
   if (!isPlainObject(config)) throw new Error('intake config must be a plain object');
   if (!Array.isArray(config.sources)) throw new Error('sources must be an array');
   for (const source of config.sources) {
-    if (!isPlainObject(source) || ![source.name, source.module].every((v) => typeof v === 'string' && v)) {
+    if (!isPlainObject(source) || ![source.name, source.module].every((v) => typeof v === 'string' && v.trim().length > 0)) {
       throw new Error('each intake source needs a name and a module');
     }
   }
@@ -89,10 +102,12 @@ export function validateIntake(config: unknown): IntakeConfig {
 
 // `name=module`, merged by name into the existing sources.
 export function intakeTable(table: IntakeConfig, specs: string[]): IntakeConfig {
+  if (!isPlainObject(table)) throw new Error('intake config must be a plain object');
+  if (!Array.isArray(table.sources)) throw new Error('sources must be an array');
   const sources = new Map(table.sources.map((source) => [source.name, source]));
   for (const spec of specs) {
     const [name, module] = splitOnce(spec, '=');
-    if (!name || !module) throw new Error(`intake source must be name=module: ${spec}`);
+    if (!name.trim() || !module.trim()) throw new Error(`intake source must be name=module: ${spec}`);
     sources.set(name, { name, module });
   }
   return validateIntake({ ...table, sources: [...sources.values()] });
@@ -135,6 +150,9 @@ export function imTables(
   table: Partial<ImConfig>,
   { channels = [], routes = [] }: { channels?: string[]; routes?: string[] },
 ): Partial<ImConfig> {
+  if (!isPlainObject(table)) throw new Error('IM config must be a plain object');
+  if (table.channels !== undefined && !isPlainObject(table.channels)) throw new Error('IM channels must be a plain object');
+  if (table.routes !== undefined && !isPlainObject(table.routes)) throw new Error('IM routes must be a plain object');
   const next: ImConfig = { channels: { ...table.channels }, routes: { ...table.routes } };
   for (const spec of channels) {
     const [name, value] = splitOnce(spec, '=');
@@ -148,7 +166,9 @@ export function imTables(
     const [subtype, names] = splitOnce(spec, '=');
     if (!subtype || !names) throw new Error(`IM route must be subtype=channel[,channel]: ${subtype}`);
     if (FORBIDDEN_KEYS.has(subtype)) throw new Error(`invalid IM route key: ${subtype}`);
-    next.routes[subtype] = names.split(',');
+    const parsedNames = names.split(',').map((s) => s.trim());
+    if (parsedNames.some((n) => !n)) throw new Error(`IM route must be subtype=channel[,channel]: ${subtype}`);
+    next.routes[subtype] = parsedNames;
   }
   return validateIm(next);
 }
@@ -168,6 +188,8 @@ export function validateE2e(config: unknown): E2eConfig {
 }
 
 export function e2eTable(table: E2eConfig, { command, timeoutMs }: { command?: string | null; timeoutMs?: number }): E2eConfig {
+  if (!isPlainObject(table)) throw new Error('e2e config must be a plain object');
+  if (table.e2e !== undefined && !isPlainObject(table.e2e)) throw new Error('e2e must be a plain object');
   const e2e = { ...table.e2e };
   if (command !== undefined) e2e.command = command;
   if (timeoutMs !== undefined) e2e.timeoutMs = timeoutMs;
@@ -182,6 +204,7 @@ export function tightenAutonomy(
   host: Record<string, unknown>,
   specs: string[],
 ): { host: Record<string, unknown>; ignored: string[] } {
+  if (!isPlainObject(host)) throw new Error('autonomy host must be a plain object');
   const current = mergeAutonomy(defaults, host).autonomy;
   const requested: Record<string, unknown> = Object.create(null);
   for (const spec of specs) {
@@ -191,7 +214,7 @@ export function tightenAutonomy(
     if (!Object.hasOwn(defaults, key)) throw new Error(`unknown autonomy key: ${key}`);
     const defaultValue = defaults[key];
     if (Array.isArray(defaultValue)) {
-      requested[key] = value.split(',').filter(Boolean);
+      requested[key] = value.split(',').map((s) => s.trim()).filter(Boolean);
     } else if (typeof defaultValue === 'number') {
       if (!value.trim()) throw new Error(`autonomy value for ${key} must be a finite number`);
       const parsed = Number(value);
