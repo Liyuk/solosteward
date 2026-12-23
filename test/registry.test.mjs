@@ -335,6 +335,23 @@ test('slugFromRemote refuses filesystem URLs/paths and non-strings while parsing
   assert.equal(slugFromRemote('https://github.com/owner'), null);
 });
 
+test('emptyState normalizes NaN, Infinity, negative, and fractional lane counts safely', () => {
+  // Non-finite values fall back to DEFAULT_LANES
+  assert.equal(emptyState(NaN).lanes.length, DEFAULT_LANES);
+  assert.equal(emptyState(Infinity).lanes.length, DEFAULT_LANES);
+  assert.equal(emptyState(-Infinity).lanes.length, DEFAULT_LANES);
+
+  // Negative values clamp to 0
+  assert.deepEqual(emptyState(-1).lanes, []);
+  assert.deepEqual(emptyState(-0.5).lanes, []);
+  assert.deepEqual(emptyState(0).lanes, []);
+
+  // Fractional positive values floor cleanly
+  const floored = emptyState(2.9);
+  assert.equal(floored.lanes.length, 2);
+  assert.deepEqual(floored.lanes.map((l) => l.id), ['1', '2']);
+});
+
 test('resizeLanes bounds NaN, Infinity, negative, and fractional lane counts safely', () => {
   const initial = emptyState(3);
   initial.lanes[0].issue = 10;
@@ -386,6 +403,11 @@ test('loadRegistry filters malformed project/supervisor entries and handles non-
           { slug: '', owner: 'a', repo: 'b', checkout: '/tmp/x' },
           { slug: '   ', owner: 'a', repo: 'b', checkout: '/tmp/x' },
           { slug: 'a__b', owner: 'a', repo: 'b', checkout: '/tmp/x', supervisor: 123 },
+          { slug: 'a__b', owner: 'a', repo: 'b', checkout: '/tmp/x', supervisor: '' },
+          { slug: 'a__b', owner: 'a', repo: 'b', checkout: '/tmp/x', supervisor: '../escape' },
+          { slug: 'a__b', owner: 'a', repo: 'b', checkout: '/tmp/x', supervisor: 'bad/name' },
+          { slug: 'a__b', owner: 'a', repo: 'b', checkout: '/tmp/x', supervisor: 'a..b' },
+          { slug: 'a__b', owner: 'a', repo: 'b', checkout: '/tmp/x', supervisor: '.hidden' },
           validProject,
         ],
         supervisors: 'not-an-array',
@@ -412,6 +434,10 @@ test('loadRegistry filters malformed project/supervisor entries and handles non-
           [],
           { name: '' },
           { name: '   ' },
+          { name: '../escape' },
+          { name: 'bad/name' },
+          { name: 'a..b' },
+          { name: '.hidden' },
           { name: 'alpha', addedAt: '2026-01-01T00:00:00.000Z' },
         ],
       }),
@@ -459,5 +485,69 @@ test('readPendingPin rejects malformed, blank, non-string, and invalid issue val
       'utf8',
     );
     assert.deepEqual(await readPendingPin(home), { sha: 'abc123', slug: 'acme__demo', issue: 42 });
+  });
+});
+
+test('loadSupervisorSession rejects whitespace-only sessionId and sanitizes invalid turnCount/contextTokens', async () => {
+  await withTmpHome(async (home) => {
+    mkdirSync(supervisorDir(home), { recursive: true });
+    const path = supervisorSessionPath(home);
+
+    // Blank / whitespace-only sessionId returns null
+    for (const sessionId of ['', '   ', '\t\n']) {
+      await writeFile(
+        path,
+        JSON.stringify({ sessionId, status: 'idle', createdAt: '2026-01-01T00:00:00.000Z', turnCount: 1 }),
+        'utf8',
+      );
+      assert.equal(await loadSupervisorSession(home), null);
+    }
+
+    // Invalid turnCount falls back to 0 and negative contextTokens is omitted
+    for (const turnCount of [-2, 1.5, NaN, Infinity, '3']) {
+      await writeFile(
+        path,
+        JSON.stringify({
+          sessionId: 'sess-valid',
+          status: 'idle',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          lastTurnAt: null,
+          turnCount,
+          contextTokens: -50,
+        }),
+        'utf8',
+      );
+      const loaded = await loadSupervisorSession(home);
+      assert.deepEqual(loaded, {
+        sessionId: 'sess-valid',
+        lastTurnAt: null,
+        status: 'idle',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        turnCount: 0,
+      });
+      assert.equal('contextTokens' in loaded, false);
+    }
+
+    // Zero values are accepted
+    await writeFile(
+      path,
+      JSON.stringify({
+        sessionId: 'sess-zero',
+        status: 'idle',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastTurnAt: null,
+        turnCount: 0,
+        contextTokens: 0,
+      }),
+      'utf8',
+    );
+    assert.deepEqual(await loadSupervisorSession(home), {
+      sessionId: 'sess-zero',
+      lastTurnAt: null,
+      status: 'idle',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      turnCount: 0,
+      contextTokens: 0,
+    });
   });
 });

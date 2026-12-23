@@ -162,3 +162,122 @@ test('childBody renders preserved acceptance line when present', () => {
     'Parent: #1431\nFiles: runtime/split.ts\nAcceptance: npm test passes\nImplement change',
   );
 });
+
+test('childBody falls back to listedPaths when files are blank-only and omits Files when none remain', () => {
+  const fallback = childBody(1523, {
+    title: 'Fallback child',
+    body: 'Update runtime/split.ts and test/runtime/split.test.mjs',
+    files: ['   ', '', '\r\n'],
+  });
+  assert.equal(
+    fallback,
+    'Parent: #1523\nFiles: runtime/split.ts, test/runtime/split.test.mjs\nUpdate runtime/split.ts and test/runtime/split.test.mjs',
+  );
+
+  const noFiles = childBody(1523, {
+    title: 'No files child',
+    body: 'Document behavior',
+    files: ['  ', '\n'],
+  });
+  assert.equal(noFiles, 'Parent: #1523\nDocument behavior');
+});
+
+test('childBody sanitizes embedded newlines in files and acceptance and deduplicates files', () => {
+  const rendered = childBody(1523, {
+    title: 'Hardened child',
+    body: 'Keep headers single-line',
+    files: ['  runtime/split.ts\r\n', '   ', 'runtime/split.ts', 'test/runtime/\nsplit.test.mjs'],
+    acceptance: 'line 1\r\nline 2\nline 3',
+  });
+  assert.equal(
+    rendered,
+    'Parent: #1523\nFiles: runtime/split.ts, test/runtime/ split.test.mjs\nAcceptance: line 1 line 2 line 3\nKeep headers single-line',
+  );
+});
+
+test('parseSplitPayload sanitizes embedded newlines in single-line fields and preserves multiline body', () => {
+  const payload = parseSplitPayload(
+    roleResult([
+      JSON.stringify({
+        children: [
+          {
+            title: '  \r\n\n  ',
+            body: 'ignored',
+            files: ['a.ts'],
+          },
+          {
+            title: 'Fix\r\nheader\ninjection',
+            body: 'line 1\nline 2',
+            files: ['\n  ', 'runtime/\nsplit.ts', 'test/runtime/split.test.mjs\r\n'],
+            acceptance: 'first\r\nsecond\nthird',
+          },
+          {
+            title: 'Empty acceptance after newline',
+            body: 'body text',
+            files: ['a.ts'],
+            acceptance: '\r\n  \n',
+          },
+        ],
+        ask: {
+          question: 'Pick\r\none\noption?',
+          options: ['\r\n', 'opt\none', 'opt\r\ntwo'],
+          default: 'opt\none',
+          timeout: '12\nh',
+        },
+      }),
+    ]),
+  );
+
+  assert.deepEqual(payload, {
+    children: [
+      {
+        title: 'Fix header injection',
+        body: 'line 1\nline 2',
+        files: ['runtime/ split.ts', 'test/runtime/split.test.mjs'],
+        acceptance: 'first second third',
+      },
+      {
+        title: 'Empty acceptance after newline',
+        body: 'body text',
+        files: ['a.ts'],
+      },
+    ],
+    ask: {
+      question: 'Pick one option?',
+      options: ['opt one', 'opt two'],
+      defaultOption: 'opt one',
+      timeout: '12 h',
+    },
+  });
+  assert.equal('acceptance' in payload.children[1], false);
+
+  const newlineOnlyAsk = parseSplitPayload(
+    roleResult([
+      JSON.stringify({
+        children: [],
+        ask: {
+          question: '\r\n  \n',
+          options: ['a'],
+          default: 'a',
+          timeout: '\r\n',
+        },
+      }),
+    ]),
+  );
+  assert.deepEqual(newlineOnlyAsk, { children: [], ask: null });
+
+  const newlineOnlyTimeout = parseSplitPayload(
+    roleResult([
+      JSON.stringify({
+        children: [],
+        ask: {
+          question: 'Continue?',
+          options: ['yes'],
+          default: 'yes',
+          timeout: '\r\n \n',
+        },
+      }),
+    ]),
+  );
+  assert.equal(newlineOnlyTimeout.ask?.timeout, '24h');
+});
