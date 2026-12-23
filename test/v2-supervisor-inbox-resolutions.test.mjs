@@ -11,6 +11,12 @@ import {
   executeSupervisorActions,
 } from '../runtime/supervisor-control.ts';
 import {
+  applySessionDecision,
+  noticeOutboxEntries,
+  recordPromoteSkip,
+  resolveActionProjects,
+} from '../runtime/supervisor-control/decisions.ts';
+import {
   applyInboxResolutions,
   createInMemorySupervisorInbox,
   loadSupervisorInboxCursor,
@@ -922,6 +928,139 @@ test('enqueue throws TypeError on invalid kind without writing to journal', () =
     }
     assert.equal(inbox.list().length, 0);
     assert.equal(openSupervisorInbox(home).list().length, 0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('applySessionDecision falls back to Date.now() on non-finite or out-of-range now without throwing RangeError', async () => {
+  for (const badNow of [
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    8.64e15 + 1,
+    -(8.64e15 + 1),
+  ]) {
+    const home = mkdtempSync(join(tmpdir(), 'rt-decision-bad-now-'));
+    try {
+      const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+      await writeProjectConfig(home, cfg);
+      await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+      await saveState(home, 'acme__widget', emptyState(1));
+
+      const inbox = openSupervisorInbox(home, { now: () => 1_700_000_000_000 });
+      const notice = inbox.enqueue({ kind: 'ask', issue: 600, slug: 'acme__widget', reason: 'Need answer' });
+      const mock = mockForge([{ number: 600, title: 'Open', state: 'open', labels: ['ss:ask'], body: '' }]);
+
+      const before = Date.now();
+      const res = await applySessionDecision(
+        home,
+        { type: 'block', issue: 600, by: 'owner', reply: 'Hold' },
+        { now: () => badNow, openForge: async () => mock.forge },
+      );
+      const after = Date.now();
+
+      assert.deepEqual(res, {});
+      const resolved = openSupervisorInbox(home).get(notice.id);
+      assert.equal(resolved?.status, 'resolved');
+      const resolvedMs = Date.parse(resolved?.resolution?.resolvedAt ?? '');
+      assert.ok(Number.isFinite(resolvedMs) && resolvedMs >= before - 1000 && resolvedMs <= after + 1000);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+test('noticeOutboxEntries and applySessionDecision trim channel and fall back to default for blank channels', async () => {
+  const entries = noticeOutboxEntries([
+    { id: 'n1', kind: 'ask', status: 'pending', issue: 1, channel: '', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'n2', kind: 'block', status: 'pending', issue: 2, channel: '   \t\n  ', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'n3', kind: 'ask', status: 'pending', issue: 3, channel: '  slack-ops  ', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'n4', kind: 'block', status: 'pending', issue: 4, createdAt: '2026-01-01T00:00:00.000Z' },
+  ]);
+  assert.deepEqual(entries.map((e) => e.channel), ['default', 'default', 'slack-ops', 'default']);
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-decision-channel-'));
+  try {
+    let now = 1_700_000_000_000;
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    await saveState(home, 'acme__widget', emptyState(1));
+
+    const inbox = openSupervisorInbox(home, { now: () => now++ });
+    inbox.enqueue({ kind: 'ask', issue: 700, slug: 'acme__widget', reason: 'Blank', channel: '   ' });
+    inbox.enqueue({ kind: 'ask', issue: 701, slug: 'acme__widget', reason: 'Padded', channel: '  telegram  ' });
+    const mock = mockForge([
+      { number: 700, title: 'Blank', state: 'open', labels: ['ss:ask'], body: '' },
+      { number: 701, title: 'Padded', state: 'open', labels: ['ss:ask'], body: '' },
+    ]);
+
+    const emitted = [];
+    const outbox = { enqueue(entry) { emitted.push(entry); } };
+    await applySessionDecision(
+      home,
+      { type: 'unblock', issue: 700, by: 'owner', reply: 'Go' },
+      { now: () => now++, openForge: async () => mock.forge, outbox },
+    );
+    await applySessionDecision(
+      home,
+      { type: 'unblock', issue: 701, by: 'owner', reply: 'Go' },
+      { now: () => now++, openForge: async () => mock.forge, outbox },
+    );
+    assert.deepEqual(emitted.map((e) => e.channel), ['default', 'telegram']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('recordPromoteSkip sanitizes reason with oneLine and ignores blank reasons', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-promote-skip-'));
+  try {
+    const notes = [];
+    await recordPromoteSkip(home, '   \n\t  ', (line) => { notes.push(line); });
+    await recordPromoteSkip(home, '');
+    assert.deepEqual(notes, []);
+    assert.throws(() => readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8'));
+
+    const raw = `line one\nline two token=supersecret ${'x'.repeat(600)}`;
+    await recordPromoteSkip(home, raw, (line) => { notes.push(line); });
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].includes('\n'), false);
+    assert.ok(notes[0].length <= 500);
+
+    await recordPromoteSkip(home, 'first\nsecond\t  third');
+    const logContent = readFileSync(join(supervisorDir(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.equal(logContent, 'first second third\n');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('resolveActionProjects sanitizes skippedReason and only includes issueLabel for positive safe integers', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-resolve-action-projects-'));
+  try {
+    const notes = [];
+    const multilineProject = 'acme/bad\nname\ttoken=secretvalue';
+    const res = await resolveActionProjects(
+      home,
+      { type: 'block', project: multilineProject, issue: 12 },
+      { onNote: (line) => { notes.push(line); } },
+    );
+    assert.deepEqual(res.projects, []);
+    assert.ok(res.skippedReason);
+    assert.equal(res.skippedReason.includes('\n'), false);
+    assert.equal(res.skippedReason.includes('secretvalue'), false);
+    assert.match(res.skippedReason, /\[redacted\]/);
+    assert.equal(notes[0], res.skippedReason);
+
+    for (const badIssue of [Number.NaN, Number.POSITIVE_INFINITY, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const r = await resolveActionProjects(home, { type: 'unblock', issue: badIssue });
+      assert.ok(r.skippedReason);
+      assert.equal(r.skippedReason.startsWith('unblock skipped:'), true, `unexpected label in: ${r.skippedReason}`);
+    }
+    const valid = await resolveActionProjects(home, { type: 'unblock', issue: 42 });
+    assert.equal(valid.skippedReason?.startsWith('unblock #42 skipped:'), true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
