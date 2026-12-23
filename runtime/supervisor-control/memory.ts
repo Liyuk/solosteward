@@ -24,9 +24,14 @@ function transcriptPath(home: string, supervisor?: string): string {
   return join(supervisorSessionDir(home, supervisor), 'transcript.jsonl');
 }
 
+function resolveTimestamp(now?: (() => number) | number): number {
+  const raw = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return Date.now();
+  return Number.isNaN(new Date(raw).getTime()) ? Date.now() : raw;
+}
+
 function formatLocalDate(ms: number): string {
-  let d = new Date(Number.isFinite(ms) ? ms : Date.now());
-  if (Number.isNaN(d.getTime())) d = new Date();
+  const d = new Date(resolveTimestamp(ms));
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
@@ -78,6 +83,7 @@ export async function appendSupervisorMemory(
   now?: (() => number) | number,
   supervisor?: string,
 ): Promise<MemoryWriteResult> {
+  if (typeof note !== 'string') return { ok: true };
   const cleaned = cleanMemoryNote(note);
   if (!cleaned) return { ok: true };
   const path = supervisorMemoryPath(home, supervisor);
@@ -96,8 +102,7 @@ export async function appendSupervisorMemory(
       .map((line) => line.replace(/^- (?:\[\d{4}-\d{2}-\d{2}\]\s+)?/, '')),
   );
   if (existingNotes.has(cleaned)) return { ok: true };
-  const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
-  const date = formatLocalDate(ms);
+  const date = formatLocalDate(resolveTimestamp(now));
   const entry = `- [${date}] ${cleaned}\n`;
   const nextContent = !existing.trim()
     ? `# Supervisor Memory\n\n${entry}`
@@ -130,11 +135,12 @@ export async function replaceSupervisorMemory(
     existing = '';
     existed = false;
   }
-  const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
-  const defaultDate = formatLocalDate(ms);
+  const defaultDate = formatLocalDate(resolveTimestamp(now));
   const seen = new Set<string>();
   const lines: string[] = [];
-  for (const entry of notes) {
+  const noteList = Array.isArray(notes) ? notes : [];
+  for (const entry of noteList) {
+    if (typeof entry !== 'string') continue;
     const cleaned = cleanMemoryNote(entry);
     if (!cleaned) continue;
     const withoutBullet = cleaned.replace(/^-+\s*/, '').trim();
@@ -201,20 +207,26 @@ export async function appendSupervisorMemoryFeedback(
   rejected: string,
   supervisor?: string,
 ): Promise<void> {
-  const cleanedReason = redactSecrets(reason).trim();
+  const cleanedReason = typeof reason === 'string' ? redactSecrets(reason).trim() : '';
   if (!cleanedReason) return;
+  const cleanedRejected = typeof rejected === 'string' ? redactSecrets(rejected).trim() : '';
   const path = supervisorMemoryFeedbackPath(home, supervisor);
   await mkdir(dirname(path), { recursive: true });
   let entries: MemoryFeedbackEntry[] = [];
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
-    if (Array.isArray(parsed)) entries = parsed as MemoryFeedbackEntry[];
+    if (Array.isArray(parsed)) {
+      entries = parsed.filter(
+        (item): item is MemoryFeedbackEntry =>
+          Boolean(item) && typeof item === 'object' && !Array.isArray(item),
+      );
+    }
   } catch {
     entries = [];
   }
   entries.push({
     reason: cleanedReason,
-    rejected: redactSecrets(rejected).trim(),
+    rejected: cleanedRejected,
   });
   await atomicWriteFile(path, JSON.stringify(entries, null, 2));
 }
@@ -290,11 +302,10 @@ export function compactSupervisorMemoryContent(
   context: MemoryCompactionContext = {},
   now?: (() => number) | number,
 ): MemoryCompactionResult {
-  if (!content.trim()) {
+  if (typeof content !== 'string' || !content.trim()) {
     return { changed: false, compactedCount: 0, content: '' };
   }
-  const ms = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
-  const defaultDate = formatLocalDate(ms);
+  const defaultDate = formatLocalDate(resolveTimestamp(now));
 
   type OutputEntry =
     | { kind: 'raw'; line: string }
