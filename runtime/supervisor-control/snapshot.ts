@@ -83,6 +83,19 @@ async function writeLaneStages(home: string, map: LaneStageMap, supervisor?: str
   await writeFile(path, `${JSON.stringify(map, null, 2)}\n`, 'utf8');
 }
 
+function normalizeNowMs(raw: number | undefined): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && !Number.isNaN(new Date(raw).getTime())) {
+    return raw;
+  }
+  return Date.now();
+}
+
+function normalizeSha(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
 export function evaluateLaneStall(
   lane: LaneState,
   prev: LaneStageRecord | undefined,
@@ -92,18 +105,20 @@ export function evaluateLaneStall(
   if (lane.issue == null || lane.stage === 'idle') {
     return { stalled: false, stalledMs: 0, next: null };
   }
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const safeStallMs = Number.isFinite(stallMs) && stallMs > 0 ? stallMs : DEFAULT_STALL_MS;
   const signature = laneStageSignature(lane);
   let since: number;
   if (prev && prev.signature === signature && Number.isFinite(prev.since)) {
-    since = prev.since;
+    since = prev.since <= safeNowMs ? prev.since : safeNowMs;
   } else if (!prev && lane.startedAt) {
     const parsed = Date.parse(lane.startedAt);
-    since = Number.isFinite(parsed) && parsed <= nowMs ? parsed : nowMs;
+    since = Number.isFinite(parsed) && parsed <= safeNowMs ? parsed : safeNowMs;
   } else {
-    since = nowMs;
+    since = safeNowMs;
   }
-  const elapsedMs = Math.max(0, nowMs - since);
-  const stalled = elapsedMs >= stallMs;
+  const elapsedMs = Math.max(0, safeNowMs - since);
+  const stalled = elapsedMs >= safeStallMs;
   return {
     stalled,
     stalledMs: stalled ? elapsedMs : 0,
@@ -119,7 +134,7 @@ export async function collectSupervisorSnapshot(
   const projects = await projectsForSupervisor(home, supervisor);
   const inbox = openSupervisorInbox(home, { now: deps.now, supervisor });
   const openForge = deps.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, deps.env));
-  const nowMs = deps.now?.() ?? Date.now();
+  const nowMs = normalizeNowMs(deps.now?.());
   const nowIso = new Date(nowMs).toISOString();
   const stallMs = resolveStallMs(deps);
   const stageMap = await readLaneStages(home, supervisor);
@@ -191,11 +206,11 @@ export async function collectSupervisorSnapshot(
             stalledMs: stall.stalledMs,
           });
         }
-        let headSha: string | null = lane.head ?? null;
+        let headSha: string | null = normalizeSha(lane.head);
         let ciPhase: 'pending' | 'red' | 'green' | null = null;
         if (lane.issue != null && lane.pr != null && forge) {
           try {
-            headSha = lane.head ?? (await findLanePull(forge, lane.issue))?.headSha ?? null;
+            headSha = headSha ?? normalizeSha((await findLanePull(forge, lane.issue))?.headSha);
             if (headSha) {
               ciPhase = checksPhase(await forge.checks(headSha), requiredChecks);
             }
@@ -395,7 +410,10 @@ export async function collectSupervisorSnapshot(
 
 export function formatActiveLaneNextCheck(lane: ActiveLaneInfo): string {
   if (lane.stalled) {
-    const mins = Math.max(1, Math.round((lane.stalledMs ?? 0) / 60_000));
+    const stalledMs = typeof lane.stalledMs === 'number' && Number.isFinite(lane.stalledMs) && lane.stalledMs > 0
+      ? lane.stalledMs
+      : 0;
+    const mins = Math.max(1, Math.round(stalledMs / 60_000));
     return `inspect stall (${mins}m) and escalate or unblock`;
   }
   if (lane.ciPhase === 'red') return 'check failing CI logs and fix';
