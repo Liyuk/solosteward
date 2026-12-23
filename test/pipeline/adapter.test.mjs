@@ -15,6 +15,7 @@ import {
   runImplementerPullRequest,
   validateRoleResult,
 } from '../../runtime/pipeline.ts';
+import { clipRedacted } from '../../runtime/pipeline/adapter.ts';
 
 const BASE_SETTINGS = {
   version: 1,
@@ -552,4 +553,105 @@ test('owner unblock resets the fail count, reclaims once, and journals a redacte
   assert.doesNotMatch(fresh.body.detail, /hunter2/);
   assert.doesNotMatch(fresh.body.detail, /THISISASECRETTOKEN/);
   assert.equal(implementerFailBody(40, { ...validResult(), status: 'error', detail: fresh.body.detail }).detail, fresh.body.detail);
+});
+
+test('validateRoleResult rejects arrays, non-string status/verdict, and non-finite or negative usage', () => {
+  const arr = Object.assign([], validResult());
+  assert.equal(validateRoleResult(arr), false);
+
+  const arrUsage = Object.assign([], { input: 1, output: 2, parseOk: true });
+  assert.equal(validateRoleResult(validResult({ usage: arrUsage })), false);
+
+  assert.equal(validateRoleResult(validResult({ status: ['ok'] })), false);
+  assert.equal(validateRoleResult(validResult({ status: { toString: () => 'ok' } })), false);
+  assert.equal(validateRoleResult(validResult({ verdict: ['pass'] })), false);
+  assert.equal(validateRoleResult(validResult({ verdict: { toString: () => 'pass' } })), false);
+
+  for (const bad of [NaN, Infinity, -Infinity, -1]) {
+    assert.equal(validateRoleResult(validResult({ usage: { input: bad, output: 2, parseOk: true } })), false, `input=${bad}`);
+    assert.equal(validateRoleResult(validResult({ usage: { input: 1, output: bad, parseOk: true } })), false, `output=${bad}`);
+  }
+
+  assert.equal(validateRoleResult(validResult({ usage: { input: 0, output: 0, parseOk: true } })), true);
+});
+
+test('assertDispatchTarget and createAdapter().run reject inherited prototype role names', async () => {
+  const worktree = await makeWorktree();
+  const adapter = createAdapter({
+    settings: BASE_SETTINGS,
+    native: { run: async () => validResult() },
+    spawn: mockSpawn(async () => ({ code: 0 })),
+    grokCommand: 'grok',
+  });
+  for (const role of ['toString', 'constructor']) {
+    assert.throws(() => assertDispatchTarget(BASE_SETTINGS, role), /unknown role/);
+    await assert.rejects(() => adapter.run(defaultRequest(worktree, { role })), /unknown role/);
+  }
+});
+
+test('clipRedacted handles bounds and does not redact across newlines', () => {
+  const text = '  hello world  ';
+  assert.equal(clipRedacted(text, 0), '');
+  assert.equal(clipRedacted(text, -5), '');
+  assert.equal(clipRedacted(text, -Infinity), '');
+  assert.equal(clipRedacted(text, NaN), '');
+  assert.equal(clipRedacted(text, 0.5), '');
+  assert.equal(clipRedacted(text, Infinity), 'hello world');
+  assert.equal(clipRedacted(text, 5.9), 'world');
+
+  assert.equal(clipRedacted('Bearer\nnextline', Infinity), 'Bearer\nnextline');
+  assert.equal(clipRedacted('Bearer \tsecret-token ok', Infinity), '[redacted] ok');
+  assert.equal(clipRedacted('token\n: value', Infinity), 'token\n: value');
+  assert.equal(clipRedacted('password =\nvalue', Infinity), 'password =\nvalue');
+  assert.equal(clipRedacted('api_key\t:\t"my-secret" ok', Infinity), '[redacted] ok');
+});
+
+test('envelope usage ignores negative counts and replaces negative reported usage', async () => {
+  const worktree = await makeWorktree();
+  const adapter = createAdapter({
+    settings: BASE_SETTINGS,
+    native: { run: async () => validResult() },
+    spawn: mockSpawn(async (ctx) => {
+      const bare = validResult({ usage: null, head: 'neg-env' });
+      ctx.emitStdout(JSON.stringify(grokEnvelope(JSON.stringify(bare), {
+        usage: { input_tokens: -1, output_tokens: 7 },
+      })));
+      return { code: 0 };
+    }),
+    grokCommand: 'grok',
+  });
+  const negEnvResult = await adapter.run(defaultRequest(worktree));
+  assert.equal(negEnvResult.status, 'ok');
+  assert.equal(negEnvResult.usage, null);
+
+  const replaceAdapter = createAdapter({
+    settings: BASE_SETTINGS,
+    native: { run: async () => validResult() },
+    spawn: mockSpawn(async (ctx) => {
+      const bare = validResult({ usage: { input: -5, output: 2, parseOk: true }, head: 'neg-reported' });
+      ctx.emitStdout(JSON.stringify(grokEnvelope(JSON.stringify(bare), {
+        usage: { input_tokens: 13, output_tokens: 8 },
+      })));
+      return { code: 0 };
+    }),
+    grokCommand: 'grok',
+  });
+  const replaced = await replaceAdapter.run(defaultRequest(worktree));
+  assert.equal(replaced.status, 'ok');
+  assert.deepEqual(replaced.usage, { input: 13, output: 8, parseOk: true });
+
+  const badBothAdapter = createAdapter({
+    settings: BASE_SETTINGS,
+    native: { run: async () => validResult() },
+    spawn: mockSpawn(async (ctx) => {
+      const bare = validResult({ usage: { input: -5, output: 2, parseOk: true }, head: 'neg-both' });
+      ctx.emitStdout(JSON.stringify(grokEnvelope(JSON.stringify(bare), {
+        usage: { input_tokens: 13, output_tokens: -1 },
+      })));
+      return { code: 0 };
+    }),
+    grokCommand: 'grok',
+  });
+  const badBoth = await badBothAdapter.run(defaultRequest(worktree));
+  assert.equal(badBoth.status, 'error');
 });
