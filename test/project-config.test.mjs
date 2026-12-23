@@ -7,9 +7,11 @@ import test from 'node:test';
 
 import { createHarness } from '../runtime/harness.ts';
 import {
+  clampLanes,
   configCandidates,
   DEFAULT_CYCLE_MS,
   DEFAULT_FIX_ROUNDS,
+  DEFAULT_LANES,
   DEFAULT_QUOTA_FIVE_HOUR,
   DEFAULT_QUOTA_WEEKLY,
   defaultProjectConfig,
@@ -18,6 +20,7 @@ import {
   globalConfigFromDocument,
   HARNESS_PRESETS,
   loadProjectConfig,
+  MAX_LANES,
   parseConfigDocument,
   projectConfigFromDocument,
   projectConfigFromSettings,
@@ -672,4 +675,74 @@ items:
   assert.deepEqual(seqWithBareDash, {
     items: [{ a: 1 }, null],
   });
+});
+
+test('parseConfigDocument rejects empty keys and strips tab-prefixed inline comments', () => {
+  assert.throws(() => parseConfigDocument(': value'), /invalid config line/);
+  assert.throws(() => parseConfigDocument(':'), /invalid config line/);
+
+  const doc = parseConfigDocument('checkCommand: npm test\t# tab comment\nfallbackModel: "a\t# kept"\t# strip\n');
+  assert.equal(doc.checkCommand, 'npm test');
+  assert.equal(doc.fallbackModel, 'a\t# kept');
+});
+
+test('clampLanes rejects non-numeric types and whitespace strings while clamping valid inputs', () => {
+  for (const bad of [true, false, null, undefined, [], [2], {}, { valueOf: () => 2 }, '', '   ', '\t\n', 'abc', 0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(clampLanes(bad), DEFAULT_LANES, `expected DEFAULT_LANES for ${String(bad)}`);
+  }
+
+  assert.equal(clampLanes(1), 1);
+  assert.equal(clampLanes(2), 2);
+  assert.equal(clampLanes(2.9), 2);
+  assert.equal(clampLanes(0.5), 1);
+  assert.equal(clampLanes(99), MAX_LANES);
+  assert.equal(clampLanes('2'), 2);
+  assert.equal(clampLanes(' 3 '), 3);
+  assert.equal(clampLanes('99'), MAX_LANES);
+});
+
+test('projectConfigFromSettings ignores array inputs and inherited roles keys', () => {
+  const topArray = [];
+  topArray.e2e = { command: 'should-ignore' };
+  topArray.merge = { requiredChecks: ['ci'], safetyPaths: ['src/'] };
+  topArray.upgrade = { follow: true };
+  const fromTopArray = projectConfigFromSettings(topArray);
+  assert.equal(fromTopArray.checkCommand, '');
+  assert.deepEqual(fromTopArray.requiredChecks, []);
+  assert.deepEqual(fromTopArray.sensitivePaths, []);
+  assert.equal(fromTopArray.pinAfterMerge, false);
+
+  const e2eArray = [];
+  e2eArray.command = 'should-ignore';
+  const mergeArray = [];
+  mergeArray.requiredChecks = ['ci'];
+  mergeArray.safetyPaths = ['src/'];
+  const upgradeArray = [];
+  upgradeArray.follow = true;
+  const rolesArray = [];
+  rolesArray.implementer = { harness: 'claude', model: 'm-1' };
+  const fromNestedArrays = projectConfigFromSettings({
+    e2e: e2eArray,
+    merge: mergeArray,
+    upgrade: upgradeArray,
+    roles: rolesArray,
+  });
+  assert.equal(fromNestedArrays.checkCommand, '');
+  assert.deepEqual(fromNestedArrays.requiredChecks, []);
+  assert.deepEqual(fromNestedArrays.sensitivePaths, []);
+  assert.equal(fromNestedArrays.pinAfterMerge, false);
+  assert.deepEqual(fromNestedArrays.roles.implementer, { harness: '', model: '' });
+
+  const roleRowArray = [];
+  roleRowArray.harness = 'claude';
+  roleRowArray.model = 'm-1';
+  const inheritedRoles = Object.create({
+    implementer: { harness: 'claude', model: 'inherited-impl' },
+    supervisor: { harness: 'codex', model: 'inherited-sup' },
+  });
+  inheritedRoles.reviewer = roleRowArray;
+  const fromInherited = projectConfigFromSettings({ roles: inheritedRoles });
+  assert.deepEqual(fromInherited.roles.implementer, { harness: '', model: '' });
+  assert.deepEqual(fromInherited.roles.reviewer, { harness: '', model: '' });
+  assert.equal(fromInherited.roles.supervisor, undefined);
 });

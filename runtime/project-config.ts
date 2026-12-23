@@ -91,7 +91,16 @@ const CONFIG_FILES = [
 const GLOBAL_CONFIG_FILES = ['config.yml', 'config.yaml', 'config.json'];
 
 export function clampLanes(value: unknown): number {
-  const n = typeof value === 'number' ? value : Number(value);
+  let n: number;
+  if (typeof value === 'number') {
+    n = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return DEFAULT_LANES;
+    n = Number(trimmed);
+  } else {
+    return DEFAULT_LANES;
+  }
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_LANES;
   return Math.min(MAX_LANES, Math.max(1, Math.floor(n)));
 }
@@ -151,7 +160,7 @@ function stripInlineComment(body: string): string {
       }
     } else if (ch === '"' || ch === "'") {
       quote = ch;
-    } else if (ch === ' ' && body[i + 1] === '#') {
+    } else if ((ch === ' ' || ch === '\t') && body[i + 1] === '#') {
       return body.slice(0, i).trim();
     }
   }
@@ -272,6 +281,7 @@ function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value:
     const colon = line.indexOf(':');
     if (colon < 0) throw new Error(`invalid config line: ${line}`);
     const key = line.slice(0, colon).trim();
+    if (!key) throw new Error(`invalid config line: ${line}`);
     const rest = line.slice(colon + 1).trim();
     cursor += 1;
     if (!rest) {
@@ -625,19 +635,26 @@ export async function writeProjectConfig(checkout: string, config: ProjectConfig
   return path;
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
 export function projectConfigFromSettings(raw: unknown): ProjectConfig {
-  const settings = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
-  const e2e = settings.e2e && typeof settings.e2e === 'object' ? settings.e2e as Record<string, unknown> : {};
-  const merge = settings.merge && typeof settings.merge === 'object' ? settings.merge as Record<string, unknown> : {};
-  const roles = settings.roles && typeof settings.roles === 'object' ? settings.roles as Record<string, unknown> : {};
+  const settings = asRecord(raw);
+  const e2e = asRecord(settings.e2e);
+  const merge = asRecord(settings.merge);
+  const roles = asRecord(settings.roles);
   const config = defaultProjectConfig();
   config.checkCommand = typeof e2e.command === 'string' ? e2e.command : '';
   const required = Array.isArray(merge.requiredChecks) ? merge.requiredChecks.filter((n) => typeof n === 'string') as string[] : [];
   config.requiredChecks = required.length ? required : (typeof e2e.checkName === 'string' && e2e.checkName ? [e2e.checkName] : []);
   config.sensitivePaths = Array.isArray(merge.safetyPaths) ? merge.safetyPaths.filter((n) => typeof n === 'string') as string[] : [];
   const read = (name: LaneRoleName | 'supervisor'): RoleConfig => {
+    if (!Object.hasOwn(roles, name)) return emptyRole();
     const row = roles[name];
-    if (!row || typeof row !== 'object') return emptyRole();
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return emptyRole();
     const rec = row as Record<string, unknown>;
     return applyHarnessPreset({
       harness: typeof rec.harness === 'string' ? rec.harness : '',
@@ -650,7 +667,7 @@ export function projectConfigFromSettings(raw: unknown): ProjectConfig {
   config.roles.splitter = { ...config.roles.implementer };
   const supervisor = read('supervisor');
   if (hasRoleConfig(supervisor)) config.roles.supervisor = supervisor;
-  const upgrade = settings.upgrade && typeof settings.upgrade === 'object' ? settings.upgrade as Record<string, unknown> : {};
+  const upgrade = asRecord(settings.upgrade);
   config.pinAfterMerge = upgrade.follow === true;
   return config;
 }
