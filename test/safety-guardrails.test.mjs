@@ -604,8 +604,16 @@ test('dailyBudget helpers normalize NaN, negative, and non-numeric counters', ()
   }
 });
 
-test('utcDateString and nextUtcMidnightIso fall back to Date.now() for non-finite nowMs', () => {
-  for (const badMs of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+test('utcDateString and nextUtcMidnightIso fall back to Date.now() for non-finite and out-of-range nowMs', () => {
+  for (const badMs of [
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    1e20,
+    -1e20,
+    8.64e15,
+    -8.64e15,
+  ]) {
     const dateStr = utcDateString(badMs);
     assert.match(dateStr, /^\d{4}-\d{2}-\d{2}$/);
     const midnightIso = nextUtcMidnightIso(badMs);
@@ -628,6 +636,29 @@ test('safetyFiles normalizes backslashes and leading ./ segments before matching
     '.githooks/pre-commit',
     '.github/workflows/ci.yml',
     'runtime/lib/guard.mjs',
+    'scripts/check.mjs',
+  ]);
+});
+
+test('safetyFiles detects non-canonical POSIX safety paths with .., ., //, leading /, and backslashes', () => {
+  const result = safetyFiles([
+    'foo/../.github/workflows/ci.yml',
+    'scripts//check.mjs',
+    'runtime/./goals.json',
+    '/.githooks/pre-push',
+    '../bin/gh',
+    'a/b/../../runtime\\lib\\guard-foo.ts',
+    'runtime/goals.json/',
+    '/',
+    './',
+    '',
+  ]);
+  assert.deepEqual(result, [
+    '.githooks/pre-push',
+    '.github/workflows/ci.yml',
+    'bin/gh',
+    'runtime/goals.json',
+    'runtime/lib/guard-foo.ts',
     'scripts/check.mjs',
   ]);
 });
