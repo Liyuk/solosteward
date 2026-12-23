@@ -101,7 +101,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 function num(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 export function tokensFromUsage(value: unknown): TokenUse {
@@ -124,8 +124,8 @@ export function tokensFromUsage(value: unknown): TokenUse {
 /** Estimate conversation context size in tokens from a turn's token usage. */
 export function contextTokensFromUsage(tokens?: TokenUse | null): number {
   if (!tokens) return 0;
-  const sumWithCache = (tokens.input ?? 0) + (tokens.cacheRead ?? 0) + (tokens.output ?? 0) + (tokens.thinking ?? 0);
-  return Math.max(tokens.total ?? 0, sumWithCache);
+  const sumWithCache = num(tokens.input) + num(tokens.cacheRead) + num(tokens.output) + num(tokens.thinking);
+  return Math.max(num(tokens.total), sumWithCache);
 }
 
 export function roleUsage(tokens: TokenUse, parseOk: boolean): NonNullable<RoleResult['usage']> {
@@ -412,8 +412,10 @@ export function parseAgyUsage(text: string): UsageProbe {
     const parts = line.split('\t');
     if (parts.length < 3) continue;
     const label = parts[1] ?? '';
-    const percent = Number((parts[2] ?? '').replace('%', '').trim());
-    if (!Number.isFinite(percent)) continue;
+    const rawPercent = (parts[2] ?? '').replace('%', '').trim();
+    if (!rawPercent) continue;
+    const percent = Number(rawPercent);
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) continue;
     const reset = (parts[3] ?? '').trim() || null;
     if (/five hour/i.test(label)) {
       probe.fiveHourRemaining = percent;
@@ -434,9 +436,15 @@ export function quotaDecision(
   if (!probe) return { pause: false, until: null, reason: null };
   const reasons: string[] = [];
   let until: string | null = null;
+  let untilMs = Number.NEGATIVE_INFINITY;
   const later = (iso: string | null) => {
     if (!iso) return;
-    if (!until || Date.parse(iso) > Date.parse(until)) until = iso;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return;
+    if (ms > untilMs) {
+      untilMs = ms;
+      until = iso;
+    }
   };
   if (probe.fiveHourRemaining != null && probe.fiveHourRemaining < limits.fiveHourMin) {
     reasons.push(`five-hour remaining ${probe.fiveHourRemaining}% < ${limits.fiveHourMin}%`);
@@ -447,12 +455,12 @@ export function quotaDecision(
     later(probe.weeklyReset);
   }
   if (!reasons.length) return { pause: false, until: null, reason: null };
-  if (until && Date.parse(until) <= now) until = null;
+  if (until && untilMs <= now) until = null;
   return { pause: true, until, reason: reasons.join('; ') };
 }
 
 export function splitCommand(template: string, vars: Record<string, string>): string[] {
-  const replaced = template.replace(/\{(\w+)\}/g, (_, key: string) => vars[key] ?? '');
+  const replaced = template.replace(/\{(\w+)\}/g, (_, key: string) => (Object.hasOwn(vars, key) ? vars[key] ?? '' : ''));
   const args: string[] = [];
   const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
   let match: RegExpExecArray | null;
@@ -461,6 +469,14 @@ export function splitCommand(template: string, vars: Record<string, string>): st
 }
 
 export type Collected = { code: number; stdout: string; stderr: string };
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function clampTimeoutMs(timeoutSec: number): number {
+  if (!Number.isFinite(timeoutSec)) return timeoutSec > 0 ? MAX_TIMEOUT_MS : 1000;
+  if (timeoutSec <= 0) return 1000;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(1000, timeoutSec * 1000));
+}
 
 export function collect(spawn: ProcessSpawn, command: string, args: string[], options: ProcessSpawnOptions, timeoutSec: number): Promise<Collected> {
   return new Promise((resolve) => {
@@ -485,7 +501,7 @@ export function collect(spawn: ProcessSpawn, command: string, args: string[], op
       stderr += '\nsolosteward: harness timed out';
       try { child.kill('SIGKILL'); } catch { /* already gone */ }
       finish(124);
-    }, Math.max(1, timeoutSec) * 1000);
+    }, clampTimeoutMs(timeoutSec));
     child.stdout?.on('data', (chunk) => { stdout += chunk.toString(); });
     child.stderr?.on('data', (chunk) => { stderr += chunk.toString(); });
     child.on('error', (err) => {
@@ -814,10 +830,10 @@ function grokAdapter(input: { role: RoleConfig; spawn: ProcessSpawn; sensitivePa
         const used = typeof parsed.usedPercent === 'number'
           ? parsed.usedPercent
           : parsed.plan?.weeklyLimit?.percent;
-        if (typeof used !== 'number') return null;
+        if (typeof used !== 'number' || !Number.isFinite(used)) return null;
         return {
           fiveHourRemaining: null,
-          weeklyRemaining: Math.max(0, 100 - used),
+          weeklyRemaining: Math.min(100, Math.max(0, 100 - used)),
           fiveHourReset: null,
           weeklyReset: typeof parsed.plan?.weeklyLimit?.reset === 'string' ? parsed.plan.weeklyLimit.reset : null,
         };
