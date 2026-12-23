@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import { createForgeClient } from '../../runtime/forge-github.ts';
-import { countStartsLastHour, maybeWriteHeartbeat } from '../../runtime/heartbeat.ts';
+import { countStartsLastHour, formatHeartbeatBody, maybeWriteHeartbeat } from '../../runtime/heartbeat.ts';
 import { CONFIG_REFUSAL, doctor, runLoop } from '../../runtime/pipeline.ts';
 import { writeActiveSha } from '../../runtime/upgrade.ts';
 
@@ -477,4 +477,232 @@ test('maybeWriteHeartbeat handles non-object heartbeat.json, future timestamp in
   const lines = invalidStderr.text().trim().split('\n');
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^solosteward: heartbeat edit failed: /);
+});
+
+test('maybeWriteHeartbeat skips invalid issue numbers and blank workspace', async (t) => {
+  const layout = makeLayout(t);
+  const t0 = new Date('2026-12-08T07:00:00.000Z');
+  const cycle = {
+    at: t0,
+    eligibleCount: 1,
+    claimedIssue: 1,
+    usage: { percent: 10 },
+    paused: false,
+  };
+
+  for (const issue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '42', null, undefined]) {
+    const forge = makeForge();
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: baseSettings({ heartbeat: { issue } }),
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      cycle,
+    );
+    assert.equal(forge.updates.length, 0, `expected skip for issue=${String(issue)}`);
+    assert.equal(stderr.text(), '');
+  }
+
+  for (const workspace of ['', '   ', '\t\n', null, undefined]) {
+    const forge = makeForge();
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace,
+        entryPath: layout.entryPath,
+        settings: baseSettings({ heartbeat: { issue: 42 } }),
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      cycle,
+    );
+    assert.equal(forge.updates.length, 0, `expected skip for workspace=${JSON.stringify(workspace)}`);
+    assert.equal(stderr.text(), '');
+  }
+});
+
+test('maybeWriteHeartbeat handles non-Date cycle.at without throwing', async (t) => {
+  const layout = makeLayout(t);
+  for (const at of ['2026-12-08T07:00:00.000Z', 12345, null, undefined, {}]) {
+    const forge = makeForge();
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: baseSettings({ heartbeat: { issue: 31 } }),
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      {
+        at,
+        eligibleCount: 0,
+        claimedIssue: null,
+        usage: { percent: 10 },
+        paused: false,
+      },
+    );
+    assert.equal(forge.updates.length, 0);
+    assert.equal(stderr.text(), 'solosteward: heartbeat edit failed: invalid cycle timestamp\n');
+  }
+});
+
+test('maybeWriteHeartbeat falls back to none pin when active sha lookup throws and defaults usagePausePercent to 90', async (t) => {
+  const layout = makeLayout(t);
+  const t0 = new Date('2026-12-08T08:00:00.000Z');
+  const forge = makeForge();
+  const stderr = captureStream();
+  const settings = baseSettings({ heartbeat: { issue: 32 } });
+  delete settings.limits;
+
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: 123,
+      settings,
+      forge,
+      heartbeatFirstCycle: true,
+      stderr: stderr.stream,
+    },
+    {
+      at: t0,
+      eligibleCount: 0,
+      claimedIssue: null,
+      usage: { percent: 95 },
+      paused: true,
+    },
+  );
+  assert.equal(stderr.text(), '');
+  assert.equal(forge.updates.length, 1);
+  assert.equal(
+    forge.updates[0].body,
+    [
+      'pin: none',
+      'last_poll: 2026-12-08T08:00:00.000Z',
+      'eligible: 0',
+      'claim: idle',
+      'usage: paused (95% >= 90%)',
+      'starts_last_hour: 0',
+    ].join('\n'),
+  );
+});
+
+test('maybeWriteHeartbeat redacts secrets from stderr failure lines via oneLine', async (t) => {
+  const layout = makeLayout(t);
+  const secretToken = 'ghp' + '_AbCdEfGhIjKlMnOpQrStUvWxYz123456';
+  const bearerToken = 'Bear' + 'er my-super-secret-value';
+  const forge = makeForge({
+    failWith: new Error(`auth failed\n${secretToken}\n${bearerToken}`),
+  });
+  const stderr = captureStream();
+
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: baseSettings({ heartbeat: { issue: 33 } }),
+      forge,
+      heartbeatFirstCycle: true,
+      stderr: stderr.stream,
+    },
+    {
+      at: new Date('2026-12-08T09:00:00.000Z'),
+      eligibleCount: 0,
+      claimedIssue: null,
+      usage: { percent: 10 },
+      paused: false,
+    },
+  );
+
+  const output = stderr.text();
+  assert.equal(output.trim().split('\n').length, 1);
+  assert.ok(!output.includes(secretToken), 'secret token must be redacted');
+  assert.ok(!output.includes('my-super-secret-value'), 'auth header value must be redacted');
+  assert.match(output, /^solosteward: heartbeat edit failed: auth failed \[redacted\] \[redacted\]\n$/);
+});
+
+test('formatHeartbeatBody sanitizes pin, handles invalid Date, validates claimedIssue, and clamps counts', () => {
+  assert.equal(
+    formatHeartbeatBody({
+      pin: 'abc123\r\nclaim: 999\x00\x1b',
+      at: new Date('invalid'),
+      eligibleCount: -5,
+      claimedIssue: 0,
+      usage: { percent: 12 },
+      paused: false,
+      usagePausePercent: 90,
+      startsLastHour: Number.NaN,
+    }),
+    [
+      'pin: abc123 claim: 999',
+      'last_poll: invalid',
+      'eligible: 0',
+      'claim: idle',
+      'usage: 12%',
+      'starts_last_hour: 0',
+    ].join('\n'),
+  );
+
+  assert.equal(
+    formatHeartbeatBody({
+      pin: '   \r\n\t  ',
+      at: '2026-12-08T00:00:00.000Z',
+      eligibleCount: Number.POSITIVE_INFINITY,
+      claimedIssue: -3,
+      usage: { percent: 12 },
+      paused: false,
+      usagePausePercent: 90,
+      startsLastHour: 2.9,
+    }),
+    [
+      'pin: none',
+      'last_poll: invalid',
+      'eligible: 0',
+      'claim: idle',
+      'usage: 12%',
+      'starts_last_hour: 2',
+    ].join('\n'),
+  );
+
+  assert.equal(
+    formatHeartbeatBody({
+      pin: null,
+      at: new Date('2026-12-08T10:00:00.000Z'),
+      eligibleCount: 3.7,
+      claimedIssue: 1.5,
+      usage: { percent: 12 },
+      paused: false,
+      usagePausePercent: 90,
+      startsLastHour: -1,
+    }),
+    [
+      'pin: none',
+      'last_poll: 2026-12-08T10:00:00.000Z',
+      'eligible: 3',
+      'claim: idle',
+      'usage: 12%',
+      'starts_last_hour: 0',
+    ].join('\n'),
+  );
+
+  for (const claimedIssue of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    const body = formatHeartbeatBody({
+      pin: 'deadbeef',
+      at: new Date('2026-12-08T10:00:00.000Z'),
+      eligibleCount: 1,
+      claimedIssue,
+      usage: { percent: 12 },
+      paused: false,
+      usagePausePercent: 90,
+      startsLastHour: 1,
+    });
+    assert.match(body, /^claim: idle$/m);
+  }
 });
