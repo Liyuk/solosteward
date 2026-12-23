@@ -783,3 +783,144 @@ test('resetToDefaultHead rejects default and non-lane branches via assertLanePus
   assert.equal(logs.some((args) => args.includes('checkout') && args.includes('-B')), false);
 });
 
+test('listCheckRuns compares started_at numerically for fractional seconds, timezone offsets, and unparseable values', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && args[1].includes('/check-runs')) {
+  writeFileSync(1, JSON.stringify({ check_runs: [
+    // Fractional seconds: .500Z is newer than Z even though '.' < 'Z' lexicographically
+    { name: 'frac', status: 'completed', conclusion: 'failure', id: 20, started_at: '2026-01-01T00:00:00Z' },
+    { name: 'frac', status: 'completed', conclusion: 'success', id: 10, started_at: '2026-01-01T00:00:00.500Z' },
+    // Timezone offset: 01:00:00+02:00 == 23:00:00Z (older than 00:00:00Z)
+    { name: 'tz', status: 'completed', conclusion: 'failure', id: 100, started_at: '2026-01-01T01:00:00+02:00' },
+    { name: 'tz', status: 'completed', conclusion: 'success', id: 50, started_at: '2026-01-01T00:00:00Z' },
+    // Unparseable timestamp falls back to higher id
+    { name: 'bad', status: 'completed', conclusion: 'failure', id: 1, started_at: 'not-a-date' },
+    { name: 'bad', status: 'completed', conclusion: 'success', id: 2, started_at: '2026-01-01T00:00:00Z' },
+  ] }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  const checks = await forge.listCheckRuns('headsha');
+  assert.equal(checks.find((c) => c.name === 'frac').runId, '10');
+  assert.equal(checks.find((c) => c.name === 'tz').runId, '50');
+  assert.equal(checks.find((c) => c.name === 'bad').runId, '2');
+});
+
+test('prepareRevertBranch rejects non-40-hex mergeSha with TypeError', async (t) => {
+  const { workspace, parentEnv, ghPath, gitLog } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  for (const bad of ['', 'abc1234', 'not-a-sha', 'g'.repeat(40), 'a'.repeat(39), 'a'.repeat(41)]) {
+    await assert.rejects(() => forge.prepareRevertBranch(bad), TypeError);
+  }
+  assert.equal(existsSync(gitLog), false);
+});
+
+test('prepareRevertBranch cleans stale prepDir before adding worktree', async (t) => {
+  const { workspace, bare, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  writeFileSync(join(workspace, 'f.txt'), 'v1\n');
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'add', 'f.txt'], workspace);
+  git(['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-C', workspace, 'commit', '-q', '-m', 'add f'], workspace);
+  git(['push', 'origin', 'main'], workspace);
+  const mergeSha = execFileSync(GIT, ['-C', workspace, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const branch = `ss/revert-${mergeSha.slice(0, 7)}`;
+  const prepDir = join(workspace, '.roundtable', 'state', 'revert-prep', branch.replace(/\//g, '_'));
+  mkdirSync(prepDir, { recursive: true });
+  writeFileSync(join(prepDir, 'stale.txt'), 'leftover\n');
+
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  const out = await forge.prepareRevertBranch(mergeSha);
+  assert.equal(out.branch, branch);
+  assert.match(out.headSha, /^[0-9a-f]{40}$/);
+  assert.equal(existsSync(prepDir), false);
+  const remoteHead = execFileSync(GIT, ['-C', bare, 'rev-parse', `refs/heads/${branch}`], { encoding: 'utf8' }).trim();
+  assert.equal(remoteHead, out.headSha);
+});
+
+test('fileExistsOnDefaultBranch returns false without calling gh for empty or slash-only paths', async (t) => {
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody: baseFakeGh() });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  for (const p of ['', '/', '///']) {
+    assert.equal(await forge.fileExistsOnDefaultBranch(p), false);
+  }
+  assert.equal(existsSync(ghLog), false);
+});
+
+test('defaultBranchHead encodes defaultBranch segments while preserving slashes', async (t) => {
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'release/v1 alpha#2' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && args[1].includes('/git/ref/heads/')) {
+  writeFileSync(1, JSON.stringify({ object: { sha: '${sha}' } }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.equal(await forge.defaultBranchHead(), sha);
+  const apiCall = readLog(ghLog).find((row) => row[0] === 'api');
+  assert.equal(apiCall[1], 'repos/o/r/git/ref/heads/release/v1%20alpha%232');
+});
+
+test('issue and PR number parsing requires positive safe integers', async (t) => {
+  const unsafe = '99999999999999999999';
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'create') {
+  const head = args[args.indexOf('--head') + 1];
+  if (head === 'zero') { writeFileSync(1, 'https://github.com/o/r/pull/0\\n'); process.exit(0); }
+  if (head === 'unsafe') { writeFileSync(1, 'https://github.com/o/r/pull/${unsafe}\\n'); process.exit(0); }
+  if (head === 'exists-unsafe') {
+    process.stderr.write('a pull request already exists: https://github.com/o/r/pull/${unsafe}\\n');
+    process.exit(1);
+  }
+}
+if (args[0] === 'pr' && args[1] === 'list') {
+  writeFileSync(1, JSON.stringify([{ number: 77, headRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }]));
+  process.exit(0);
+}
+if (args[0] === 'issue' && args[1] === 'create') {
+  const title = args[args.indexOf('--title') + 1];
+  if (title === 'zero') { writeFileSync(1, 'https://github.com/o/r/issues/0\\n'); process.exit(0); }
+  if (title === 'unsafe') { writeFileSync(1, 'https://github.com/o/r/issues/${unsafe}\\n'); process.exit(0); }
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+
+  await assert.rejects(() => forge.createPullRequest({ branch: 'zero', title: 't', body: 'b' }), /did not return a number/);
+  await assert.rejects(() => forge.createPullRequest({ branch: 'unsafe', title: 't', body: 'b' }), /did not return a number/);
+  // exists-unsafe ignores the unsafe PR number in stderr and falls back to findPullRequestForBranch
+  const adopted = await forge.createPullRequest({ branch: 'exists-unsafe', title: 't', body: 'b' });
+  assert.deepEqual(adopted, { number: 77 });
+
+  await assert.rejects(() => forge.createIssue({ title: 'zero', body: 'b', labels: [] }), /did not return a number/);
+  await assert.rejects(() => forge.createIssue({ title: 'unsafe', body: 'b', labels: [] }), /did not return a number/);
+});
+
