@@ -272,7 +272,9 @@ async function resolveDefaultBranch(repoRoot: string, spawnFn: ProcessSpawn, exp
   if (explicit) return explicit;
   const sym = await runGit(repoRoot, ['symbolic-ref', 'refs/remotes/origin/HEAD'], spawnFn);
   if (sym.code === 0) {
-    const name = sym.stdout.trim().split('/').pop();
+    const ref = sym.stdout.trim();
+    const prefix = 'refs/remotes/origin/';
+    const name = ref.startsWith(prefix) ? ref.slice(prefix.length) : ref.split('/').pop();
     if (name) return name;
   }
   return 'main';
@@ -442,16 +444,27 @@ export async function runUpgradeOneShot(deps: UpgradeRunDeps): Promise<'upgraded
   let outcome: 'upgraded' | 'failed' = 'failed';
 
   await runJournalStep(inbox, { id: journalId, kind: 'upgrade', body: { sha: head } }, async () => {
+    let swapped = false;
+    let priorCurrentSha: string | null = null;
     try {
       await deps.hooks.installCandidate(head, destDir);
       await deps.hooks.runDoctor(candidateEntry, deps.workspace);
       await deps.hooks.runSmoke(candidateEntry);
+      priorCurrentSha = await currentSymlinkSha(deps.releasesRoot);
       await swapCurrentSymlink(deps.releasesRoot, head);
-      await writePreviousSha(deps.releasesRoot, deps.pinnedSha);
+      swapped = true;
+      if (isSafeReleaseSha(deps.pinnedSha) && deps.pinnedSha !== head) {
+        await writePreviousSha(deps.releasesRoot, deps.pinnedSha);
+      }
       await writeActiveSha(deps.releasesRoot, head);
       await pruneOldReleasesBestEffort(deps.releasesRoot);
       outcome = 'upgraded';
     } catch (err) {
+      if (swapped && priorCurrentSha && isSafeReleaseSha(priorCurrentSha)) {
+        try {
+          await swapCurrentSymlink(deps.releasesRoot, priorCurrentSha);
+        } catch { /* best-effort rollback of current symlink */ }
+      }
       if (await installDirExists(destDir)) {
         await deps.hooks.removeCandidate(destDir);
       }
@@ -522,7 +535,7 @@ export async function recordSupervisedStart(workspace: string, now = Date.now())
       .map((line) => Number(line))
       .filter((n) => Number.isFinite(n));
   } catch { /* first start */ }
-  const kept = prior.filter((at) => now - at < START_LIMIT_HOUR_MS);
+  const kept = prior.filter((at) => at <= now && now - at < START_LIMIT_HOUR_MS);
   kept.push(now);
   await writeFileAtomic(path, kept.map((at) => `${at}\n`).join(''));
   return kept.length;
