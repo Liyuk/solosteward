@@ -7,6 +7,7 @@ import {
   type RunContext,
   type WeeklyUsageSnapshot,
 } from './pipeline.ts';
+import { oneLine } from './redact.ts';
 import {
   readActiveSha,
   releasesRootForEntry,
@@ -81,6 +82,12 @@ async function writeHeartbeatTimestamp(workspace: string, at: Date): Promise<voi
   }
 }
 
+function normalizeNonNegativeInt(value: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+}
+
 export function formatHeartbeatBody(input: {
   pin: string;
   at: Date;
@@ -91,15 +98,27 @@ export function formatHeartbeatBody(input: {
   usagePausePercent: number;
   startsLastHour: number;
 }): string {
-  const claim = input.claimedIssue == null ? 'idle' : String(input.claimedIssue);
+  const pin = typeof input.pin === 'string'
+    ? input.pin.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim() || 'none'
+    : 'none';
+  const lastPoll = input.at instanceof Date && Number.isFinite(input.at.getTime())
+    ? input.at.toISOString()
+    : 'invalid';
+  const eligible = normalizeNonNegativeInt(input.eligibleCount);
+  const startsLastHour = normalizeNonNegativeInt(input.startsLastHour);
+  const claim = typeof input.claimedIssue === 'number'
+    && Number.isSafeInteger(input.claimedIssue)
+    && input.claimedIssue > 0
+    ? String(input.claimedIssue)
+    : 'idle';
   const usage = weeklyUsagePauseReason(input.usage.percent, input.usagePausePercent, input.paused);
   return [
-    `pin: ${input.pin}`,
-    `last_poll: ${input.at.toISOString()}`,
-    `eligible: ${input.eligibleCount}`,
+    `pin: ${pin}`,
+    `last_poll: ${lastPoll}`,
+    `eligible: ${eligible}`,
     `claim: ${claim}`,
     `usage: ${usage}`,
-    `starts_last_hour: ${input.startsLastHour}`,
+    `starts_last_hour: ${startsLastHour}`,
   ].join('\n');
 }
 
@@ -108,11 +127,18 @@ export async function maybeWriteHeartbeat(
   cycle: HeartbeatCycleInput,
 ): Promise<void> {
   const issueNumber = ctx.settings.heartbeat?.issue;
-  if (issueNumber == null || !ctx.workspace || !ctx.forge?.updateIssueBody) return;
+  if (
+    typeof issueNumber !== 'number'
+    || !Number.isSafeInteger(issueNumber)
+    || issueNumber <= 0
+    || typeof ctx.workspace !== 'string'
+    || ctx.workspace.trim().length === 0
+    || !ctx.forge?.updateIssueBody
+  ) return;
 
   const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(ctx.workspace);
 
-  const nowMs = cycle.at.getTime();
+  const nowMs = cycle?.at instanceof Date ? cycle.at.getTime() : Number.NaN;
   if (!Number.isFinite(nowMs)) {
     (ctx.stderr ?? process.stderr).write('solosteward: heartbeat edit failed: invalid cycle timestamp\n');
     return;
@@ -122,7 +148,14 @@ export async function maybeWriteHeartbeat(
     if (lastMs !== null && lastMs <= nowMs && nowMs - lastMs < HEARTBEAT_THROTTLE_MS) return;
   }
 
-  const pin = (ctx.entryPath ? await readActiveSha(releasesRootForEntry(ctx.entryPath)) : null) ?? 'none';
+  let pin = 'none';
+  if (ctx.entryPath) {
+    try {
+      pin = (await readActiveSha(releasesRootForEntry(ctx.entryPath))) ?? 'none';
+    } catch {
+      pin = 'none';
+    }
+  }
   const startsLastHour = await countStartsLastHour(ctx.workspace, nowMs);
   const body = formatHeartbeatBody({
     pin,
@@ -131,7 +164,7 @@ export async function maybeWriteHeartbeat(
     claimedIssue: cycle.claimedIssue,
     usage: cycle.usage,
     paused: cycle.paused,
-    usagePausePercent: ctx.settings.limits.usagePausePercent,
+    usagePausePercent: ctx.settings.limits?.usagePausePercent ?? 90,
     startsLastHour,
   });
 
@@ -140,7 +173,7 @@ export async function maybeWriteHeartbeat(
     seenWorkspaces.add(ctx.workspace);
     await writeHeartbeatTimestamp(ctx.workspace, cycle.at);
   } catch (err) {
-    const msg = String(err instanceof Error ? err.message : err).replace(/\r?\n+/g, ' ').trim();
+    const msg = oneLine(String(err instanceof Error ? err.message : err));
     (ctx.stderr ?? process.stderr).write(`solosteward: heartbeat edit failed: ${msg}\n`);
   }
 }
