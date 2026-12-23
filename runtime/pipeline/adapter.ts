@@ -54,18 +54,22 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === 'string');
 }
 
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 function isRoleUsage(value: unknown): value is NonNullable<RoleResult['usage']> {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const u = value as Record<string, unknown>;
-  return typeof u.input === 'number' && typeof u.output === 'number' && typeof u.parseOk === 'boolean';
+  return isNonNegativeFiniteNumber(u.input) && isNonNegativeFiniteNumber(u.output) && typeof u.parseOk === 'boolean';
 }
 
 export function validateRoleResult(value: unknown): value is RoleResult {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const r = value as Record<string, unknown>;
   if (!isString(r.runId)) return false;
-  if (!['ok', 'timeout', 'error', 'budget'].includes(String(r.status))) return false;
-  if (r.verdict !== null && !['pass', 'reject', 'block'].includes(String(r.verdict))) return false;
+  if (!isString(r.status) || !['ok', 'timeout', 'error', 'budget'].includes(r.status)) return false;
+  if (r.verdict !== null && (!isString(r.verdict) || !['pass', 'reject', 'block'].includes(r.verdict))) return false;
   if (r.head !== null && !isString(r.head)) return false;
   if (!isStringArray(r.artifacts) || !isStringArray(r.evidence)) return false;
   if (r.usage !== null && !isRoleUsage(r.usage)) return false;
@@ -73,6 +77,7 @@ export function validateRoleResult(value: unknown): value is RoleResult {
 }
 
 function resolveRoleRow(settings: Settings, role: RoleName): RoleRow {
+  if (!Object.hasOwn(settings.roles, role)) throw new Error(`unknown role: ${role}`);
   const row = settings.roles[role];
   if (!row) throw new Error(`unknown role: ${role}`);
   return row;
@@ -108,13 +113,17 @@ function redactSecrets(text: string): string {
     .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, '[redacted]')
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[redacted]')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[redacted]')
-    .replace(/\bBearer\s+\S+/gi, '[redacted]')
-    .replace(/\b(?:token|secret|password|api[_-]?key)\s*[:=]\s*["']?\S+/gi, '[redacted]');
+    .replace(/\bBearer[ \t]+\S+/gi, '[redacted]')
+    .replace(/\b(?:token|secret|password|api[_-]?key)[ \t]*[:=][ \t]*["']?\S+/gi, '[redacted]');
 }
 
 export function clipRedacted(text: string, max = EXCERPT_LIMIT): string {
+  if (Number.isNaN(max) || max <= 0) return '';
   const clean = redactSecrets(text).trim();
-  return clean.length <= max ? clean : clean.slice(-max);
+  if (max === Infinity) return clean;
+  const limit = Math.floor(max);
+  if (limit <= 0) return '';
+  return clean.length <= limit ? clean : clean.slice(-limit);
 }
 
 function failureExcerpt(input: {
@@ -209,11 +218,11 @@ function applyEnvelopeUsage(role: Record<string, unknown>, usage: unknown): void
   const input = reported?.input;
   const output = reported?.output;
   const missingOrZero = reported == null
-    || typeof input !== 'number' || typeof output !== 'number'
+    || !isNonNegativeFiniteNumber(input) || !isNonNegativeFiniteNumber(output)
     || (input === 0 && output === 0);
   if (!missingOrZero) return;
   const record = asRecord(usage);
-  if (!record || typeof record.input_tokens !== 'number' || typeof record.output_tokens !== 'number') return;
+  if (!record || !isNonNegativeFiniteNumber(record.input_tokens) || !isNonNegativeFiniteNumber(record.output_tokens)) return;
   role.usage = { input: record.input_tokens, output: record.output_tokens, parseOk: true };
 }
 
