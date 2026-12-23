@@ -209,17 +209,45 @@ test('renderSystemdUnit substitutes <workspace> and <entry> in a single pass wit
   ), /unresolved systemd unit placeholder/);
 });
 
+test('renderSystemdUnit escapes % specifiers and quotes ExecStart args with spaces, quotes, and backslashes', () => {
+  const template = 'WorkingDirectory=<workspace>\nExecStart=<entry> run --workspace <workspace>\n';
+  const rendered = renderSystemdUnit(
+    {
+      workspace: `/tmp/my "ws"\\100%`,
+      entry: `/opt/my "pins"\\50%/bin/solosteward.ts`,
+    },
+    template,
+  );
+  assert.equal(
+    rendered,
+    [
+      `WorkingDirectory=/tmp/my "ws"\\100%%`,
+      `ExecStart="/opt/my \\"pins\\"\\\\50%%/bin/solosteward.ts" run --workspace "/tmp/my \\"ws\\"\\\\100%%"`,
+      '',
+    ].join('\n'),
+  );
+
+  const percentOnly = renderSystemdUnit(
+    { workspace: '/tmp/100%ws', entry: '/opt/50%pins/bin/solosteward.ts' },
+    template,
+  );
+  assert.equal(
+    percentOnly,
+    'WorkingDirectory=/tmp/100%%ws\nExecStart=/opt/50%%pins/bin/solosteward.ts run --workspace /tmp/100%%ws\n',
+  );
+});
+
 test('extractPlistProgramArguments decodes XML entities in a single pass and handles hex, quotes, astral, and out-of-range code points', () => {
   const plist = [
     '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>',
     '<key>ProgramArguments</key><array>',
     '<string>&#38;lt;not-double-decoded&#38;gt;</string>',
-    '<string>&#x26;lt;hex-amp&#x26;gt;</string>',
+    '<string>&#x26;lt;hex-amp&#X26;gt;</string>',
     '<string>&amp;lt;named-amp&amp;gt;</string>',
     '<string>&quot;quoted&quot; &amp; &apos;apos&apos;</string>',
-    '<string>&#65;&#x42;&#x63;</string>',
-    '<string>&#128512; &#x1F600;</string>',
-    '<string>&#x110000; &#999999999999999999999; &unknown;</string>',
+    '<string>&#65;&#x42;&#X43;&#x63;</string>',
+    '<string>&#128512; &#x1F600; &#X1F600;</string>',
+    '<string>&#x110000; &#X110000; &#999999999999999999999; &unknown;</string>',
     '</array></dict></plist>',
   ].join('\n');
 
@@ -228,10 +256,15 @@ test('extractPlistProgramArguments decodes XML entities in a single pass and han
     '&lt;hex-amp&gt;',
     '&lt;named-amp&gt;',
     '"quoted" & \'apos\'',
-    'ABc',
-    '😀 😀',
-    '&#x110000; &#999999999999999999999; &unknown;',
+    'ABCc',
+    '😀 😀 😀',
+    '&#x110000; &#X110000; &#999999999999999999999; &unknown;',
   ]);
+
+  assert.deepEqual(extractPlistProgramArguments(null), []);
+  assert.deepEqual(extractPlistProgramArguments(undefined), []);
+  assert.deepEqual(extractPlistProgramArguments(123), []);
+  assert.deepEqual(extractPlistProgramArguments({}), []);
 });
 
 test('collapseHomebrewNodePath collapses Cellar paths to opt or bin symlinks and preserves non-Cellar paths', () => {
@@ -299,6 +332,12 @@ test('findTccProtectedFolder and checkMacosTccWarnings detect TCC folders and Ce
   assert.equal(findTccProtectedFolder(join(home, 'Downloads', 'repo'), home), '~/Downloads');
   assert.equal(findTccProtectedFolder(join(home, 'Documents2', 'repo'), home), null);
   assert.equal(findTccProtectedFolder(join(home, 'src', 'repo'), home), null);
+  assert.equal(findTccProtectedFolder('', home), null);
+  assert.equal(findTccProtectedFolder('   ', home), null);
+  assert.equal(findTccProtectedFolder(join(home, 'Documents', 'repo'), ''), null);
+  assert.equal(findTccProtectedFolder(join(home, 'Documents', 'repo'), '   '), null);
+  assert.equal(findTccProtectedFolder(null, home), null);
+  assert.equal(findTccProtectedFolder(join(home, 'Documents', 'repo'), null), null);
 
   const launchAgents = join(home, 'Library', 'LaunchAgents');
   mkdirSync(launchAgents, { recursive: true });
