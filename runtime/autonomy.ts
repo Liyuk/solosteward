@@ -41,6 +41,9 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   !Array.isArray(value) &&
   (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((entry): entry is string => typeof entry === 'string');
+
 // Errors name only the key or the file path, never host values or file content.
 async function readHost(path: string): Promise<Record<string, unknown>> {
   let text: string;
@@ -74,6 +77,17 @@ export function mergeAutonomy(
 ): { autonomy: AutonomyConfig; ignored: string[] } {
   if (!isPlainObject(defaults)) throw new Error('Defaults autonomy config must be a plain object');
   if (!isPlainObject(host)) throw new Error('Host autonomy config must be a plain object');
+  for (const key of LIST_KEYS) {
+    if (!isStringArray(defaults[key])) {
+      throw new Error(`Defaults autonomy list must be an array of strings: ${key}`);
+    }
+  }
+  if (typeof defaults.notifyTtlDays !== 'number' || !Number.isFinite(defaults.notifyTtlDays) || defaults.notifyTtlDays < 0) {
+    throw new Error('Defaults autonomy value must be a finite number >= 0: notifyTtlDays');
+  }
+  if (typeof defaults.safetyApprover !== 'string' || defaults.safetyApprover.trim().length === 0) {
+    throw new Error('Defaults autonomy value must be a non-empty string: safetyApprover');
+  }
   const autonomy: AutonomyConfig = {
     ...defaults,
     kinds: [...defaults.kinds],
@@ -83,7 +97,7 @@ export function mergeAutonomy(
   const ignored = new Set<string>();
   for (const [key, value] of Object.entries(host)) {
     if ((LIST_KEYS as readonly string[]).includes(key)) {
-      if (!Array.isArray(value) || !value.every((entry): entry is string => typeof entry === 'string')) {
+      if (!isStringArray(value)) {
         throw new Error(`Host autonomy list must be an array of strings: ${key}`);
       }
       const defaultList = defaults[key] as string[];
@@ -155,16 +169,19 @@ const approve = (reasons: string[]): AutonomyTierResult => ({ tier: 'approve-fir
 
 /** Pure tier function: first matching rule wins. Safety files are derived from the live paths only. */
 export function autonomyTier(action: AutonomyAction, autonomy: AutonomyConfig): AutonomyTierResult {
-  const { kind, category, production, revert, revertOf, labels = [], risk, paths } = action;
-  if (!autonomy.kinds.includes(kind)) return approve(['kind-not-allowed']);
+  const { kind, category, production, revert, revertOf, labels, risk, paths } = action;
+  if (!Array.isArray(autonomy.kinds) || !autonomy.kinds.includes(kind)) return approve(['kind-not-allowed']);
   if (category && ASK_CATEGORIES.includes(category as AskCategory)) return approve([`closed-category:${category}`]);
   if (production) return approve([`production:${production}`]);
   if (revert === false) return approve(['irreversible']);
   const files = safetyFiles(paths);
   if (files.length > 0) return { ...approve(files.map((path) => `safety-file:${path}`)), approver: autonomy.safetyApprover };
-  if (labels.includes('rt:tier-approve')) return approve(['owner-override']);
+  if (labels !== undefined && !Array.isArray(labels)) return approve(['invalid-labels']);
+  if (Array.isArray(labels) && labels.includes('rt:tier-approve')) return approve(['owner-override']);
   if (risk === 'risk:high') return approve(['risk-high']);
-  const silent = autonomy.silentKinds.includes(kind) && risk === 'risk:low' && paths.length > 0 && !revertOf &&
+  const silent = Array.isArray(autonomy.silentKinds) && autonomy.silentKinds.includes(kind) &&
+    risk === 'risk:low' && paths.length > 0 && !revertOf &&
+    Array.isArray(autonomy.silentPaths) &&
     paths.every((path) => autonomy.silentPaths.some((glob) => globMatches(path, glob)));
   return { tier: silent ? 'auto-silent' : 'auto-notify', reasons: [] };
 }
