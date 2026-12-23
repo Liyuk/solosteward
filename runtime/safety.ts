@@ -27,6 +27,7 @@ export function safetyFiles(paths: unknown): string[] {
   for (const path of paths) {
     if (typeof path !== 'string') continue;
     const normalized = normalizeSafetyPath(path);
+    if (!normalized) continue;
     if (SAFETY_FILE.test(normalized)) {
       matched.add(normalized);
     }
@@ -277,8 +278,16 @@ function extractPorcelainPath(line: string): string {
   return trimmed;
 }
 
+function normalizeHead(head: unknown): string | null {
+  if (typeof head !== 'string') return null;
+  const trimmed = head.trim();
+  return trimmed || null;
+}
+
 export function detectWorktreeMutation(before: WorktreeSnapshot, after: WorktreeSnapshot): WorktreeMutation {
-  const headChanged = before.head !== after.head;
+  const beforeHead = normalizeHead(before.head);
+  const afterHead = normalizeHead(after.head);
+  const headChanged = beforeHead !== afterHead;
   const beforeLines = normalizeStatusLines(before.status);
   const afterLines = normalizeStatusLines(after.status);
   const beforeSet = new Set(beforeLines);
@@ -294,7 +303,7 @@ export function detectWorktreeMutation(before: WorktreeSnapshot, after: Worktree
   const mutated = headChanged || statusChanged;
   const parts: string[] = [];
   if (headChanged) {
-    parts.push(`HEAD changed (${before.head ?? 'null'} -> ${after.head ?? 'null'})`);
+    parts.push(`HEAD changed (${beforeHead ?? 'null'} -> ${afterHead ?? 'null'})`);
   }
   if (statusChanged) {
     const label = changedPaths.length ? changedPaths.slice(0, 5).join(', ') : `${afterLines.length} status entries`;
