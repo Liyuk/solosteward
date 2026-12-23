@@ -36,6 +36,35 @@ import {
 
 const ROLE_URL = new URL('../prompts/supervisor-session.md', import.meta.url);
 
+function safeNowMs(now: () => number): number {
+  const raw = now();
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const date = new Date(raw);
+    if (Number.isFinite(date.getTime())) {
+      return date.getTime();
+    }
+  }
+  return Date.now();
+}
+
+function safeIsoNow(now: () => number): string {
+  return new Date(safeNowMs(now)).toISOString();
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function serializeEventBody(body: unknown): string {
+  if (body === undefined) return '';
+  try {
+    const json = JSON.stringify(body);
+    return json === undefined ? '' : oneLine(json, 400);
+  } catch {
+    return oneLine(String(body), 400);
+  }
+}
+
 export async function loadSupervisorRolePrompt(): Promise<string> {
   const template = await readFile(ROLE_URL, 'utf8');
   const directives = Object.values(DIRECTIVES)
@@ -73,15 +102,17 @@ export function buildSupervisorPrompt(input: {
   mode: 'wake' | 'owner';
 }): string {
   const events = input.events.length
-    ? input.events.map((event) => `${event.id} ${event.kind} ${oneLine(JSON.stringify(event.body), 400)}`).join('\n')
+    ? input.events.map((event) => `${event.id} ${event.kind} ${serializeEventBody(event.body)}`.trimEnd()).join('\n')
     : '(none)';
   const noticeEntries = input.pending.filter((entry) => entry.kind !== 'message');
   const messageEntries = input.pending.filter((entry) => entry.kind === 'message');
   const pending = noticeEntries.length
     ? noticeEntries.map((entry) => {
       const ask = entry.ask ? ` question=${oneLine(entry.ask.question, 200)} default=${entry.ask.defaultOption}` : '';
-      const source = entry.channel || entry.sender
-        ? ` [${[entry.channel, entry.sender].filter(Boolean).join(':')}]`
+      const channel = entry.channel?.trim();
+      const sender = entry.sender?.trim();
+      const source = channel || sender
+        ? ` [${[channel, sender].filter(Boolean).join(':')}]`
         : '';
       const nextCheck = entry.kind === 'ask'
         ? (entry.ask ? `await owner reply (default: ${entry.ask.defaultOption}) or escalate` : 'await owner reply or escalate')
@@ -89,12 +120,14 @@ export function buildSupervisorPrompt(input: {
           ? 'self-unblock if recoverable from logs/CI, else escalate to owner'
           : '';
       const nextSuffix = nextCheck ? ` | next: ${nextCheck}` : '';
-      return `${entry.id} ${entry.kind}${source} #${entry.issue} ${entry.reason ?? entry.title ?? ''}${ask}${nextSuffix}`;
+      return `${entry.id} ${entry.kind}${source} #${entry.issue} ${oneLine(entry.reason ?? entry.title ?? '')}${ask}${nextSuffix}`;
     }).join('\n')
     : '(none)';
   const inboundMessages = messageEntries.map((entry) => {
-    const source = `[${[entry.channel?.trim() || 'default', entry.sender].filter(Boolean).join(':')}]`;
-    const issueRef = entry.issue > 0 ? ` (#${entry.issue})` : '';
+    const channel = entry.channel?.trim() || 'default';
+    const sender = entry.sender?.trim();
+    const source = `[${[channel, sender].filter(Boolean).join(':')}]`;
+    const issueRef = isPositiveSafeInt(entry.issue) ? ` (#${entry.issue})` : '';
     const body = (entry.reason ?? entry.title ?? '').trim();
     return `${entry.id} ${source}${issueRef} ${body}`.trim();
   });
@@ -114,7 +147,7 @@ export function buildSupervisorPrompt(input: {
       if (lane.title) parts.push(oneLine(lane.title, 80));
       const meta: string[] = [];
       if (lane.stage) meta.push(`stage=${lane.stage}`);
-      if (lane.pr != null) meta.push(`pr=#${lane.pr}`);
+      if (isPositiveSafeInt(lane.pr)) meta.push(`pr=#${lane.pr}`);
       if (lane.ciPhase) meta.push(`ci=${lane.ciPhase}`);
       if (lane.stalled) meta.push('stalled=true');
       const metaSuffix = meta.length ? ` | ${meta.join(' ')}` : '';
@@ -249,7 +282,8 @@ export async function deliverSupervisorWake(input: {
   const supervisor = rawSupervisor === undefined ? undefined : assertSafeSupervisorName(rawSupervisor);
   const scopedDeps: ControlDeps = supervisor !== undefined ? { ...deps, supervisor } : deps;
   const binding = await loadSupervisorBinding(input.home, scopedDeps);
-  const now = deps.now ?? Date.now;
+  const rawNow = deps.now ?? Date.now;
+  const now = () => safeNowMs(rawNow);
   const runner = createSupervisorSessionRunner({
     home: input.home,
     supervisor,
@@ -298,9 +332,9 @@ export async function deliverSupervisorWake(input: {
     deps: scopedDeps,
     now,
   });
-  const finished = await finishTurn(input.home, turn, scopedDeps, 'wake');
+  const finished = await finishTurn(input.home, turn, { ...scopedDeps, now }, 'wake');
   if (inboundMessages.length) {
-    const resolvedAt = new Date(now()).toISOString();
+    const resolvedAt = safeIsoNow(now);
     const ackInbox = openSupervisorInbox(input.home, { now, supervisor });
     for (const msg of inboundMessages) {
       ackInbox.reply(msg.id, {
@@ -332,7 +366,9 @@ export async function deliverSupervisorWake(input: {
     }
   }
   if (!finished.actions.length) {
-    await deps.onNote?.('supervisor session returned no directive; holding');
+    await Promise.resolve()
+      .then(() => deps.onNote?.('supervisor session returned no directive; holding'))
+      .catch(() => undefined);
   }
   return finished.wake;
 }
@@ -348,7 +384,7 @@ async function recordSupervisorFallbackSwitch(input: {
   now: () => number;
   onNote?: (line: string) => void | Promise<void>;
 }): Promise<void> {
-  const at = new Date(input.now()).toISOString();
+  const at = safeIsoNow(input.now);
   const note = `supervisor fallback switch: ${input.fromHarness}/${input.fromModel} -> ${input.toHarness}/${input.toModel} (${oneLine(input.reason, 120)})`;
   await Promise.resolve(input.onNote?.(note)).catch(() => undefined);
   try {
@@ -481,7 +517,7 @@ export function formatChatResult(result: ChatResult): string {
   if (result.pending.length) {
     lines.push('pending');
     for (const entry of result.pending) {
-      lines.push(`  ${entry.kind} #${entry.issue} ${entry.reason ?? entry.title ?? ''}`.trimEnd());
+      lines.push(`  ${entry.kind} #${entry.issue} ${oneLine(entry.reason ?? entry.title ?? '')}`.trimEnd());
     }
   }
   if (result.text) {
@@ -496,8 +532,8 @@ export function formatChatResult(result: ChatResult): string {
     );
     if (skipIdx !== -1) {
       const [skip] = remainingSkips.splice(skipIdx, 1);
-      const issueLabel = skip.issue !== undefined ? ` #${skip.issue}` : '';
-      lines.push(`skipped ${skip.type}${issueLabel}: ${skip.reason}`);
+      const issueLabel = isPositiveSafeInt(skip.issue) ? ` #${skip.issue}` : '';
+      lines.push(`skipped ${skip.type}${issueLabel}: ${oneLine(skip.reason ?? '')}`);
     } else if (action.type === 'unblock' || action.type === 'block') {
       lines.push(`applied ${action.type} #${action.issue} by ${action.by}`);
     } else if (action.type === 'create') lines.push(`applied create ${action.title}`);
