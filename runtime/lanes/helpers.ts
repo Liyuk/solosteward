@@ -39,7 +39,10 @@ export function blockedNote(reason: string): string {
 }
 
 export function displayStage(lane: LaneState): string {
-  if (lane.stage === 'fix') return `fix ${Math.max(1, lane.fixRound)}`;
+  if (lane.stage === 'fix') {
+    const round = Number.isFinite(lane.fixRound) ? Math.max(1, Math.trunc(lane.fixRound)) : 1;
+    return `fix ${round}`;
+  }
   return lane.stage;
 }
 
@@ -70,9 +73,12 @@ export function listedPaths(body: string): string[] {
 }
 
 export function isPullMergeable(pr: PullCard): boolean {
-  if (pr.mergeable != null && (pr.mergeable === false || pr.mergeable === 'CONFLICTING')) return false;
+  if (pr.mergeable != null) {
+    if (pr.mergeable === false) return false;
+    if (typeof pr.mergeable === 'string' && pr.mergeable.trim().toUpperCase() === 'CONFLICTING') return false;
+  }
   if (pr.mergeStateStatus != null) {
-    const status = pr.mergeStateStatus.toUpperCase();
+    const status = pr.mergeStateStatus.trim().toUpperCase();
     if (status === 'DIRTY' || status === 'DRAFT' || status === 'UNSTABLE') return false;
   }
   return true;
@@ -177,7 +183,9 @@ export async function recordLaneFallbackSwitch(
   const note = `lane ${lane.id} ${stage} fallback switch: ${sw.fromHarness}/${sw.fromModel} -> ${sw.toHarness}/${sw.toModel} (${oneLine(sw.reason, 120)})`;
   rt.log(note);
   if (!rt.deps.home || !rt.deps.slug) return;
-  const at = new Date(rt.nowMs()).toISOString();
+  const rawNow = rt.nowMs();
+  const safeNow = Number.isFinite(rawNow) && Math.abs(rawNow) <= 8.64e15 ? rawNow : Date.now();
+  const at = new Date(safeNow).toISOString();
   try {
     await appendProjectLog(rt.deps.home, rt.deps.slug, note);
   } catch {
@@ -336,9 +344,11 @@ export async function maybePruneStaleWorktrees(
   intervalMs: number = DEFAULT_WORKTREE_PRUNE_INTERVAL_MS,
 ): Promise<number> {
   if (!git.pruneWorktrees) return 0;
-  const now = nowMs();
+  const rawNow = nowMs();
+  const now = Number.isFinite(rawNow) ? rawNow : Date.now();
+  const safeInterval = Number.isFinite(intervalMs) && intervalMs >= 0 ? intervalMs : DEFAULT_WORKTREE_PRUNE_INTERVAL_MS;
   const prev = lastWorktreePruneAt.get(git);
-  if (prev != null && now - prev < intervalMs) return 0;
+  if (prev != null && now >= prev && now - prev < safeInterval) return 0;
   lastWorktreePruneAt.set(git, now);
   const activeIssues = new Set(
     lanes.map((lane) => lane.issue).filter((issue): issue is number => issue != null),
