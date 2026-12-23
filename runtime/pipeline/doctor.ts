@@ -99,6 +99,8 @@ export async function doctor(deps: DoctorDeps): Promise<void> {
       }
     } else if (row.mode === 'native') {
       if (!deps.native) refuse('missing native runner for native role');
+    } else {
+      refuse(`unknown mode for role ${role}: ${String((row as { mode?: unknown }).mode)}`);
     }
   }
 

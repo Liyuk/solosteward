@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONFIG_REFUSAL, ConfigRefusal, doctor, loadSettings, normalizeSettings, runLoop } from '../../runtime/pipeline.ts';
+import { executableOnPath } from '../../runtime/pipeline/env.ts';
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -289,6 +290,42 @@ test('doctor refuses non-finite, non-number, and out-of-range numeric limits', a
   const { code, polled } = await runWith(layout, settings);
   assert.equal(code, 0);
   assert.equal(polled.value, true);
+});
+
+test('doctor refuses unknown role modes', async (t) => {
+  for (const mode of ['invalid', '', undefined, null, 123]) {
+    const layout = layoutFor(t);
+    const settings = validSettings({
+      roles: {
+        implementer: { mode, harness: 'grok', model: 'composer-2.5' },
+        reviewer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+        fixer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+      },
+    });
+    const { code, polled } = await runWith(layout, settings);
+    assert.equal(code, CONFIG_REFUSAL, `expected refusal for role mode=${String(mode)}`);
+    assert.equal(polled.value, false, `must not poll for role mode=${String(mode)}`);
+  }
+});
+
+test('executableOnPath returns false for directories and skips to later executable file', async (t) => {
+  const dirOnly = mkdtempSync(join(tmpdir(), 'rt-path-dir-'));
+  const grokDir = join(dirOnly, 'grok');
+  mkdirSync(grokDir, { recursive: true });
+  chmodSync(grokDir, 0o755);
+  t.after(() => rmSync(dirOnly, { recursive: true, force: true }));
+
+  assert.equal(await executableOnPath('grok', [dirOnly]), false);
+
+  const grokBin = installGrokOnPath();
+  t.after(() => rmSync(grokBin, { recursive: true, force: true }));
+  assert.equal(await executableOnPath('grok', [dirOnly, grokBin]), true);
+
+  const layout = layoutFor(t);
+  layout.pathEntries = [dirOnly];
+  const { code, polled } = await runWith(layout, validSettings());
+  assert.equal(code, CONFIG_REFUSAL);
+  assert.equal(polled.value, false);
 });
 
 function layoutFor(t) {
