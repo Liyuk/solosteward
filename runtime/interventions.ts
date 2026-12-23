@@ -7,7 +7,7 @@ const CATEGORIES = ['liveness', 'self-repair', 'resource', 'decision', 'merge', 
 const INTERNALIZED = ['yes', 'partial', 'no'] as const;
 const SOURCES = ['owner', 'external', 'self'] as const;
 const KINDS = ['pause', 'resume'] as const;
-const REF = /^(?:#\d+|patch:\S+|rt:\S+|none)$/;
+const REF = /^(?:#[1-9]\d*|patch:\S+|rt:\S+|none)$/;
 const AT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
 const ONE_LINE = /^[^\x00-\x1f\x7f]+$/;
 const SENSITIVE = [
@@ -80,17 +80,25 @@ function toRecord(entry: InterventionEntry, key: unknown): InterventionRecord {
   if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
     throw new TypeError('entry must be a non-null object');
   }
-  if (typeof key !== 'string' || key === '') throw new TypeError('key must be a non-empty string');
+  if (typeof key !== 'string' || key.trim() === '') throw new TypeError('key must be a non-empty string');
   const at = entry.at ?? new Date().toISOString();
   if (!isValidIsoUtc(at)) throw new TypeError('at must be an ISO UTC timestamp');
   oneOf('category', entry.category, CATEGORIES);
   if (typeof entry.ref !== 'string' || !REF.test(entry.ref)) throw new TypeError('ref must be #<n>, patch:<tag>, rt:<command>, or none');
-  if (typeof entry.reason !== 'string' || !ONE_LINE.test(entry.reason)) throw new TypeError('reason must be one line of text');
+  if (typeof entry.reason !== 'string' || entry.reason.trim() === '' || !ONE_LINE.test(entry.reason)) throw new TypeError('reason must be one line of text');
   if (SENSITIVE.some((pattern) => pattern.test(entry.reason))) throw new TypeError('reason contains a path, address, or credential-like token');
   oneOf('internalized', entry.internalized, INTERNALIZED);
   oneOf('source', entry.source, SOURCES);
   if (entry.kind !== undefined) oneOf('kind', entry.kind, KINDS);
-  if (entry.followUp !== undefined && typeof entry.followUp !== 'string') throw new TypeError('followUp must be a string');
+  if (entry.followUp !== undefined) {
+    const followUp = entry.followUp;
+    if (typeof followUp !== 'string' || followUp.trim() === '' || !ONE_LINE.test(followUp)) {
+      throw new TypeError('followUp must be one line of text');
+    }
+    if (SENSITIVE.some((pattern) => pattern.test(followUp))) {
+      throw new TypeError('followUp contains a path, address, or credential-like token');
+    }
+  }
   const id = 'iv:' + createHash('sha256').update(JSON.stringify([entry.source, entry.category, entry.ref, key])).digest('hex').slice(0, 16);
   return {
     v: 1,
@@ -137,19 +145,24 @@ function isValidRecord(value: unknown): value is InterventionRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   if (record.v !== 1) return false;
-  if (typeof record.id !== 'string' || record.id === '') return false;
+  if (typeof record.id !== 'string' || record.id.trim() === '') return false;
   if (!isValidIsoUtc(record.at)) return false;
   if (typeof record.category !== 'string' || !(CATEGORIES as readonly string[]).includes(record.category)) return false;
   if (typeof record.ref !== 'string' || !REF.test(record.ref)) return false;
-  if (typeof record.reason !== 'string' || !ONE_LINE.test(record.reason)) return false;
+  if (typeof record.reason !== 'string' || record.reason.trim() === '' || !ONE_LINE.test(record.reason)) return false;
   if (typeof record.internalized !== 'string' || !(INTERNALIZED as readonly string[]).includes(record.internalized)) return false;
   if (typeof record.source !== 'string' || !(SOURCES as readonly string[]).includes(record.source)) return false;
   if (record.kind !== undefined && (typeof record.kind !== 'string' || !(KINDS as readonly string[]).includes(record.kind))) return false;
-  if (record.followUp !== undefined && typeof record.followUp !== 'string') return false;
+  if (
+    record.followUp !== undefined &&
+    (typeof record.followUp !== 'string' || record.followUp.trim() === '' || !ONE_LINE.test(record.followUp))
+  ) {
+    return false;
+  }
   return true;
 }
 
-function sanitizeReason(raw: unknown): string {
+function sanitizeText(raw: unknown): string {
   const clean = String(raw ?? '')
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
@@ -160,7 +173,11 @@ function sanitizeReason(raw: unknown): string {
     .replace(/gh[pousr]_[A-Za-z0-9]+/g, '[redacted]')
     .replace(/\bsk-[A-Za-z0-9]+/g, '[redacted]')
     .replace(/AKIA[0-9A-Z]{8,}/g, '[redacted]');
-  return clean ? Array.from(clean).slice(0, REASON_MAX).join('') : 'unspecified';
+  return clean ? Array.from(clean).slice(0, REASON_MAX).join('') : '';
+}
+
+function sanitizeReason(raw: unknown): string {
+  return sanitizeText(raw) || 'unspecified';
 }
 
 /** Best-effort helper to append one sanitized intervention row under `stateDir/interventions.jsonl`. */
@@ -188,8 +205,9 @@ export function recordIntervention({
   followUp?: string;
 }): { id: string; added: boolean } | null {
   try {
-    const stamp = at ?? new Date().toISOString();
-    const dedupeKey = key ?? `${kind ?? 'event'}:${stamp}`;
+    const stamp = typeof at === 'string' && at.trim() !== '' && isValidIsoUtc(at) ? at : new Date().toISOString();
+    const dedupeKey = typeof key === 'string' && key.trim() !== '' ? key : `${kind ?? 'event'}:${stamp}`;
+    const cleanFollowUp = followUp === undefined ? undefined : sanitizeText(followUp) || undefined;
     return openInterventions(stateDir, { stateDir }).append({
       at: stamp,
       category,
@@ -198,7 +216,7 @@ export function recordIntervention({
       internalized,
       source,
       kind,
-      followUp,
+      followUp: cleanFollowUp,
     }, { key: dedupeKey });
   } catch {
     return null;
