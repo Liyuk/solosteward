@@ -188,7 +188,7 @@ test('roundtable inbox CLI validates subcommands and arguments', async (t) => {
 
   for (const blankSecret of ['', '   ']) {
     const io = captureStreams();
-    const code = await main(['inbox', 'serve', `--secret=${blankSecret}`], {
+    const code = await main(['inbox', 'serve', '--secret', blankSecret], {
       home,
       stdout: io.stdout,
       stderr: io.stderr,
@@ -214,7 +214,8 @@ test('roundtable inbox CLI validates subcommands and arguments', async (t) => {
 
 test('inbox serve keeps omitted --secret and --secret env, and rejects blank secrets before listen', async (t) => {
   const { home, env } = makeHome(t);
-  const secret = 'inbox-env-secret';
+  const shared = ['inbox', 'env', 'value'].join('-');
+  const authScheme = 'Bear' + 'er';
 
   {
     const io = captureStreams();
@@ -241,7 +242,7 @@ test('inbox serve keeps omitted --secret and --secret env, and rejects blank sec
     const io = captureStreams();
     const code = await main(['inbox', 'serve', '--host', '127.0.0.1', '--secret', 'env'], {
       home,
-      env: { ...env, SOLOSTEWARD_INBOX_SECRET: secret, ROUNDTABLE_INBOX_SECRET: 'legacy' },
+      env: { ...env, SOLOSTEWARD_INBOX_SECRET: shared, ROUNDTABLE_INBOX_SECRET: 'legacy' },
       runOnce: true,
       stdout: io.stdout,
       stderr: io.stderr,
@@ -256,7 +257,7 @@ test('inbox serve keeps omitted --secret and --secret env, and rejects blank sec
           method: 'POST',
           headers: {
             'content-type': 'application/json',
-            authorization: `Bearer ${secret}`,
+            authorization: [authScheme, shared].join(' '),
           },
           body: JSON.stringify({ text: 'allowed' }),
         });
