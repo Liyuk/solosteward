@@ -15,7 +15,7 @@ import {
   runImplementerPullRequest,
   validateRoleResult,
 } from '../../runtime/pipeline.ts';
-import { clipRedacted } from '../../runtime/pipeline/adapter.ts';
+import { clipRedacted, HARNESS_ROWS } from '../../runtime/pipeline/adapter.ts';
 
 const BASE_SETTINGS = {
   version: 1,
@@ -594,10 +594,16 @@ test('clipRedacted handles bounds and does not redact across newlines', () => {
   assert.equal(clipRedacted(text, 0), '');
   assert.equal(clipRedacted(text, -5), '');
   assert.equal(clipRedacted(text, -Infinity), '');
-  assert.equal(clipRedacted(text, NaN), '');
   assert.equal(clipRedacted(text, 0.5), '');
+  assert.equal(clipRedacted(text, NaN), 'hello world');
   assert.equal(clipRedacted(text, Infinity), 'hello world');
   assert.equal(clipRedacted(text, 5.9), 'world');
+
+  const long = `${'a'.repeat(600)}TAIL`;
+  assert.equal(clipRedacted(long, NaN).length, 500);
+  assert.ok(clipRedacted(long, NaN).endsWith('TAIL'));
+  assert.equal(clipRedacted(long, Infinity).length, 500);
+  assert.ok(clipRedacted(long, Infinity).endsWith('TAIL'));
 
   assert.equal(clipRedacted('Bearer\nnextline', Infinity), 'Bearer\nnextline');
   assert.equal(clipRedacted(['Bearer', ' \tsecret-token ok'].join(''), Infinity), '[redacted] ok');
@@ -605,6 +611,61 @@ test('clipRedacted handles bounds and does not redact across newlines', () => {
   const passwordNewline = ['password ', '=\nvalue'].join('');
   assert.equal(clipRedacted(passwordNewline, Infinity), passwordNewline);
   assert.equal(clipRedacted('api_key\t:\t"my-secret" ok', Infinity), '[redacted] ok');
+});
+
+test('assertDispatchTarget trims harness/model and rejects blank model', () => {
+  const settings = structuredClone(BASE_SETTINGS);
+  settings.roles.implementer = { mode: 'dispatch', harness: '  grok  ', model: '  composer-2.5  ' };
+  assert.deepEqual(assertDispatchTarget(settings, 'implementer'), {
+    harness: 'grok',
+    model: 'composer-2.5',
+  });
+
+  settings.roles.implementer = { mode: 'dispatch', harness: 'grok', model: '   \t  ' };
+  assert.throws(() => assertDispatchTarget(settings, 'implementer'), /requires a model/);
+});
+
+test('dispatchRole falls back to row.command when grokCommand is blank', async () => {
+  const worktree = await makeWorktree();
+  let capturedCommand;
+  const spawn = mockSpawn(async (ctx) => {
+    capturedCommand = ctx.command;
+    ctx.emitStdout(JSON.stringify(validResult()));
+    return { code: 0 };
+  });
+  const adapter = createAdapter({
+    settings: BASE_SETTINGS,
+    native: { run: async () => validResult() },
+    spawn,
+    grokCommand: '   \t ',
+  });
+  const result = await adapter.run(defaultRequest(worktree));
+  assert.equal(result.status, 'ok');
+  assert.equal(capturedCommand, HARNESS_ROWS.grok.command);
+});
+
+test('dispatchRole rejects --worktree and --worktree-ref exact and prefix forms', async () => {
+  const worktree = await makeWorktree();
+  const originalBuildArgs = HARNESS_ROWS.grok.buildArgs;
+  const adapter = createAdapter({
+    settings: BASE_SETTINGS,
+    native: { run: async () => validResult() },
+    spawn: mockSpawn(async () => ({ code: 0 })),
+    grokCommand: 'grok',
+  });
+
+  try {
+    for (const badFlag of ['--worktree', '--worktree=/tmp/wt', '--worktree-ref', '--worktree-ref=HEAD']) {
+      HARNESS_ROWS.grok.buildArgs = (...args) => [...originalBuildArgs(...args), badFlag];
+      await assert.rejects(
+        () => adapter.run(defaultRequest(worktree)),
+        /worktree flags are not allowed/,
+        `expected rejection for ${badFlag}`,
+      );
+    }
+  } finally {
+    HARNESS_ROWS.grok.buildArgs = originalBuildArgs;
+  }
 });
 
 test('envelope usage ignores negative counts and replaces negative reported usage', async () => {
