@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { childBody, parseSplitPayload } from '../../runtime/split.ts';
+import { tmpdir } from 'node:os';
+import { defaultProjectConfig } from '../../runtime/project-config.ts';
+import { childBody, parseSplitPayload, splitOpenRequirements } from '../../runtime/split.ts';
 
 function roleResult(evidence) {
   return {
@@ -280,4 +282,127 @@ test('parseSplitPayload sanitizes embedded newlines in single-line fields and pr
     ]),
   );
   assert.equal(newlineOnlyTimeout.ask?.timeout, '24h');
+});
+
+test('parseSplitPayload returns empty payload on null, non-object result, or non-array evidence', () => {
+  for (const bad of [null, undefined, 'string', 42, true]) {
+    assert.deepEqual(parseSplitPayload(bad), { children: [], ask: null });
+  }
+  for (const badEvidence of [null, undefined, 'not-array', { 0: '{}' }, 123]) {
+    assert.deepEqual(parseSplitPayload({ ...roleResult([]), evidence: badEvidence }), {
+      children: [],
+      ask: null,
+    });
+  }
+});
+
+test('parseSplitPayload skips non-string evidence entries before parsing JSON', () => {
+  const payload = parseSplitPayload(
+    roleResult([
+      null,
+      undefined,
+      42,
+      true,
+      { children: [{ title: 'Should not be read directly' }] },
+      ['array-entry'],
+      JSON.stringify({
+        children: [{ title: 'Recovered child', body: 'ok', files: ['runtime/split.ts'] }],
+        ask: null,
+      }),
+    ]),
+  );
+  assert.deepEqual(payload, {
+    children: [{ title: 'Recovered child', body: 'ok', files: ['runtime/split.ts'] }],
+    ask: null,
+  });
+});
+
+test('childBody throws on non-positive or unsafe parent issue numbers', () => {
+  for (const badParent of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '12']) {
+    assert.throws(
+      () => childBody(badParent, { title: 'Child', body: 'Body', files: ['runtime/split.ts'] }),
+      /Invalid parent issue number/,
+    );
+  }
+});
+
+test('childBody collapses internal whitespace in files and handles non-string body', () => {
+  const collapsed = childBody(1650, {
+    title: 'Whitespace child',
+    body: 'Keep\nsingle-line headers',
+    files: ['  runtime/\t\nsplit.ts  ', '  test/runtime/   split.test.mjs\r\n'],
+    acceptance: 'line 1\r\n  line 2\tline 3',
+  });
+  assert.equal(
+    collapsed,
+    'Parent: #1650\nFiles: runtime/ split.ts, test/runtime/ split.test.mjs\nAcceptance: line 1 line 2 line 3\nKeep\nsingle-line headers',
+  );
+
+  for (const badBody of [null, undefined, 123, { text: 'nope' }]) {
+    const rendered = childBody(1650, {
+      title: 'Non-string body',
+      body: badBody,
+      files: ['  '],
+    });
+    assert.equal(rendered, 'Parent: #1650');
+  }
+});
+
+test('splitOpenRequirements skips invalid issue numbers and preserves original go label casing on removal', async () => {
+  const removedCalls = [];
+  const created = [];
+  const issues = [
+    { number: 0, state: 'open', title: 'Zero', body: 'bad', labels: ['ss:requirement', 'ss:go'] },
+    { number: -5, state: 'open', title: 'Negative', body: 'bad', labels: ['ss:requirement', 'ss:go'] },
+    { number: 1.5, state: 'open', title: 'Float', body: 'bad', labels: ['ss:requirement', 'ss:go'] },
+    { number: Number.NaN, state: 'open', title: 'NaN', body: 'bad', labels: ['ss:requirement', 'ss:go'] },
+    { number: Number.MAX_SAFE_INTEGER + 1, state: 'open', title: 'Unsafe', body: 'bad', labels: ['ss:requirement', 'ss:go'] },
+    {
+      number: 1650,
+      state: 'open',
+      title: 'Upper SS',
+      body: 'Split me',
+      labels: ['SS:REQUIREMENT', 'SS:GO', 'RT:GO'],
+    },
+  ];
+  const forge = {
+    async listIssues() {
+      return issues;
+    },
+    async createIssue(input) {
+      created.push(input);
+      return { number: 2000 + created.length, ...input };
+    },
+    async removeLabels(issueNumber, labels) {
+      removedCalls.push({ issueNumber, labels });
+    },
+  };
+  const seenPrompts = [];
+  const harness = {
+    async run(req) {
+      seenPrompts.push(req.prompt);
+      return {
+        result: {
+          runId: 'split-1650',
+          status: 'ok',
+          verdict: null,
+          head: null,
+          artifacts: [],
+          evidence: [JSON.stringify({ children: [{ title: 'Child 1650', body: 'Do it', files: ['runtime/split.ts'] }], ask: null })],
+          usage: { input: 1, output: 1, parseOk: true },
+        },
+        retryable: false,
+        tokens: { input: 1, output: 1, thinking: 0, cacheRead: 0, total: 2 },
+      };
+    },
+  };
+  const config = defaultProjectConfig();
+  config.roles.splitter = { harness: 'command', model: 'any-model', command: 'fake' };
+
+  const filed = await splitOpenRequirements({ config, forge, harness, worktree: tmpdir() });
+  assert.equal(filed, 1);
+  assert.equal(seenPrompts.length, 1);
+  assert.match(seenPrompts[0], /Issue #1650/);
+  assert.equal(created.length, 1);
+  assert.deepEqual(removedCalls, [{ issueNumber: 1650, labels: ['SS:GO', 'RT:GO'] }]);
 });
