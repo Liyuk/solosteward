@@ -59,8 +59,7 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     stdout.write(`solosteward inbox: listening on ${server.url}\n`);
     try {
       await deps.onInboxServerReady?.(server);
-      if (deps.runOnce) return 0;
-      if (!deps.abortSignal?.aborted) {
+      if (!deps.runOnce && !deps.abortSignal?.aborted) {
         await new Promise<void>((resolveWait) => {
           const onStop = () => {
             process.off('SIGINT', onStop);
@@ -73,10 +72,10 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
           deps.abortSignal?.addEventListener('abort', onStop, { once: true });
         });
       }
-      return 0;
     } finally {
       await server.close();
     }
+    return 0;
   }
   if (sub === 'send') {
     const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
@@ -160,6 +159,7 @@ export async function handleInbox(ctx: CliContext): Promise<number> {
     }
     return 0;
   }
+  return 2;
 }
 
 export async function handleOutbox(ctx: CliContext): Promise<number> {
