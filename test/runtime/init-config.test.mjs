@@ -1,16 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   checkConfigFiles,
+  e2eTable,
   harnessTable,
   imTables,
+  intakeTable,
   tightenAutonomy,
   validateE2e,
   validateIm,
   validateIntake,
+  writeJson,
 } from '../../runtime/init-config.ts';
 
 const defaults = JSON.parse(readFileSync(new URL('../../runtime/defaults/autonomy.json', import.meta.url), 'utf8'));
@@ -73,7 +76,7 @@ test('validateIntake rejects malformed configs and non-object source entries wit
   }
   assertValidationError(() => validateIntake({ sources: 'not-array' }), /sources must be an array/);
   const arrayWithProps = Object.assign([], { name: 'gh', module: './gh.mjs' });
-  for (const badSource of [null, undefined, 'gh', 123, arrayWithProps, { name: 'gh' }, { module: './gh.mjs' }]) {
+  for (const badSource of [null, undefined, 'gh', 123, arrayWithProps, { name: 'gh' }, { module: './gh.mjs' }, { name: '   ', module: './gh.mjs' }, { name: 'gh', module: '  \t ' }]) {
     assertValidationError(() => validateIntake({ sources: [badSource] }), /each intake source needs a name and a module/);
   }
   const ok = validateIntake({ sources: [{ name: 'gh', module: './gh.mjs' }] });
@@ -153,5 +156,96 @@ test('tightenAutonomy rejects unknown keys and blank, whitespace, or non-finite 
   const { host, ignored } = tightenAutonomy(defaults, {}, ['notifyTtlDays=0']);
   assert.deepEqual(host, { notifyTtlDays: 0 });
   assert.deepEqual(ignored, []);
+});
+
+test('writeJson rejects non-serializable values, writes atomically, and cleans up temp files on failure', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-init-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = join(dir, 'nested', 'cfg.json');
+
+  for (const bad of [undefined, () => {}, Symbol('x')]) {
+    await assert.rejects(() => writeJson(target, bad), /non-JSON-serializable/);
+  }
+  assert.deepEqual(readdirSync(dir), []);
+
+  assert.equal(await writeJson(target, { ok: true }), 'written');
+  assert.equal(readFileSync(target, 'utf8'), '{\n  "ok": true\n}\n');
+  assert.equal(await writeJson(target, { ok: true }), 'unchanged');
+  assert.deepEqual(readdirSync(join(dir, 'nested')), ['cfg.json']);
+
+  const dirTarget = join(dir, 'already-a-dir');
+  mkdirSync(dirTarget);
+  await assert.rejects(() => writeJson(dirTarget, { ok: true }));
+  assert.deepEqual(readdirSync(dir), ['already-a-dir', 'nested']);
+});
+
+test('intakeTable guards table shape and rejects blank or whitespace-only specs', () => {
+  const assertDescriptive = (fn, pattern) => {
+    assert.throws(fn, (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.equal(err instanceof TypeError, false, `expected descriptive Error, got TypeError: ${err.message}`);
+      assert.match(err.message, pattern);
+      return true;
+    });
+  };
+  for (const bad of [null, undefined, 'str', 42, true, []]) {
+    assertDescriptive(() => intakeTable(bad, ['gh=./gh.mjs']), /plain object/);
+  }
+  for (const badSources of [null, undefined, 'str', 42, {}]) {
+    assertDescriptive(() => intakeTable({ sources: badSources }, ['gh=./gh.mjs']), /sources must be an array/);
+  }
+  for (const badSpec of ['=./gh.mjs', '   =./gh.mjs', 'gh=', 'gh=   ', '  =  ']) {
+    assertDescriptive(() => intakeTable({ sources: [] }, [badSpec]), /intake source must be name=module/);
+  }
+  assert.deepEqual(intakeTable({ sources: [] }, ['gh=./gh.mjs']), { sources: [{ name: 'gh', module: './gh.mjs' }] });
+});
+
+test('harnessTable, imTables, and e2eTable fail closed on non-plain-object tables and nested containers', () => {
+  const assertDescriptive = (fn, pattern) => {
+    assert.throws(fn, (err) => {
+      assert.equal(err instanceof Error, true);
+      assert.equal(err instanceof TypeError, false, `expected descriptive Error, got TypeError: ${err.message}`);
+      assert.match(err.message, pattern);
+      return true;
+    });
+  };
+  const nonPlain = [null, undefined, 'str', 42, true, []];
+  const nonPlainDefined = [null, 'str', 42, true, []];
+
+  for (const bad of nonPlain) {
+    assertDescriptive(() => harnessTable(bad, []), /harness config must be a plain object/);
+    assertDescriptive(() => imTables(bad, {}), /IM config must be a plain object/);
+    assertDescriptive(() => e2eTable(bad, {}), /e2e config must be a plain object/);
+  }
+  for (const bad of nonPlainDefined) {
+    assertDescriptive(() => harnessTable({ ...shipped, roles: bad }, []), /harness roles must be a plain object/);
+    assertDescriptive(() => harnessTable({ ...shipped, families: bad }, []), /harness families must be a plain object/);
+    assertDescriptive(() => imTables({ channels: bad, routes: {} }, {}), /IM channels must be a plain object/);
+    assertDescriptive(() => imTables({ channels: {}, routes: bad }, {}), /IM routes must be a plain object/);
+    assertDescriptive(() => e2eTable({ e2e: bad }, {}), /e2e must be a plain object/);
+  }
+});
+
+test('imTables trims comma-separated route channel names and rejects blank entries', () => {
+  const base = { channels: { ops: { type: 'webhook', urlEnv: 'OPS_URL' }, alerts: { type: 'webhook', urlEnv: 'ALERTS_URL' } }, routes: {} };
+  const ok = imTables(base, { routes: ['digest= ops , alerts '] });
+  assert.deepEqual(ok.routes.digest, ['ops', 'alerts']);
+
+  for (const badRoute of ['digest=ops,,', 'digest=,ops', 'digest=ops,   ', 'digest=   ', 'digest=']) {
+    assert.throws(() => imTables(base, { routes: [badRoute] }), /IM route must be subtype=channel/);
+  }
+});
+
+test('tightenAutonomy rejects non-plain-object host and trims comma-separated list entries', () => {
+  for (const bad of [null, undefined, 'str', 42, true, []]) {
+    assert.throws(() => tightenAutonomy(defaults, bad, []), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, /autonomy host must be a plain object/);
+      return true;
+    });
+  }
+  const { host, ignored } = tightenAutonomy(defaults, {}, ['kinds= merge ,   , deploy-prod ']);
+  assert.deepEqual(host, { kinds: ['merge'] });
+  assert.deepEqual(ignored, ['kinds:deploy-prod']);
 });
 
