@@ -21,8 +21,12 @@ export const DEFAULT_SUPERVISOR = 'default';
 
 const SAFE_SUPERVISOR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+function isSafeSupervisorName(value: unknown): value is string {
+  return typeof value === 'string' && SAFE_SUPERVISOR_RE.test(value) && !value.includes('..');
+}
+
 export function assertSafeSupervisorName(name: string): string {
-  if (typeof name !== 'string' || !SAFE_SUPERVISOR_RE.test(name) || name.includes('..')) {
+  if (!isSafeSupervisorName(name)) {
     throw new Error(`invalid supervisor name: ${String(name)}`);
   }
   return name;
@@ -327,9 +331,14 @@ export function emptyLane(id: string): LaneState {
   };
 }
 
+function normalizeLaneCount(lanes: number): number {
+  return !Number.isFinite(lanes) ? DEFAULT_LANES : Math.max(0, Math.floor(lanes));
+}
+
 export function emptyState(lanes = DEFAULT_LANES): ProjectState {
+  const count = normalizeLaneCount(lanes);
   return {
-    lanes: Array.from({ length: lanes }, (_, i) => emptyLane(String(i + 1))),
+    lanes: Array.from({ length: count }, (_, i) => emptyLane(String(i + 1))),
     pauseUntil: null,
     pauseReason: null,
     pendingPin: null,
@@ -340,7 +349,7 @@ export function emptyState(lanes = DEFAULT_LANES): ProjectState {
 }
 
 export function resizeLanes(state: ProjectState, lanes: number): ProjectState {
-  const target = !Number.isFinite(lanes) ? DEFAULT_LANES : Math.max(0, Math.floor(lanes));
+  const target = normalizeLaneCount(lanes);
   const next = state.lanes.slice(0, target);
   while (next.length < target) next.push(emptyLane(String(next.length + 1)));
   return { ...state, lanes: next };
@@ -377,14 +386,14 @@ function isValidProjectRecord(value: unknown): value is ProjectRecord {
   ) {
     return false;
   }
-  if (value.supervisor !== undefined && typeof value.supervisor !== 'string') {
+  if (value.supervisor !== undefined && !isSafeSupervisorName(value.supervisor)) {
     return false;
   }
   return true;
 }
 
 function isValidSupervisorRecord(value: unknown): value is SupervisorRecord {
-  return isPlainObject(value) && isNonEmptyString(value.name);
+  return isPlainObject(value) && isSafeSupervisorName(value.name);
 }
 
 export async function loadRegistry(home: string): Promise<RegistryFile> {
@@ -680,18 +689,21 @@ const VALID_SESSION_STATUSES = new Set<SupervisorSessionStatus>(['idle', 'runnin
 export async function loadSupervisorSession(home: string, supervisor?: string): Promise<SupervisorSession | null> {
   try {
     const parsed = JSON.parse(await readFile(supervisorSessionPath(home, supervisor), 'utf8')) as Partial<SupervisorSession>;
-    if (!parsed || typeof parsed.sessionId !== 'string' || !parsed.sessionId) return null;
+    if (!parsed || !isNonEmptyString(parsed.sessionId)) return null;
     if (typeof parsed.status !== 'string' || !VALID_SESSION_STATUSES.has(parsed.status as SupervisorSessionStatus)) return null;
     return {
       sessionId: parsed.sessionId,
       lastTurnAt: typeof parsed.lastTurnAt === 'string' ? parsed.lastTurnAt : null,
       status: parsed.status as SupervisorSessionStatus,
       createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date(0).toISOString(),
-      turnCount: typeof parsed.turnCount === 'number' && Number.isFinite(parsed.turnCount) ? parsed.turnCount : 0,
+      turnCount:
+        typeof parsed.turnCount === 'number' && Number.isInteger(parsed.turnCount) && parsed.turnCount >= 0
+          ? parsed.turnCount
+          : 0,
       ...(typeof parsed.harness === 'string' ? { harness: parsed.harness } : {}),
       ...(typeof parsed.model === 'string' ? { model: parsed.model } : {}),
       ...(parsed.lastError !== undefined ? { lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null } : {}),
-      ...(typeof parsed.contextTokens === 'number' && Number.isFinite(parsed.contextTokens)
+      ...(typeof parsed.contextTokens === 'number' && Number.isFinite(parsed.contextTokens) && parsed.contextTokens >= 0
         ? { contextTokens: parsed.contextTokens }
         : {}),
     };
