@@ -36,21 +36,31 @@ export interface ProjectPaths {
 }
 
 export function configRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
-  if (env.RTW_CONFIG_DIR) return resolve(env.RTW_CONFIG_DIR);
-  if (env.XDG_CONFIG_HOME) return join(resolve(env.XDG_CONFIG_HOME), 'rtd');
+  const rtw = env.RTW_CONFIG_DIR?.trim();
+  if (rtw) return resolve(rtw);
+  const xdg = env.XDG_CONFIG_HOME?.trim();
+  if (xdg) return join(resolve(xdg), 'rtd');
   return resolve(home, '.config', 'rtd');
 }
 
 export function stateBase(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
-  if (env.RTW_STATE_DIR) return resolve(env.RTW_STATE_DIR);
-  if (env.XDG_STATE_HOME) return join(resolve(env.XDG_STATE_HOME), 'solosteward');
+  const rtw = env.RTW_STATE_DIR?.trim();
+  if (rtw) return resolve(rtw);
+  const xdg = env.XDG_STATE_HOME?.trim();
+  if (xdg) return join(resolve(xdg), 'solosteward');
   return resolve(home, '.local', 'state', 'solosteward');
 }
 
 /** Derived project id: slug of the main checkout name plus a hash of the git common dir (see the issue). */
 export function deriveProjectId({ commonDir }: { commonDir: string }): string {
-  const mainRoot = basename(commonDir) === '.git' ? dirname(commonDir) : commonDir.replace(/\.git$/, '');
-  const slug = basename(mainRoot).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'repo';
+  const normalized = commonDir.replace(/[\\/]+$/, '');
+  const mainRoot = basename(normalized) === '.git' ? dirname(normalized) : normalized.replace(/\.git$/, '');
+  const slug = basename(mainRoot)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40)
+    .replace(/-+$/g, '') || 'repo';
   const hash = createHash('sha256').update(`rtw-project-v1\0${commonDir}`).digest('hex').slice(0, 12);
   return `${slug}-${hash}`;
 }
@@ -82,7 +92,7 @@ export async function resolveProjectPaths({
   const external = join(base, 'projects', projectId);
   const legacy = existsSync(join(inRepoDir, 'state')) && !existsSync(join(projectConfigDir, 'project.json'));
   // Legacy keeps the previous anchor: the base, or base/projects/<id> once an in-repo pin exists.
-  const anchorRoot = legacy ? (pinned && !env.RTW_STATE_DIR ? external : base) : external;
+  const anchorRoot = legacy ? (pinned && !env.RTW_STATE_DIR?.trim() ? external : base) : external;
   const root = legacy ? inRepoDir : anchorRoot;
   const stateDir = join(root, 'state');
   const overlayOr = (name: string): string => (existsSync(join(projectConfigDir, name)) ? join(projectConfigDir, name) : join(inRepoDir, name));

@@ -2,8 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { readProjectId } from '../../runtime/project-paths.ts';
+import { join, resolve } from 'node:path';
+import {
+  configRoot,
+  deriveProjectId,
+  readProjectId,
+  resolveProjectPaths,
+  stateBase,
+} from '../../runtime/project-paths.ts';
 
 const setup = async (t) => {
   const base = await mkdtemp(join(tmpdir(), 'rt-state-root-'));
@@ -33,4 +39,69 @@ test('readProjectId rejects malformed or non-object project files', async (t) =>
   await assert.rejects(() => readProjectId(badJson), /^Error: Invalid project file$/);
   await assert.rejects(() => readProjectId(arrayFile), /^Error: Invalid project file$/);
   await assert.rejects(() => readProjectId(nullFile), /^Error: Invalid project file$/);
+});
+
+test('configRoot and stateBase ignore whitespace-only env overrides and trim valid ones', () => {
+  const home = '/fake/home';
+
+  assert.equal(configRoot({ RTW_CONFIG_DIR: '   ', XDG_CONFIG_HOME: '/xdg/cfg' }, home), join(resolve('/xdg/cfg'), 'rtd'));
+  assert.equal(configRoot({ RTW_CONFIG_DIR: '   ', XDG_CONFIG_HOME: ' \t ' }, home), resolve(home, '.config', 'rtd'));
+  assert.equal(configRoot({ RTW_CONFIG_DIR: '  /custom/cfg  ', XDG_CONFIG_HOME: '/xdg/cfg' }, home), resolve('/custom/cfg'));
+  assert.equal(configRoot({ XDG_CONFIG_HOME: '  /xdg/cfg  ' }, home), join(resolve('/xdg/cfg'), 'rtd'));
+
+  assert.equal(stateBase({ RTW_STATE_DIR: '   ', XDG_STATE_HOME: '/xdg/state' }, home), join(resolve('/xdg/state'), 'solosteward'));
+  assert.equal(stateBase({ RTW_STATE_DIR: '   ', XDG_STATE_HOME: ' \n ' }, home), resolve(home, '.local', 'state', 'solosteward'));
+  assert.equal(stateBase({ RTW_STATE_DIR: '  /custom/state  ', XDG_STATE_HOME: '/xdg/state' }, home), resolve('/custom/state'));
+  assert.equal(stateBase({ XDG_STATE_HOME: '  /xdg/state  ' }, home), join(resolve('/xdg/state'), 'solosteward'));
+});
+
+test('resolveProjectPaths ignores whitespace-only RTW_STATE_DIR for legacy pinned anchorRoot', async (t) => {
+  const { base } = await setup(t);
+  const repo = join(base, 'repo');
+  const gitDir = join(repo, '.git');
+  await mkdir(join(repo, '.roundtable', 'state'), { recursive: true });
+  await mkdir(gitDir, { recursive: true });
+  await writeFile(join(repo, '.roundtable', 'project.json'), JSON.stringify({ projectId: 'pinned-id' }));
+
+  const fakeGit = (args) => (args[1] === '--show-toplevel' ? repo : gitDir);
+  const home = join(base, 'home');
+  const xdgState = join(base, 'xdg-state');
+
+  const blankPaths = await resolveProjectPaths({
+    workspace: repo,
+    env: { RTW_STATE_DIR: '   ', XDG_STATE_HOME: xdgState, RTW_CONFIG_DIR: '   ', XDG_CONFIG_HOME: join(base, 'xdg-cfg') },
+    home,
+    git: fakeGit,
+  });
+  assert.equal(blankPaths.layout, 'legacy-in-repo');
+  assert.equal(blankPaths.projectId, 'pinned-id');
+  assert.equal(blankPaths.stateBase, join(xdgState, 'solosteward'));
+  assert.equal(blankPaths.anchorRoot, join(xdgState, 'solosteward', 'projects', 'pinned-id'));
+
+  const explicitState = join(base, 'explicit-state');
+  const setPaths = await resolveProjectPaths({
+    workspace: repo,
+    env: { RTW_STATE_DIR: `  ${explicitState}  ` },
+    home,
+    git: fakeGit,
+  });
+  assert.equal(setPaths.layout, 'legacy-in-repo');
+  assert.equal(setPaths.stateBase, explicitState);
+  assert.equal(setPaths.anchorRoot, explicitState);
+});
+
+test('deriveProjectId strips trailing hyphens after 40-char truncation and trailing slashes before .git', () => {
+  const nameWithHyphenAt40 = `${'a'.repeat(39)}-beta`;
+  const idHyphen40 = deriveProjectId({ commonDir: `/repos/${nameWithHyphenAt40}/.git` });
+  assert.match(idHyphen40, new RegExp(`^${'a'.repeat(39)}-[0-9a-f]{12}$`));
+  assert.ok(!idHyphen40.includes('--'));
+
+  const bareTrailingSlash = deriveProjectId({ commonDir: '/repos/app.git/' });
+  assert.match(bareTrailingSlash, /^app-[0-9a-f]{12}$/);
+
+  const nonBareTrailingSlash = deriveProjectId({ commonDir: '/repos/myapp/.git/' });
+  assert.match(nonBareTrailingSlash, /^myapp-[0-9a-f]{12}$/);
+
+  const emptySlug = deriveProjectId({ commonDir: '/repos/---/.git' });
+  assert.match(emptySlug, /^repo-[0-9a-f]{12}$/);
 });
