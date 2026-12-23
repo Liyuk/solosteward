@@ -205,3 +205,75 @@ test('missingDirs terminates cleanly at filesystem roots', () => {
   const stopAtRoot = missingDirs(target, (p) => p === root);
   assert.deepEqual(stopAtRoot, [join(root, 'nonexistent-a'), target]);
 });
+
+test('installSkill into a not-yet-existing skillRoot records only confined dirs and round-trips', async () => {
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'missing-parent', 'skill-root');
+    const shippedThin = join(base, 'shipped-thin');
+    const shippedAgents = join(base, 'shipped-agents');
+    await mkdir(shippedThin, { recursive: true });
+    await mkdir(shippedAgents, { recursive: true });
+    await writeFile(join(shippedThin, 'SKILL.md'), 'skill\n');
+
+    await installSkill({
+      skillRoot,
+      shipped: { thinDir: shippedThin, agentsDir: shippedAgents },
+    });
+
+    const manifest = await readManifest(skillRoot);
+    assert.ok(manifest);
+    assert.ok(manifest.dirs.length > 0);
+    for (const dir of manifest.dirs) {
+      assert.ok(dir !== '' && dir !== '.' && dir !== '..' && !dir.startsWith('../'), `unexpected dir entry: ${JSON.stringify(dir)}`);
+    }
+
+    await uninstallSkill({ skillRoot });
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+    assert.equal(existsSync(join(skillRoot, '.agents')), false);
+    assert.equal(existsSync(skillRoot), true);
+  });
+});
+
+test('installSkill with empty thinDir creates manifest directory and round-trips', async () => {
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const shippedThin = join(base, 'empty-thin');
+    const shippedAgents = join(base, 'empty-agents');
+    await mkdir(shippedThin, { recursive: true });
+    await mkdir(shippedAgents, { recursive: true });
+
+    const installed = await installSkill({
+      skillRoot,
+      shipped: { thinDir: shippedThin, agentsDir: shippedAgents },
+    });
+    assert.deepEqual(installed.written, [join(skillRoot, MANIFEST_REL)]);
+    assert.equal(existsSync(join(skillRoot, MANIFEST_REL)), true);
+
+    const manifest = await readManifest(skillRoot);
+    assert.ok(manifest);
+    assert.deepEqual(manifest.files, [MANIFEST_REL]);
+    assert.deepEqual(manifest.dirs, ['.claude', '.claude/skills', '.claude/skills/roundtable-work']);
+
+    await uninstallSkill({ skillRoot });
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+    assert.equal(existsSync(skillRoot), true);
+  });
+});
+
+test('uninstallSkill removes nested empty directories even when manifest.dirs is out of order', async () => {
+  await withTempRoot(async (skillRoot) => {
+    const deepest = join(skillRoot, 'a', 'b', 'c');
+    await mkdir(deepest, { recursive: true });
+    // Deliberately unordered: parent precedes child, and includes duplicates with different spellings.
+    await writeManifest(skillRoot, {
+      version: 1,
+      files: [MANIFEST_REL],
+      dirs: ['a', 'a/b/c', 'a/b', 'a/b/', 'a/./b/c', '.claude', '.claude/skills/roundtable-work', '.claude/skills'],
+    });
+
+    await uninstallSkill({ skillRoot });
+    assert.equal(existsSync(join(skillRoot, 'a')), false);
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+    assert.equal(existsSync(skillRoot), true);
+  });
+});
