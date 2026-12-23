@@ -11,7 +11,14 @@ import { parseUsage, type ParsedUsage } from './usage-parse.ts';
 //     Resume runs `exec resume <threadId>` only when resumeSupport is 'verified'; it stays 'unverified' until the manual check
 //     in .agents/skills/roundtable-work/references/harnesses.md passes.
 const resumeOf = (resume?: boolean): 'unverified' | 'none' => (resume ? 'unverified' : 'none');
-const jsonLine = (line: string): Record<string, unknown> | null => { try { return JSON.parse(line); } catch { return null; } };
+const jsonLine = (line: string): Record<string, unknown> | null => {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+};
 const HEADER_ID = /^session id:\s*([0-9a-f-]{36})\s*$/mi;
 
 export interface BuildArgsInput {
@@ -51,10 +58,17 @@ export interface UsageRecordRow {
   outputTokens: number | null;
 }
 
-// The first `thread.started` JSONL event with a string thread_id, else the `session id:` header line, else null.
+// The first `thread.started` JSONL event with a non-empty trimmed string thread_id, else the `session id:` header line, else null.
 function parseThreadId(output: string): string | null {
-  const event = output.split('\n').map(jsonLine).find((e) => e?.type === 'thread.started' && typeof e.thread_id === 'string');
-  return (event?.thread_id as string | undefined) ?? output.match(HEADER_ID)?.[1] ?? null;
+  if (typeof output !== 'string' || !output) return null;
+  for (const line of output.split('\n')) {
+    const event = jsonLine(line);
+    if (event?.type === 'thread.started' && typeof event.thread_id === 'string') {
+      const trimmed = event.thread_id.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return output.match(HEADER_ID)?.[1] ?? null;
 }
 
 const codex: AgentAdapter = Object.freeze({
@@ -88,9 +102,13 @@ export function selectAdapter(name: string): AgentAdapter {
   return ADAPTERS[name];
 }
 
-// Role sessions never receive a GitHub write token or the notify webhook settings.
-export const childEnv = (env: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> =>
-  Object.fromEntries(Object.entries(env).filter(([k]) => !/^(GH|GITHUB)_|^RT_NOTIFY_WEBHOOK_/.test(k)));
+const STRIPPED_ENV_RE = /^(GH|GITHUB)_|^(RT|SS|SOLOSTEWARD)_NOTIFY_WEBHOOK_|^(SOLOSTEWARD|ROUNDTABLE)_WEBHOOK_/;
+
+// Role sessions never receive a GitHub write token or notify/webhook settings.
+export const childEnv = (env: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> => {
+  if (!env || typeof env !== 'object') return {};
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !STRIPPED_ENV_RE.test(k)));
+};
 
 export type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
 
@@ -118,6 +136,12 @@ export function createAdapterLauncher({
   recordUsage?: (row: UsageRecordRow) => Promise<void> | void;
   sessionStore?: SessionStore;
 }) {
+  if (!adapter || typeof adapter !== 'object' || typeof adapter.buildArgs !== 'function') {
+    throw new Error('createAdapterLauncher requires adapter with buildArgs');
+  }
+  if (typeof command !== 'string' || !command.trim()) {
+    throw new Error('createAdapterLauncher requires non-empty command');
+  }
   if (!spawnFn) throw new Error('createAdapterLauncher requires spawnFn');
   if (adapter.capabilities?.invocation === 'in-process') throw new Error(`${adapter.name} is in-process and cannot be launched as a process`);
   return async ({
@@ -137,12 +161,13 @@ export function createAdapterLauncher({
     role: string;
     model: string;
   }): Promise<number> => {
-    if (adapter.modelSelect && !model) throw new Error(`model required for ${adapter.name}`);
+    if (adapter.modelSelect && (typeof model !== 'string' || !model.trim())) throw new Error(`model required for ${adapter.name}`);
     const threadId = sessionStore ? await sessionStore.get(adapter.name, sessionId) : null;
     const built = adapter.buildArgs({ prompt, sessionId, resume, model, workspace, threadId });
     const args = built?.args ?? [];
     const started = Date.now();
-    const recordsUsage = Boolean(recordUsage && issue);
+    const hasIssue = typeof issue === 'string' ? issue.trim().length > 0 : typeof issue === 'number' && Number.isFinite(issue) && issue > 0;
+    const recordsUsage = Boolean(recordUsage && hasIssue);
     const capture = recordsUsage || Boolean(adapter.parseThreadId);
     return new Promise<number>((resolve, reject) => {
       const child = spawnFn(command, args, {
@@ -157,16 +182,26 @@ export function createAdapterLauncher({
       const finish = async (code: number | null): Promise<number> => {
         const parsedThreadId = adapter.parseThreadId?.(`${stdout}\n${stderr}`);
         if (parsedThreadId && sessionStore) await sessionStore.set(adapter.name, sessionId, parsedThreadId);
-        if (recordsUsage && recordUsage && issue !== undefined) {
+        if (recordsUsage && recordUsage && hasIssue && issue !== undefined) {
           const usage = parseUsage(adapter.name, stdout);
           const counts = usage ?? { inputTokens: null, cachedInputTokens: null, outputTokens: null };
-          await recordUsage({ issue, role, harness: adapter.name, model, wallMs: Date.now() - started, at: Date.now(), usageKnown: usage !== null, ...counts });
+          const now = Date.now();
+          await recordUsage({ issue, role, harness: adapter.name, model, wallMs: Math.max(0, now - started), at: now, usageKnown: usage !== null, ...counts });
         }
         return code ?? 1;
       };
-      child.on('error', reject);
+      let settled = false;
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
       // 'close' (not 'exit') when capturing: it fires after stdout and stderr have been fully read.
-      child.on(capture ? 'close' : 'exit', (code) => { finish(code).then(resolve, reject); });
+      child.on(capture ? 'close' : 'exit', (code) => {
+        if (settled) return;
+        settled = true;
+        finish(code).then(resolve, reject);
+      });
     });
   };
 }
