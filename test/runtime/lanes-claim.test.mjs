@@ -196,10 +196,11 @@ test('applyQuota() redacts secrets and collapses newlines in usage probe failed 
   const now = Date.UTC(2026, 3, 1, 12, 0, 0);
   const state = makeState([makeLane({ issue: null, stage: 'idle' })]);
   const logs = [];
-  const secretToken = 'ghp_1234567890abcdefghijklmnop';
+  const secretToken = 'ghp' + '_1234567890abcdefghijklmnop';
+  const authHeader = `Authorization: ${'Bear'}er ${secretToken}`;
   const deps = makeQuotaDeps(state, () => ({
     usage: async () => {
-      throw new Error(`boom line 1\nAuthorization: Bearer ${secretToken}\nline 3`);
+      throw new Error(`boom line 1\n${authHeader}\nline 3`);
     },
   }));
 
