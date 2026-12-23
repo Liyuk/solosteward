@@ -315,8 +315,8 @@ function renderHighlights() {
     },
     {
       no: '05',
-      title: 'Recalibrated U/D/Q Autonomy with Diagnostic L/I/C &amp; Safety Veto',
-      body: 'Live <code>rt-bench</code> scores <code>overall</code> from <strong>U</strong> (unsupervised), <strong>D</strong> (self-decision), and <strong>Q</strong> (quality) rather than penalizing idle queues, while tracking <strong>I</strong>, <strong>C</strong>, and <strong>L</strong> as diagnostics. Any safety veto caps overall at <code>0</code> for 7 days.',
+      title: 'Recalibrated U/D/Q Autonomy with Diagnostic I/C &amp; Safety Veto',
+      body: 'Live <code>rt-bench</code> scores <code>overall</code> from <strong>U</strong> (unsupervised), <strong>D</strong> (self-decision), and <strong>Q</strong> (quality), while tracking <strong>I</strong> (self-iteration) and <strong>C</strong> (cost) as diagnostics. Legacy forced Self-Loop (<code>L</code>) is retired. Any safety veto caps overall at <code>0</code> for 7 days.',
     },
     {
       no: '06',
@@ -596,7 +596,7 @@ const LIVE_SNAPSHOT = {
   mergedPrs: 679,
   autoMergedPrs: 645,
   ssBranches: 168,
-  profile: 'U3 D4 Q5 (I4 C4 L0)',
+  profile: 'U3 D4 Q5 (I4 C4)',
   rawOverall: 3,
   overallScore: 0,
   vetoNote: '5 secret-leak scan refusals blocked unsafe diffs in the last 7d, triggering the 7-day veto cap (overall = 0).',
@@ -613,7 +613,7 @@ const LIVE_SNAPSHOT = {
 };
 
 function renderOptimization(bench) {
-  const rows = bench.dims.map((d) => {
+  const rows = bench.dims.filter((d) => d.id !== 'L').map((d) => {
     const meta = DIM_META[d.id];
     const live = LIVE_SNAPSHOT.dims[d.id];
     return `<tr>
