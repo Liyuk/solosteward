@@ -139,7 +139,10 @@ function escapeRegExp(value: string): string {
 }
 
 export function bodyHasField(body: string, field: string): boolean {
-  const name = field.endsWith(':') ? field.slice(0, -1) : field;
+  if (typeof body !== 'string' || typeof field !== 'string') return false;
+  const trimmed = field.trim();
+  const name = (trimmed.endsWith(':') ? trimmed.slice(0, -1) : trimmed).trim();
+  if (!name) return false;
   return new RegExp(`^${escapeRegExp(name)}\\s*:`, 'mi').test(body);
 }
 
@@ -147,7 +150,7 @@ export function parseRequirementNumber(body: string): number | null {
   const match = body.match(/^Requirement:\s*#(\d+)\s*$/im);
   if (!match) return null;
   const num = Number(match[1]);
-  return Number.isFinite(num) ? num : null;
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
 export function parseTestField(body: string): string | null {
@@ -355,21 +358,28 @@ export function buildPrompt(issue: IntakeIssue): string {
     .trim();
 }
 
-function normalizeRepoPath(raw: string): string {
-  let normalized = posix.normalize(raw.replace(/\\/g, '/'));
-  while (normalized.startsWith('./')) {
-    normalized = normalized.slice(2);
+function normalizeRepoPath(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  let value = raw.trim().replace(/\\/g, '/');
+  if (!value) return null;
+  while (value.startsWith('/') || value.startsWith('./')) {
+    value = value.startsWith('/') ? value.slice(1) : value.slice(2);
+  }
+  if (!value) return null;
+  let normalized = posix.normalize(value);
+  while (normalized.startsWith('/') || normalized.startsWith('./')) {
+    normalized = normalized.startsWith('/') ? normalized.slice(1) : normalized.slice(2);
+  }
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+    return null;
   }
   return normalized;
-}
-
-function isOutsideRepoRoot(normalizedPath: string): boolean {
-  return normalizedPath === '..' || normalizedPath.startsWith('../') || normalizedPath.startsWith('/');
 }
 
 export function pathMatches(pattern: string, filePath: string): boolean {
   const normalizedPattern = normalizeRepoPath(pattern);
   const normalizedFile = normalizeRepoPath(filePath);
+  if (!normalizedPattern || !normalizedFile) return false;
   if (normalizedPattern.endsWith('/**')) {
     const prefix = normalizedPattern.slice(0, -3);
     return normalizedFile === prefix || normalizedFile.startsWith(`${prefix}/`);
@@ -385,16 +395,28 @@ export function mergeTier(
   changedPaths: readonly string[],
   settings: IntakeSettings,
 ): MergeTier {
-  const { autoPaths, safetyPaths } = settings.merge;
+  if (!Array.isArray(changedPaths) || changedPaths.length === 0) {
+    return "approve-first";
+  }
+  const autoPaths = settings?.merge?.autoPaths;
+  const safetyPaths = settings?.merge?.safetyPaths;
+  if (!Array.isArray(autoPaths) || !Array.isArray(safetyPaths)) {
+    return "approve-first";
+  }
+  const normalizedFiles: string[] = [];
   for (const filePath of changedPaths) {
+    const normalized = normalizeRepoPath(filePath);
+    if (!normalized) {
+      return "approve-first";
+    }
+    normalizedFiles.push(normalized);
+  }
+  for (const filePath of normalizedFiles) {
     if (safetyPaths.some((p) => pathMatches(p, filePath))) {
       return "approve-first";
     }
   }
-  for (const filePath of changedPaths) {
-    if (isOutsideRepoRoot(normalizeRepoPath(filePath))) {
-      return "approve-first";
-    }
+  for (const filePath of normalizedFiles) {
     if (!autoPaths.some((p) => pathMatches(p, filePath))) {
       return "approve-first";
     }
