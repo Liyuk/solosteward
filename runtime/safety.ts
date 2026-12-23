@@ -15,7 +15,7 @@ import type { LaneState, ProjectState, TokenUse } from './registry.ts';
 export const SAFETY_FILE = /^(?:\.githooks\/|.*(?:^|\/)(?:pre-push|limits|policy)(?:\.|$)|bin\/gh$|runtime\/lib\/guard[^/]*|\.github\/workflows\/|scripts\/check\.mjs$|runtime\/goals\.json$)/i;
 
 function normalizeSafetyPath(path: string): string {
-  const withSlashes = path.replace(/\\/g, '/');
+  const withSlashes = path.trim().replace(/\\/g, '/');
   if (!withSlashes) return '';
   return pathPosix.normalize(`/${withSlashes}`).replace(/^\/+/, '').replace(/\/+$/, '');
 }
@@ -117,6 +117,7 @@ export function tokenCount(
 }
 
 export function sumLaneTokens(tokens: readonly TokenUse[]): number {
+  if (!Array.isArray(tokens)) return 0;
   let sum = 0;
   for (const entry of tokens) sum += tokenCount(entry);
   return sum;
@@ -184,7 +185,8 @@ export function checkBudgetLimits(input: {
   nowMs: number;
 }): BudgetCheckResult {
   const limits = resolveBudgetLimits(input.config);
-  const laneInvocations = input.lane.tokens.length;
+  const tokens = Array.isArray(input.lane.tokens) ? input.lane.tokens : [];
+  const laneInvocations = tokens.length;
   if (laneInvocations >= limits.maxLaneInvocations) {
     return {
       tripped: true,
@@ -195,7 +197,7 @@ export function checkBudgetLimits(input: {
       reason: `budget circuit breaker tripped for lane ${input.lane.id} (invocations ${laneInvocations}/${limits.maxLaneInvocations})`,
     };
   }
-  const laneTokens = sumLaneTokens(input.lane.tokens);
+  const laneTokens = sumLaneTokens(tokens);
   if (laneTokens >= limits.maxLaneTokens) {
     return {
       tripped: true,
@@ -260,7 +262,11 @@ export type WorktreeMutation = {
 };
 
 function normalizeStatusLines(lines: readonly string[]): string[] {
-  return lines.map((line) => line.trimEnd()).filter(Boolean);
+  if (!Array.isArray(lines)) return [];
+  return lines
+    .filter((line): line is string => typeof line === 'string')
+    .map((line) => line.trimEnd())
+    .filter(Boolean);
 }
 
 function extractPorcelainPath(line: string): string {

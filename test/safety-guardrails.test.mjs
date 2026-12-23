@@ -23,6 +23,7 @@ import {
   recordDailyBudgetUsage,
   resolveBudgetLimits,
   safetyFiles,
+  sumLaneTokens,
   utcDateString,
 } from '../runtime/safety.ts';
 import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
@@ -640,17 +641,20 @@ test('safetyFiles normalizes backslashes and leading ./ segments before matching
   ]);
 });
 
-test('safetyFiles detects non-canonical POSIX safety paths with .., ., //, leading /, and backslashes', () => {
+test('safetyFiles detects non-canonical POSIX safety paths with .., ., //, leading /, backslashes, and whitespace', () => {
   const result = safetyFiles([
     'foo/../.github/workflows/ci.yml',
+    '  .github//workflows/ci.yml  ',
     'scripts//check.mjs',
     'runtime/./goals.json',
     '/.githooks/pre-push',
     '../bin/gh',
+    '  bin\\gh\t',
     'a/b/../../runtime\\lib\\guard-foo.ts',
     'runtime/goals.json/',
     '/',
     './',
+    '   ',
     '',
   ]);
   assert.deepEqual(result, [
@@ -661,4 +665,37 @@ test('safetyFiles detects non-canonical POSIX safety paths with .., ., //, leadi
     'runtime/lib/guard-foo.ts',
     'scripts/check.mjs',
   ]);
+});
+
+test('sumLaneTokens, checkBudgetLimits, and detectWorktreeMutation handle malformed inputs without throwing', () => {
+  for (const badTokens of [undefined, null, 'abc', 123, {}]) {
+    assert.equal(sumLaneTokens(badTokens), 0);
+    assert.deepEqual(
+      checkBudgetLimits({
+        lane: { id: 0, issue: 1, tokens: badTokens },
+        state: emptyState(1),
+        config: { maxLaneInvocations: 2, maxLaneTokens: 1000, maxDailyInvocations: 10, maxDailyTokens: 5000 },
+        nowMs: Date.parse('2026-12-22T05:00:00.000Z'),
+      }),
+      { tripped: false },
+    );
+  }
+
+  for (const badStatus of [undefined, null, ' M foo.ts', 42, {}]) {
+    const res = detectWorktreeMutation(
+      { head: 'abc123', status: badStatus },
+      { head: 'abc123', status: badStatus },
+    );
+    assert.equal(res.mutated, false);
+    assert.equal(res.headChanged, false);
+    assert.deepEqual(res.changedPaths, []);
+  }
+
+  const mixedEntries = detectWorktreeMutation(
+    { head: 'abc123', status: [null, 123, {}, '   '] },
+    { head: 'abc123', status: [undefined, ' M runtime/safety.ts', 456] },
+  );
+  assert.equal(mixedEntries.mutated, true);
+  assert.equal(mixedEntries.headChanged, false);
+  assert.deepEqual(mixedEntries.changedPaths, ['runtime/safety.ts']);
 });
