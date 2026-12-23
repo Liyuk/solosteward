@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { posix as pathPosix } from 'node:path';
 import type { ProjectConfig } from './project-config.ts';
 import type { LaneState, ProjectState, TokenUse } from './registry.ts';
 
@@ -14,7 +15,9 @@ import type { LaneState, ProjectState, TokenUse } from './registry.ts';
 export const SAFETY_FILE = /^(?:\.githooks\/|.*(?:^|\/)(?:pre-push|limits|policy)(?:\.|$)|bin\/gh$|runtime\/lib\/guard[^/]*|\.github\/workflows\/|scripts\/check\.mjs$|runtime\/goals\.json$)/i;
 
 function normalizeSafetyPath(path: string): string {
-  return path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+  const withSlashes = path.replace(/\\/g, '/');
+  if (!withSlashes) return '';
+  return pathPosix.normalize(`/${withSlashes}`).replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
 /** De-duplicated, sorted safety-file paths from a list of changed paths. */
@@ -126,8 +129,13 @@ function nonNegativeFinite(value: unknown): number {
   return 0;
 }
 
+const MAX_DATE_MS = 8.64e15;
+const DAY_MS = 86_400_000;
+
 function finiteTimestampMs(nowMs: number): number {
-  return typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  return typeof nowMs === 'number' && Number.isFinite(nowMs) && Math.abs(nowMs) <= MAX_DATE_MS - DAY_MS
+    ? nowMs
+    : Date.now();
 }
 
 export function utcDateString(nowMs: number): string {
