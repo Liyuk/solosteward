@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -38,7 +38,10 @@ test('renderGlobalSystemdUnit renders a systemd --user unit with supervise, rest
   assert.match(unit, /^StandardError=append:\/var\/log\/roundtable\/supervisor\.err\.log$/m);
   assert.match(unit, /^Environment=SOLOSTEWARD_SUPERVISOR=systemd$/m);
   assert.match(unit, /^Environment=ROUNDTABLE_SUPERVISOR=systemd$/m);
-  assert.match(unit, /^Environment="PATH=\/usr\/local\/bin:\/usr\/bin:\/bin:\/usr\/sbin:\/sbin"$/m);
+  assert.match(
+    unit,
+    new RegExp(`^Environment="PATH=/usr/local/bin:${join(homedir(), '.local', 'bin').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"$`, 'm'),
+  );
   assert.match(unit, /^WantedBy=default\.target$/m);
   assert.doesNotMatch(unit, /<[a-z-]+>/);
 });
@@ -160,7 +163,7 @@ test('renderGlobalSystemdUnit quotes/escapes ExecStart args, Environment PATH, a
   assert.match(unit, /^StandardError=append:\/var\/log\/100%%logs\/supervisor\.err\.log$/m);
   assert.match(
     unit,
-    /^Environment="PATH=\/opt\/node \\"bin\\"\\\\dir'100%%:\/usr\/bin:\/bin:\/usr\/sbin:\/sbin"$/m,
+    new RegExp(`^Environment="PATH=/opt/node \\\\"bin\\\\"\\\\\\\\dir'100%%:${join(homedir(), '.local', 'bin').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"$`, 'm'),
   );
 });
 
@@ -282,4 +285,112 @@ test('findTccProtectedFolder and checkMacosTccWarnings detect TCC folders and Ce
     paths: [{ label: 'repo checkout', path: join(home, 'Desktop', 'proj') }],
   });
   assert.deepEqual(linuxWarnings, []);
+});
+
+test('launchd plist and systemd unit PATH include Homebrew and ~/.local/bin and deduplicate entries', () => {
+  const extractPlistPath = (xml) => {
+    const match = /<key>PATH<\/key>\s*<string>([^<]+)<\/string>/.exec(xml);
+    assert.ok(match, 'expected PATH entry in plist');
+    return match[1].split(':');
+  };
+  const extractSystemdPath = (unit) => {
+    const match = /^Environment="PATH=([^"]+)"$/m.exec(unit);
+    assert.ok(match, 'expected PATH entry in systemd unit');
+    return match[1].split(':');
+  };
+  const assertUnique = (entries) => {
+    assert.equal(new Set(entries).size, entries.length, `expected unique PATH entries, got: ${entries.join(':')}`);
+  };
+
+  const home = '/Users/tester';
+  const localBin = join(home, '.local', 'bin');
+
+  // Custom node dir: all standard dirs appended in order, no duplicates.
+  const globalPlistCustom = extractPlistPath(renderGlobalLaunchdPlist({
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: '/opt/node/bin/node',
+    workingDirectory: join(home, '.solosteward'),
+    home,
+  }));
+  assert.deepEqual(globalPlistCustom, [
+    '/opt/node/bin',
+    localBin,
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ]);
+  assertUnique(globalPlistCustom);
+
+  // Per-workspace launchd plist also includes the same dirs.
+  const workspacePlist = extractPlistPath(renderLaunchdPlist({
+    workspace: '/ws',
+    releasesRoot: '/opt/pins',
+    nodePath: '/opt/homebrew/bin/node',
+    home,
+  }));
+  assert.deepEqual(workspacePlist, [
+    '/opt/homebrew/bin',
+    localBin,
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ]);
+  assertUnique(workspacePlist);
+
+  // Node in ~/.local/bin deduplicates localBin.
+  const plistLocalNode = extractPlistPath(renderGlobalLaunchdPlist({
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: join(localBin, 'node'),
+    workingDirectory: join(home, '.solosteward'),
+    home,
+  }));
+  assert.deepEqual(plistLocalNode, [
+    localBin,
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ]);
+  assertUnique(plistLocalNode);
+
+  // Node in /usr/local/bin deduplicates in systemd unit as well.
+  const systemdUnit = extractSystemdPath(renderGlobalSystemdUnit({
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: '/usr/local/bin/node',
+    home,
+  }));
+  assert.deepEqual(systemdUnit, [
+    '/usr/local/bin',
+    localBin,
+    '/opt/homebrew/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ]);
+  assertUnique(systemdUnit);
+
+  // Cellar node path is normalized before PATH construction and keeps Homebrew/local bins.
+  const cellarPlist = extractPlistPath(renderGlobalLaunchdPlist({
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: '/opt/homebrew/Cellar/node@24/24.20.0/bin/node',
+    workingDirectory: join(home, '.solosteward'),
+    home,
+  }));
+  assert.ok(cellarPlist.every((p) => !p.includes('/Cellar/')));
+  assert.ok(cellarPlist.includes('/opt/homebrew/bin'));
+  assert.ok(cellarPlist.includes('/usr/local/bin'));
+  assert.ok(cellarPlist.includes(localBin));
+  assertUnique(cellarPlist);
 });
