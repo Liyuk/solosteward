@@ -156,10 +156,12 @@ export async function handleInit(ctx: CliContext): Promise<number> {
     const settings = structuredClone(DEFAULT_SETTINGS);
     const e2eCommand = parsed.values['e2e-command'];
     if (typeof e2eCommand === 'string' && e2eCommand.trim()) {
-      settings.e2e.command = e2eCommand;
+      settings.e2e.command = e2eCommand.trim();
     }
     const required = parsed.values['required-check'];
-    const checks = Array.isArray(required) ? required.filter((n) => typeof n === 'string' && n.trim()) : [];
+    const checks = Array.isArray(required)
+      ? required.filter((n) => typeof n === 'string').map((n) => n.trim()).filter(Boolean)
+      : [];
     if (checks.length) settings.merge.requiredChecks = checks;
     await writeFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
   }
@@ -174,14 +176,26 @@ export async function handleInstall(ctx: CliContext): Promise<number> {
     stderr.write('solosteward install: --sha is required\n');
     return 2;
   }
-  const repoRoot = resolve(cwd, parsed.values.repo ?? '.');
+  const repoFlag = parsed.values.repo;
+  if (repoFlag !== undefined && !repoFlag.trim()) {
+    stderr.write('solosteward install: --repo must not be empty\n');
+    return 2;
+  }
+  const repoRoot = resolve(cwd, repoFlag !== undefined ? repoFlag.trim() : '.');
   try {
     await access(join(repoRoot, '.git'), constants.F_OK);
   } catch {
     stderr.write('solosteward install: not a git work tree\n');
     return 2;
   }
-  const releasesRoot = resolve(parsed.values.releases ?? defaultReleasesRoot(home, env));
+  const releasesFlag = parsed.values.releases;
+  if (releasesFlag !== undefined && !releasesFlag.trim()) {
+    stderr.write('solosteward install: --releases must not be empty\n');
+    return 2;
+  }
+  const releasesRoot = releasesFlag !== undefined
+    ? resolve(cwd, releasesFlag.trim())
+    : resolve(defaultReleasesRoot(home, env));
   if (await pinInstallIsCurrent(releasesRoot, sha)) {
     stdout.write(`solosteward install: ${sha} already active\n`);
     return 0;
@@ -195,7 +209,7 @@ export async function handleInstall(ctx: CliContext): Promise<number> {
 
 export async function handleAdd(ctx: CliContext): Promise<number> {
   const { cmd, parsed, cwd, home, stdout, stderr } = ctx;
-  const arg = parsed.positionals[1];
+  const arg = parsed.positionals[1]?.trim();
   if (!arg) {
     stderr.write('solosteward add: repository path or owner/repo is required\n');
     return 2;
@@ -258,7 +272,12 @@ export async function handleAdd(ctx: CliContext): Promise<number> {
 
 export async function handleStatus(ctx: CliContext): Promise<number> {
   const { cmd, parsed, workspaceFlag, cwd, home, entryPath, stdout, stderr, deps } = ctx;
-  if (!workspaceFlag) {
+  if (workspaceFlag !== undefined && workspaceFlag.trim() === '') {
+    stderr.write('solosteward status: --workspace must not be empty\n');
+    return 2;
+  }
+  const trimmedWorkspace = workspaceFlag?.trim();
+  if (!trimmedWorkspace) {
     const supFlag = await resolveSupervisorFlag(parsed.values.supervisor, cmd, stderr);
     if (!supFlag.ok) return supFlag.code;
     const { formatRegistryStatus } = await import('../supervisor.ts');
@@ -267,6 +286,6 @@ export async function handleStatus(ctx: CliContext): Promise<number> {
     );
     return 0;
   }
-  const workspace = await resolveWorkspace(cwd, workspaceFlag);
+  const workspace = await resolveWorkspace(cwd, trimmedWorkspace);
   return printStatus(workspace, entryPath, stdout, deps);
 }
