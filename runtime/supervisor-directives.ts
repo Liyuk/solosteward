@@ -151,7 +151,9 @@ function findClosingFence(text: string, start: number): number {
 }
 
 function optionalTrimmedString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+  if (typeof value !== 'string' || /[\r\n\0]/.test(value)) return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 function normalizeAction(item: unknown): SupervisorAction | null {
@@ -232,7 +234,7 @@ function normalizeAction(item: unknown): SupervisorAction | null {
     if (issue == null || !Array.isArray(row.children)) return null;
     const children: ChildSpec[] = [];
     for (const entry of row.children) {
-      if (!entry || typeof entry !== 'object') continue;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
       const spec = normalizeIssueSpec(entry as Record<string, unknown>);
       if (spec) children.push(spec);
     }
@@ -246,26 +248,34 @@ function normalizeAction(item: unknown): SupervisorAction | null {
   }
   if (row.type === 'upgrade') {
     if (typeof row.sha !== 'string' || !/^[0-9a-f]{7,64}$/i.test(row.sha)) return null;
+    const checkout = optionalTrimmedString(row.checkout);
     return {
       type: 'upgrade',
       sha: row.sha,
-      ...(typeof row.checkout === 'string' && row.checkout.trim() ? { checkout: row.checkout.trim() } : {}),
+      ...(checkout ? { checkout } : {}),
     };
   }
   return null;
 }
 
+function collapseWhitespace(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
 function normalizeIssueSpec(row: Record<string, unknown>): ChildSpec | null {
   const title = typeof row.title === 'string' ? oneLine(row.title, 200) : '';
   const body = typeof row.body === 'string' ? row.body.trim() : '';
-  const acceptance = typeof row.acceptance === 'string' && row.acceptance.trim()
-    ? row.acceptance.trim()
-    : undefined;
+  const rawAcceptance = typeof row.acceptance === 'string' ? collapseWhitespace(row.acceptance) : '';
+  const acceptance = rawAcceptance || undefined;
   if (!title || (!body && !acceptance)) return null;
   const files = Array.isArray(row.files)
-    ? row.files.filter((f): f is string => typeof f === 'string' && f.trim().length > 0).map((f) => f.trim()).slice(0, 8)
+    ? row.files
+        .filter((f): f is string => typeof f === 'string')
+        .map(collapseWhitespace)
+        .filter(Boolean)
+        .slice(0, 8)
     : typeof row.files === 'string'
-      ? row.files.split(',').map((f) => f.trim()).filter(Boolean).slice(0, 8)
+      ? row.files.split(',').map(collapseWhitespace).filter(Boolean).slice(0, 8)
       : [];
   return { title, body, files, ...(acceptance ? { acceptance } : {}) };
 }

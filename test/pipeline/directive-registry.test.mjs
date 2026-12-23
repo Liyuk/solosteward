@@ -128,3 +128,131 @@ test('cleanMemoryNote handles non-positive/non-finite max and avoids splitting s
   // Trailing space before dropped high surrogate is also trimmed
   assert.equal(cleanMemoryNote('abc 😀', 5), 'abc');
 });
+
+test('parseSupervisorDirectives ignores array entries inside split.children', () => {
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        {
+          type: 'split',
+          issue: 42,
+          children: [
+            ['not', 'an', 'object'],
+            { title: 'Valid child', body: 'Do the work', files: ['src/a.ts'] },
+          ],
+        },
+        {
+          type: 'split',
+          issue: 43,
+          children: [[]],
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = parseSupervisorDirectives(fenced);
+  assert.deepEqual(parsed, [
+    {
+      type: 'split',
+      issue: 42,
+      children: [{ title: 'Valid child', body: 'Do the work', files: ['src/a.ts'] }],
+    },
+  ]);
+});
+
+test('parseSupervisorDirectives collapses embedded newlines in files and acceptance without truncating acceptance', () => {
+  const longAcceptance = `${'Valid acceptance clause; '.repeat(12)}line two\r\n\tline three`;
+  assert.ok(longAcceptance.length > 240);
+  const expectedAcceptance = longAcceptance.replace(/\s+/g, ' ').trim();
+
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        {
+          type: 'create',
+          title: 'Create task',
+          body: 'Line 1\nLine 2',
+          files: ['src/a.ts\n\textra', '  src/b\r\n.ts  ', '  \n  '],
+          acceptance: longAcceptance,
+        },
+        {
+          type: 'split',
+          issue: 99,
+          children: [
+            {
+              title: 'Split child',
+              body: 'Details',
+              files: 'src/one.ts\nfoo,  src/two\r\nbar  , \t ',
+              acceptance: '  must pass\r\n  all checks\n  without truncation  ',
+            },
+          ],
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = parseSupervisorDirectives(fenced);
+  assert.deepEqual(parsed, [
+    {
+      type: 'create',
+      title: 'Create task',
+      body: 'Line 1\nLine 2',
+      files: ['src/a.ts extra', 'src/b .ts'],
+      acceptance: expectedAcceptance,
+    },
+    {
+      type: 'split',
+      issue: 99,
+      children: [
+        {
+          title: 'Split child',
+          body: 'Details',
+          files: ['src/one.ts foo', 'src/two bar'],
+          acceptance: 'must pass all checks without truncation',
+        },
+      ],
+    },
+  ]);
+});
+
+test('parseSupervisorDirectives omits project, slug, and upgrade.checkout containing newlines or NUL bytes', () => {
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        { type: 'promote', issue: 1, project: 'owner__repo\ninjected', slug: 'my-slug\r\nline' },
+        { type: 'promote', issue: 2, project: 'owner\0repo', slug: 'bad\0slug' },
+        { type: 'promote', issue: 3, project: '\nowner__repo', slug: 'my-slug\n' },
+        { type: 'promote', issue: 4, project: '  owner__repo  ', slug: '  my-slug  ' },
+        { type: 'upgrade', sha: '0123456', checkout: '/tmp/repo\nline' },
+        { type: 'upgrade', sha: '0123456', checkout: '/tmp/repo\rline' },
+        { type: 'upgrade', sha: '0123456', checkout: '/tmp/repo\0null' },
+        { type: 'upgrade', sha: '0123456', checkout: '  /tmp/repo  ' },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = parseSupervisorDirectives(fenced);
+  assert.deepEqual(parsed, [
+    { type: 'promote', issue: 1 },
+    { type: 'promote', issue: 2 },
+    { type: 'promote', issue: 3 },
+    { type: 'promote', issue: 4, project: 'owner__repo', slug: 'my-slug' },
+    { type: 'upgrade', sha: '0123456' },
+    { type: 'upgrade', sha: '0123456' },
+    { type: 'upgrade', sha: '0123456' },
+    { type: 'upgrade', sha: '0123456', checkout: '/tmp/repo' },
+  ]);
+  for (const idx of [0, 1, 2]) {
+    assert.equal('project' in parsed[idx], false);
+    assert.equal('slug' in parsed[idx], false);
+  }
+  for (const idx of [4, 5, 6]) {
+    assert.equal('checkout' in parsed[idx], false);
+  }
+});
