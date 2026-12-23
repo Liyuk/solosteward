@@ -37,6 +37,7 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
   const lexicalRoot = resolve(workRoot);
   const realRoot = await realpath(lexicalRoot);
   const rootStat = await lstat(realRoot);
+  if (!rootStat.isDirectory()) throw new TypeError(`workRoot must be a directory: ${workRoot}`);
   // A filesystem root would make every path "inside" (and `root + sep` is `//`): refuse it up front.
   for (const root of [lexicalRoot, realRoot]) {
     if (root === parse(root).root) throw new TypeError(`workRoot must not be a filesystem root: ${root}`);
@@ -45,6 +46,9 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
   async function resolveInside(...parts: string[]): Promise<string> {
     for (const part of parts) {
       if (typeof part !== 'string' || part === '' || part.includes('\0')) throw new PathEscapeError(`Invalid path segment: ${JSON.stringify(part)}`);
+    }
+    if (parts.length > 1 && parts.some((part) => isAbsolute(part))) {
+      throw new PathEscapeError(`Absolute path segment not allowed with multiple segments: ${parts.join('/')}`);
     }
     const lexical = parts.length === 1 && isAbsolute(parts[0]) ? resolve(parts[0]) : resolve(lexicalRoot, ...parts);
     if (!within(lexicalRoot, lexical)) throw new PathEscapeError(`Path escapes the work root: ${parts.join('/')}`);
@@ -151,7 +155,11 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** Issue ids become file names, so only a conservative character set is allowed. */
 export function assertSafeId(id: unknown): string {
-  const text = String(id);
-  if (!SAFE_ID.test(text) || text.includes('..')) throw new PathEscapeError(`Unsafe id: ${JSON.stringify(text)}`);
-  return text;
+  if (typeof id === 'number') {
+    if (!Number.isSafeInteger(id) || id < 0) throw new PathEscapeError(`Unsafe id: ${id}`);
+    return String(id);
+  }
+  if (typeof id !== 'string') throw new PathEscapeError(`Unsafe id type: ${typeof id}`);
+  if (!SAFE_ID.test(id) || id.includes('..')) throw new PathEscapeError(`Unsafe id: ${JSON.stringify(id)}`);
+  return id;
 }
