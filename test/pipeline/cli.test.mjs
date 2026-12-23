@@ -782,3 +782,112 @@ test('solosteward add warns on macOS when checkout is inside ~/Documents, ~/Desk
   assert.equal(linuxCode, 0);
   assert.equal(err, '');
 });
+
+test('install rejects blank or whitespace --repo and --releases and resolves relative --releases against ctx.cwd', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'rt-install-hardening-'));
+  const repo = join(base, 'repo');
+  mkdirSync(repo, { recursive: true });
+  gitInit(repo);
+  writeFileSync(join(repo, 'marker.txt'), 'v1\n');
+  execFileSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'add', 'marker.txt'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-q', '-m', 'add marker'], { cwd: repo });
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+
+  for (const blank of ['', '   ']) {
+    let err = '';
+    const code = await main(['install', '--sha', sha, '--repo', blank], {
+      cwd: repo,
+      stdout: { write: () => {} },
+      stderr: { write: (s) => { err += s; } },
+    });
+    assert.equal(code, 2);
+    assert.match(err, /solosteward install: --repo must not be empty/);
+  }
+
+  for (const blank of ['', '   ']) {
+    let err = '';
+    const code = await main(['install', '--sha', sha, '--repo', repo, '--releases', blank], {
+      cwd: base,
+      stdout: { write: () => {} },
+      stderr: { write: (s) => { err += s; } },
+    });
+    assert.equal(code, 2);
+    assert.match(err, /solosteward install: --releases must not be empty/);
+  }
+
+  let out = '';
+  let err = '';
+  const code = await main(['install', '--sha', sha, '--repo', '  repo  ', '--releases', '  rel-dir  '], {
+    cwd: base,
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: (s) => { err += s; } },
+  });
+  assert.equal(code, 0, err);
+  assert.match(out, new RegExp(`active pin ${sha}`));
+  const expectedReleases = join(base, 'rel-dir');
+  assert.equal(await readActiveSha(expectedReleases), sha);
+  assert.equal(existsSync(join(process.cwd(), 'rel-dir')), false);
+});
+
+test('add rejects whitespace-only positional target with exit code 2', async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), 'rt-add-blank-'));
+  const home = mkdtempSync(join(tmpdir(), 'rt-add-blank-home-'));
+  gitInit(repo);
+  t.after(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  let err = '';
+  const code = await main(['add', '   '], {
+    home,
+    cwd: repo,
+    stdout: { write: () => {} },
+    stderr: { write: (s) => { err += s; } },
+  });
+  assert.equal(code, 2);
+  assert.match(err, /solosteward add: repository path or owner\/repo is required/);
+});
+
+test('init trims --e2e-command and --required-check values written to settings.json', async (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'rt-cli-init-trim-'));
+  gitInit(workspace);
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+
+  const code = await main([
+    'init',
+    '--workspace', workspace,
+    '--e2e-command', '  npm test  ',
+    '--required-check', '  ci  ',
+    '--required-check', '   ',
+    '--required-check', '  e2e\t',
+  ], { stdout: { write: () => {} } });
+  assert.equal(code, 0);
+  const settings = JSON.parse(readFileSync(join(workspace, '.roundtable', 'settings.json'), 'utf8'));
+  assert.equal(settings.e2e.command, 'npm test');
+  assert.deepEqual(settings.merge.requiredChecks, ['ci', 'e2e']);
+});
+
+test('status rejects blank or whitespace --workspace with exit code 2 and trims non-blank value', async (t) => {
+  const layout = pinLayout(t);
+  for (const blank of ['', '   ']) {
+    let err = '';
+    const code = await main(['status', '--workspace', blank], {
+      entryPath: layout.entryPath,
+      stdout: { write: () => {} },
+      stderr: { write: (s) => { err += s; } },
+    });
+    assert.equal(code, 2);
+    assert.match(err, /solosteward status: --workspace must not be empty/);
+  }
+
+  let out = '';
+  const code = await main(['status', '--workspace', `  ${layout.workspace}  `], {
+    entryPath: layout.entryPath,
+    stdout: { write: (s) => { out += s; } },
+    stderr: { write: () => {} },
+  });
+  assert.equal(code, 0);
+  assert.match(out, /^version: /m);
+});
