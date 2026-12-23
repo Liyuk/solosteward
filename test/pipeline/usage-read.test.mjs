@@ -11,6 +11,7 @@ import {
   formatPollCycleLine,
   isoWeekKey,
   parseWeeklyUsagePercent,
+  parseWeeklyUsageResetKey,
   readWeeklyUsage,
   runLoop,
   usagePauseJournalId,
@@ -173,4 +174,91 @@ test('readWeeklyUsage spawn uses --json and parses grok 2.0.13 payload', async (
   });
   assert.equal(snapshot.percent, 44.5);
   assert.equal(snapshot.windowKey, '2026-02-01');
+});
+
+test('parseWeeklyUsagePercent rejects arrays, non-plain objects, inherited keys, non-finite, and negatives', () => {
+  assert.equal(parseWeeklyUsagePercent(Object.assign([], { usedPercent: 10 })), null);
+  assert.equal(parseWeeklyUsagePercent({ plan: Object.assign([], { weeklyLimit: { percent: 10 } }) }), null);
+  assert.equal(parseWeeklyUsagePercent({ plan: { weeklyLimit: Object.assign([], { percent: 10 }) } }), null);
+
+  assert.equal(parseWeeklyUsagePercent(Object.assign(new Date(), { usedPercent: 10 })), null);
+  assert.equal(parseWeeklyUsagePercent({ plan: Object.assign(new Map(), { weeklyLimit: { percent: 10 } }) }), null);
+  assert.equal(parseWeeklyUsagePercent({ plan: { weeklyLimit: Object.assign(new Set(), { percent: 10 }) } }), null);
+
+  assert.equal(parseWeeklyUsagePercent(Object.create({ usedPercent: 10 })), null);
+  assert.equal(parseWeeklyUsagePercent({ plan: Object.create({ weeklyLimit: { percent: 10 } }) }), null);
+  assert.equal(parseWeeklyUsagePercent({ plan: { weeklyLimit: Object.create({ percent: 10 }) } }), null);
+
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.01, -10]) {
+    assert.equal(parseWeeklyUsagePercent({ usedPercent: bad }), null);
+    assert.equal(parseWeeklyUsagePercent({ plan: { weeklyLimit: { percent: bad } } }), null);
+    assert.equal(parseWeeklyUsagePercent({ usedPercent: bad, plan: { weeklyLimit: { percent: 42 } } }), 42);
+  }
+
+  assert.equal(parseWeeklyUsagePercent({ usedPercent: 0 }), 0);
+  const nullProto = Object.create(null);
+  nullProto.usedPercent = 15.5;
+  assert.equal(parseWeeklyUsagePercent(nullProto), 15.5);
+});
+
+test('parseWeeklyUsageResetKey rejects arrays and inherited keys', () => {
+  assert.equal(parseWeeklyUsageResetKey(Object.assign([], { resetsAt: '2026-06-01' })), null);
+  assert.equal(parseWeeklyUsageResetKey({ plan: Object.assign([], { weeklyLimit: { resetAt: '2026-06-01' } }) }), null);
+  assert.equal(parseWeeklyUsageResetKey({ plan: { weeklyLimit: Object.assign([], { resetAt: '2026-06-01' }) } }), null);
+
+  assert.equal(parseWeeklyUsageResetKey(Object.create({ resetsAt: '2026-06-01' })), null);
+  assert.equal(parseWeeklyUsageResetKey({ plan: Object.create({ weeklyLimit: { resetAt: '2026-06-01' } }) }), null);
+  assert.equal(parseWeeklyUsageResetKey({ plan: { weeklyLimit: Object.create({ resetAt: '2026-06-01' }) } }), null);
+
+  const nullProto = Object.create(null);
+  nullProto.resetsAt = ' 2026-07-01 ';
+  assert.equal(parseWeeklyUsageResetKey(nullProto), '2026-07-01');
+});
+
+test('usageShouldPause fails closed for null, non-finite, or negative percent and non-finite threshold', () => {
+  assert.equal(usageShouldPause(null, 90), true);
+  assert.equal(usageShouldPause(Number.NaN, 90), true);
+  assert.equal(usageShouldPause(Number.POSITIVE_INFINITY, 90), true);
+  assert.equal(usageShouldPause(Number.NEGATIVE_INFINITY, 90), true);
+  assert.equal(usageShouldPause(-1, 90), true);
+
+  assert.equal(usageShouldPause(10, Number.NaN), true);
+  assert.equal(usageShouldPause(10, Number.POSITIVE_INFINITY), true);
+  assert.equal(usageShouldPause(10, Number.NEGATIVE_INFINITY), true);
+
+  assert.equal(usageShouldPause(0, 90), false);
+  assert.equal(usageShouldPause(89.9, 90), false);
+  assert.equal(usageShouldPause(90, 90), true);
+  assert.equal(usageShouldPause(95, 90), true);
+});
+
+test('readWeeklyUsage normalizes non-finite and negative ctx.usagePercent results to null', async (t) => {
+  const layout = pinLayout(t);
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1]) {
+    const snap = await readWeeklyUsage({
+      ...layout,
+      usagePercent: async () => bad,
+    });
+    assert.equal(snap.percent, null);
+    assert.equal(usageShouldPause(snap.percent, 90), true);
+  }
+  const zeroSnap = await readWeeklyUsage({
+    ...layout,
+    usagePercent: async () => 0,
+  });
+  assert.equal(zeroSnap.percent, 0);
+  const validSnap = await readWeeklyUsage({
+    ...layout,
+    usagePercent: async () => 33.3,
+  });
+  assert.equal(validSnap.percent, 33.3);
+});
+
+test('isoWeekKey falls back to current date for invalid Date inputs', () => {
+  const expected = isoWeekKey(new Date());
+  assert.match(expected, /^\d{4}-W\d{2}$/);
+  assert.equal(isoWeekKey(new Date('invalid')), expected);
+  assert.equal(isoWeekKey(/** @type {any} */ (null)), expected);
+  assert.equal(isoWeekKey(/** @type {any} */ ('2026-01-15')), expected);
+  assert.equal(isoWeekKey(new Date('2026-01-15T12:00:00Z')), '2026-W03');
 });
