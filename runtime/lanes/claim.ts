@@ -60,11 +60,10 @@ export async function release(forge: LaneForge, lane: LaneState): Promise<void> 
   resetLane(lane);
 }
 
-const MAX_DATE_MS = 8.64e15;
-
-function safeIso(ms: number | undefined): string | undefined {
-  if (ms == null || !Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return undefined;
-  return new Date(ms).toISOString();
+function toIsoTimestamp(now: number | undefined): string | undefined {
+  if (typeof now !== 'number' || !Number.isFinite(now)) return undefined;
+  const date = new Date(now);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
 export async function block(
@@ -80,22 +79,23 @@ export async function block(
   const issue = lane.issue;
   const title = lane.title;
   const laneId = lane.id;
-  lane.lastLog = oneLine(reason);
+  const normalizedReason = oneLine(reason) || 'blocked';
+  lane.lastLog = normalizedReason;
   lane.stage = 'blocked';
   if (issue != null) {
     await forge.addLabels(issue, ['ss:blocked']);
     for (const label of ['ss:wip', 'ss:go', 'rt:wip', 'rt:go']) {
       try { await forge.removeLabels(issue, [label]); } catch { /* already gone */ }
     }
-    await forge.comment(issue, blockedNote(reason));
-    const at = safeIso(now);
+    await forge.comment(issue, blockedNote(normalizedReason));
+    const at = toIsoTimestamp(now);
     inbox?.enqueue({
       kind: 'block',
       issue,
       slug,
       laneId,
       title,
-      reason: oneLine(reason),
+      reason: normalizedReason,
       createdAt: at,
     });
     if (stateDir) {
@@ -103,7 +103,7 @@ export async function block(
         stateDir,
         category,
         ref: `#${issue}`,
-        reason,
+        reason: normalizedReason,
         source: 'self',
         kind: 'pause',
         internalized: 'no',
@@ -126,11 +126,13 @@ export async function resolveCycleInbox(
 export async function applyQuota(deps: LaneCycleDeps, nowMs: () => number, log: (line: string) => void): Promise<boolean> {
   const { config, state } = deps;
   const rawNow = nowMs();
-  const now = Number.isFinite(rawNow) && Math.abs(rawNow) <= MAX_DATE_MS ? rawNow : Date.now();
+  const now = typeof rawNow === 'number' && Number.isFinite(rawNow) && Number.isFinite(new Date(rawNow).getTime())
+    ? rawNow
+    : Date.now();
   if (state.pauseUntil && Date.parse(state.pauseUntil) > now) return true;
   const cacheMs = 5 * 60 * 1000;
-  const checkedAt = state.usageCheckedAt ? Date.parse(state.usageCheckedAt) : NaN;
-  const fresh = Number.isFinite(checkedAt) && now - checkedAt >= 0 && now - checkedAt < cacheMs;
+  const checkedMs = state.usageCheckedAt ? Date.parse(state.usageCheckedAt) : NaN;
+  const fresh = Number.isFinite(checkedMs) && checkedMs <= now && now - checkedMs < cacheMs;
   let probe = fresh ? state.usageCache : null;
   if (!fresh) {
     try {
@@ -260,7 +262,7 @@ export async function claimFree(
       log(`lane ${free.id} failed to claim #${issue.number}: ${oneLine(err instanceof Error ? err.message : String(err))}`);
       continue;
     }
-    issue.labels = [...issue.labels, 'ss:wip'];
+    issue.labels = [...(Array.isArray(issue.labels) ? issue.labels : []), 'ss:wip'];
     assign(free, issue, now);
     held.add(issue.number);
     log(`lane ${free.id} claimed #${issue.number}`);
