@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { checksPhase, matchesRequiredCheck } from '../../runtime/lanes.ts';
-import { describeFailedChecks } from '../../runtime/lanes/checks.ts';
+import {
+  boundReviewDiff,
+  describeFailedChecks,
+  isUnassignedCancelled,
+  MAX_REVIEW_DIFF_BYTES,
+  summarizeDiffStat,
+} from '../../runtime/lanes/checks.ts';
 
 test('matchesRequiredCheck accepts exact and matrix-suffixed names', () => {
   assert.equal(matchesRequiredCheck('check', 'check'), true);
@@ -92,4 +98,130 @@ test('describeFailedChecks ignores blank/non-string required entries and guards 
     { name: 'ci', status: 'completed', conclusion: 'failure', runId: '1' },
   ], null, forge);
   assert.deepEqual(res4, { summary: 'required CI failed', brief: 'required CI failed' });
+});
+
+test('matchesRequiredCheck trims required and never matches blank against " (" prefix', () => {
+  assert.equal(matchesRequiredCheck('check', '  check  '), true);
+  assert.equal(matchesRequiredCheck('check (ubuntu-latest)', '  check  '), true);
+  assert.equal(matchesRequiredCheck(' (ubuntu-latest)', ''), false);
+  assert.equal(matchesRequiredCheck(' (ubuntu-latest)', '   '), false);
+  assert.equal(checksPhase([
+    { name: ' (ubuntu-latest)', status: 'completed', conclusion: 'failure' },
+  ], ['   ']), 'green');
+  assert.equal(checksPhase([
+    { name: 'ci (linux)', status: 'completed', conclusion: 'success' },
+  ], ['  ci  ']), 'green');
+});
+
+test('isUnassignedCancelled treats whitespace-only runnerName as unassigned', () => {
+  assert.equal(isUnassignedCancelled({
+    name: 'ci',
+    status: 'completed',
+    conclusion: 'cancelled',
+    runnerName: '   ',
+  }), true);
+  assert.equal(isUnassignedCancelled({
+    name: 'ci',
+    status: 'completed',
+    conclusion: 'failure',
+    runnerName: '\t  ',
+    stepsCount: 0,
+  }), true);
+  assert.equal(isUnassignedCancelled({
+    name: 'ci',
+    status: 'completed',
+    conclusion: 'cancelled',
+    runnerName: '   ',
+    stepsCount: 2,
+  }), false);
+  assert.equal(isUnassignedCancelled({
+    name: 'ci',
+    status: 'completed',
+    conclusion: 'cancelled',
+    runnerName: 'ubuntu-latest',
+    stepsCount: 0,
+  }), false);
+});
+
+test('describeFailedChecks trims runId and skips forge.failedLog when blank', async () => {
+  const calls = [];
+  const forge = {
+    async failedLog(runId) {
+      calls.push(runId);
+      return `log for ${runId}`;
+    },
+  };
+  const res = await describeFailedChecks([
+    { name: 'lint', status: 'completed', conclusion: 'failure', runId: '   ' },
+    { name: 'build', status: 'completed', conclusion: 'failure', runId: '  42  ' },
+    { name: 'unit', status: 'completed', conclusion: 'failure', runId: '' },
+  ], ['lint', 'build', 'unit'], forge);
+
+  assert.deepEqual(calls, ['42']);
+  assert.equal(res.summary, 'Check lint (failure)\n\nCheck build (failure):\nlog for 42\n\nCheck unit (failure)');
+  assert.equal(res.brief, 'lint, build, unit: log for 42');
+});
+
+test('summarizeDiffStat handles CRLF diffs including binary patches', () => {
+  const crlfDiff = [
+    'diff --git a/src/app.ts b/src/app.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/app.ts',
+    '+++ b/src/app.ts',
+    '@@ -1,2 +1,3 @@',
+    ' const a = 1;',
+    '-const b = 2;',
+    '+const b = 3;',
+    '+const c = 4;',
+    'diff --git a/assets/logo.bin b/assets/logo.bin',
+    'GIT binary patch',
+    'literal 10',
+    'abc',
+    '',
+  ].join('\r\n');
+
+  const stat = summarizeDiffStat(crlfDiff);
+  assert.equal(
+    stat,
+    [
+      ' src/app.ts | 3 (+2/-1)',
+      ' assets/logo.bin | Bin',
+      ' 2 files changed, 2 insertions(+), 1 deletions(-)',
+    ].join('\n'),
+  );
+});
+
+test('boundReviewDiff collapses deleted files in CRLF diffs', () => {
+  const deletedLines = Array.from({ length: 40 }, (_, i) => `-line ${i + 1}`);
+  const crlfDiff = [
+    'diff --git a/old.txt b/old.txt',
+    'index 1111111..0000000',
+    '--- a/old.txt',
+    '+++ /dev/null',
+    '@@ -1,40 +0,0 @@',
+    ...deletedLines,
+    '',
+  ].join('\r\n');
+
+  const bounded = boundReviewDiff(crlfDiff, 250);
+  assert.match(bounded, /^diff --git a\/old\.txt b\/old\.txt\n/);
+  assert.match(bounded, /\[deleted file hunk collapsed \(40 deleted lines\)/);
+});
+
+test('boundReviewDiff handles non-finite, non-positive, and fractional maxBytes', () => {
+  const smallDiff = 'diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-a\n+b\n';
+  assert.equal(boundReviewDiff(smallDiff, 0), '');
+  assert.equal(boundReviewDiff(smallDiff, -1), '');
+  assert.equal(boundReviewDiff(smallDiff, -100), '');
+  assert.equal(boundReviewDiff(smallDiff, 0.9), '');
+
+  const bigDiff = 'diff --git a/big.txt b/big.txt\n@@ -1 +1 @@\n' + '+x\n'.repeat(MAX_REVIEW_DIFF_BYTES / 2);
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const out = boundReviewDiff(bigDiff, bad);
+    assert.ok(out.includes(`exceeded ${MAX_REVIEW_DIFF_BYTES} byte inline limit`), `expected fallback limit for ${bad}`);
+    assert.ok(Buffer.byteLength(out, 'utf8') <= MAX_REVIEW_DIFF_BYTES);
+  }
+
+  const tiny = boundReviewDiff(smallDiff, 10.9);
+  assert.ok(Buffer.byteLength(tiny, 'utf8') <= 10);
 });

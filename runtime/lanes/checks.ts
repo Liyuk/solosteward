@@ -19,17 +19,19 @@ export const MAX_CI_RERUNS = 3;
 /** Exact name, or GitHub Actions matrix suffix (`check` ↔ `check (ubuntu-latest)`). */
 export function matchesRequiredCheck(checkName: string, required: string): boolean {
   if (typeof checkName !== 'string' || typeof required !== 'string') return false;
-  if (!required.trim()) return false;
-  return checkName === required || checkName.startsWith(`${required} (`);
+  const trimmed = required.trim();
+  if (!trimmed) return false;
+  return checkName === trimmed || checkName.startsWith(`${trimmed} (`);
 }
 
 /** True when GitHub cancelled or failed a job before a hosted runner picked it up (empty runner name / 0 steps). */
 export function isUnassignedCancelled(check: CheckCard): boolean {
   if (check.status !== 'completed') return false;
   if (check.conclusion !== 'cancelled' && check.conclusion !== 'failure') return false;
-  if (check.runnerName && check.runnerName.length > 0) return false;
+  const runnerName = typeof check.runnerName === 'string' ? check.runnerName.trim() : check.runnerName;
+  if (runnerName && runnerName.length > 0) return false;
   if (check.stepsCount != null && check.stepsCount > 0) return false;
-  return check.runnerName === '' || check.runnerName === null || check.stepsCount === 0;
+  return runnerName === '' || runnerName === null || check.stepsCount === 0;
 }
 
 export function checksPhase(checks: CheckCard[], required: readonly string[]): 'pending' | 'red' | 'green' {
@@ -75,9 +77,10 @@ export async function describeFailedChecks(
   let firstExcerpt = '';
   for (const check of failing) {
     let excerpt = '';
-    if (check.runId) {
+    const runId = typeof check.runId === 'string' ? check.runId.trim() : '';
+    if (runId) {
       try {
-        excerpt = clipRedacted(await forge.failedLog(check.runId));
+        excerpt = clipRedacted(await forge.failedLog(runId));
       } catch {
         excerpt = '';
       }
@@ -98,7 +101,7 @@ function stripCr(line: string): string {
 }
 
 function isDeletedFileBlock(block: string): boolean {
-  for (const rawLine of block.split('\n')) {
+  for (const rawLine of block.split(/\r?\n/)) {
     const line = stripCr(rawLine);
     if (line.startsWith('@@ ')) break;
     if (line.startsWith('deleted file mode ') || line === '+++ /dev/null') return true;
@@ -107,7 +110,7 @@ function isDeletedFileBlock(block: string): boolean {
 }
 
 function summarizeDeletedFileBlock(block: string): string {
-  const lines = block.split('\n');
+  const lines = block.split(/\r?\n/);
   const header = stripCr(lines[0] ?? '');
   let inHunk = false;
   let deletedLines = 0;
@@ -216,7 +219,7 @@ export function summarizeDiffStat(diff: string): string {
   let totalAdds = 0;
   let totalDels = 0;
   for (const block of blocks) {
-    const lines = block.split('\n');
+    const lines = block.split(/\r?\n/);
     const file = extractDiffStatFile(lines[0]);
     let adds = 0;
     let dels = 0;
@@ -256,9 +259,9 @@ export function summarizeDiffStat(diff: string): string {
  * truncates any remaining excess with a clear note pointing to `git diff`.
  */
 export function boundReviewDiff(diff: string, maxBytes = MAX_REVIEW_DIFF_BYTES): string {
-  if (Number.isNaN(maxBytes) || maxBytes <= 0) return '';
-  if (maxBytes === Infinity) return diff;
-  const limit = Math.floor(maxBytes);
+  const effectiveMax = Number.isFinite(maxBytes) ? maxBytes : MAX_REVIEW_DIFF_BYTES;
+  if (effectiveMax <= 0) return '';
+  const limit = Math.floor(effectiveMax);
   if (limit <= 0) return '';
 
   const originalBytes = Buffer.byteLength(diff, 'utf8');
