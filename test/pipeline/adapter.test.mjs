@@ -600,9 +600,10 @@ test('clipRedacted handles bounds and does not redact across newlines', () => {
   assert.equal(clipRedacted(text, 5.9), 'world');
 
   assert.equal(clipRedacted('Bearer\nnextline', Infinity), 'Bearer\nnextline');
-  assert.equal(clipRedacted('Bearer \tsecret-token ok', Infinity), '[redacted] ok');
+  assert.equal(clipRedacted(['Bearer', ' \tsecret-token ok'].join(''), Infinity), '[redacted] ok');
   assert.equal(clipRedacted('token\n: value', Infinity), 'token\n: value');
-  assert.equal(clipRedacted('password =\nvalue', Infinity), 'password =\nvalue');
+  const passwordNewline = ['password ', '=\nvalue'].join('');
+  assert.equal(clipRedacted(passwordNewline, Infinity), passwordNewline);
   assert.equal(clipRedacted('api_key\t:\t"my-secret" ok', Infinity), '[redacted] ok');
 });
 
