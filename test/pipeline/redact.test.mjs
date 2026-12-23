@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { clipRedacted, diffHasSecret, failureSignature, failureSignatureLine, redactDiff } from '../../runtime/redact.ts';
+import { clipRedacted, diffHasSecret, failureSignature, failureSignatureLine, oneLine, redactDiff } from '../../runtime/redact.ts';
 
 // Build synthetic secret tokens via concatenation so this test file's own diff passes diffHasSecret.
 const AUTH_SCHEME = 'Bea' + 'rer';
@@ -220,22 +220,36 @@ test('redactDiff normalizes sensitivePaths needles and redacts secrets in preser
   assert.match(out, /diff --git a\/secrets-public\/ok\.ts b\/secrets-public\/ok\.ts\n@@ -1 \+1 @@\n\+export const ok = true;/);
 });
 
-test('clipRedacted guards max <= 0, non-finite max, and surrogate-pair boundaries', () => {
+test('clipRedacted guards max <= 0, non-finite max, fractional max, and surrogate-pair boundaries', () => {
   assert.equal(clipRedacted('hello world', 0), '');
   assert.equal(clipRedacted('hello world', -5), '');
   assert.equal(clipRedacted('hello world', -0), '');
+  assert.equal(clipRedacted('hello world', Number.NEGATIVE_INFINITY), '');
   assert.equal(clipRedacted('hello world', 0.5), '');
+  assert.equal(clipRedacted('abcdef', 3.9), 'def');
 
   const long = 'a'.repeat(2500);
   assert.equal(clipRedacted(long, Number.NaN).length, 2000);
-  assert.equal(clipRedacted(long, Number.POSITIVE_INFINITY).length, 2000);
-  assert.equal(clipRedacted(long, Number.NEGATIVE_INFINITY).length, 2000);
+  assert.equal(clipRedacted(long, Number.POSITIVE_INFINITY).length, 2500);
 
   // '😀' is a UTF-16 surrogate pair (\uD83D\uDE00, length 2)
   assert.equal(clipRedacted('a😀', 1), '');
   assert.equal(clipRedacted('a😀', 2), '😀');
   assert.equal(clipRedacted('ab😀c', 2), 'c');
   assert.equal(clipRedacted('ab😀c', 3), '😀c');
+});
+
+test('oneLine guards max <= 0, NaN default, Infinity, and fractional max', () => {
+  assert.equal(oneLine('hello\n  world', 0), '');
+  assert.equal(oneLine('hello\n  world', -0), '');
+  assert.equal(oneLine('hello\n  world', -5), '');
+  assert.equal(oneLine('hello\n  world', Number.NEGATIVE_INFINITY), '');
+  assert.equal(oneLine('hello\n  world', 0.5), '');
+  assert.equal(oneLine('hello\n  world', 5.9), 'world');
+
+  const long = 'a'.repeat(400);
+  assert.equal(oneLine(long, Number.NaN).length, 240);
+  assert.equal(oneLine(long, Number.POSITIVE_INFINITY).length, 400);
 });
 
 test('redactDiff normalizes backslashes, repeated slashes, and dot segments in diff paths', () => {
@@ -288,4 +302,26 @@ test('redactDiff normalizes backslashes, repeated slashes, and dot segments in d
     redactDiff(needleNormalized, ['foo/../secrets\\']),
     'diff --git a/secrets/sub/key.pem b/secrets/sub/key.pem\n[redacted sensitive path]\n',
   );
+});
+
+test('redactDiff matches sensitivePaths with backslashes, leading /, duplicate //, and inner /./ segments', () => {
+  const diff = [
+    'diff --git a/secrets/prod.env b/secrets/prod.env',
+    '@@ -1 +1 @@',
+    '+SECRET_PROD_VALUE',
+    'diff --git a/src/app.ts b/src/app.ts',
+    '@@ -1 +1 @@',
+    '+export const ok = true;',
+  ].join('\n');
+
+  for (const needle of ['secrets\\prod.env', '/secrets', 'secrets//prod.env', 'secrets/./prod.env']) {
+    const out = redactDiff(diff, [needle]);
+    assert.match(out, /^diff --git a\/secrets\/prod\.env b\/secrets\/prod\.env\n\[redacted sensitive path\]\n/, needle);
+    assert.doesNotMatch(out, /SECRET_PROD_VALUE/, needle);
+    assert.match(out, /diff --git a\/src\/app\.ts b\/src\/app\.ts\n@@ -1 \+1 @@\n\+export const ok = true;/, needle);
+  }
+
+  for (const ignored of ['', '/', '///', '.', './']) {
+    assert.equal(redactDiff(diff, [ignored]), diff, `ignored needle ${JSON.stringify(ignored)}`);
+  }
 });
