@@ -245,6 +245,9 @@ test('doctor refuses non-finite, non-number, and out-of-range numeric limits', a
     ['usageCap', Infinity],
     ['usageCap', -Infinity],
     ['usageCap', '100'],
+    ['usageCap', ''],
+    ['usageCap', true],
+    ['usageCap', false],
     ['usageCap', null],
     ['usageCap', undefined],
     ['acceptanceRounds', 0],
@@ -305,6 +308,131 @@ test('doctor refuses unknown role modes', async (t) => {
     const { code, polled } = await runWith(layout, settings);
     assert.equal(code, CONFIG_REFUSAL, `expected refusal for role mode=${String(mode)}`);
     assert.equal(polled.value, false, `must not poll for role mode=${String(mode)}`);
+  }
+});
+
+test('normalizeSettings defaults blank-only or non-array merge.silentPaths to docs/**', () => {
+  for (const silentPaths of [undefined, null, 'docs/**', 123, {}, [], ['', '   '], [42, '']]) {
+    const settings = validSettings({
+      merge: { autoPaths: [], testGlobs: ['test/**'], safetyPaths: [], requiredChecks: ['check'], silentPaths },
+    });
+    const normalized = normalizeSettings(settings);
+    assert.deepEqual(normalized.merge.silentPaths, ['docs/**'], `silentPaths=${JSON.stringify(silentPaths)}`);
+  }
+  const mixed = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: ['  ', 'README.md', 42, 'docs/**'],
+    },
+  });
+  assert.deepEqual(normalizeSettings(mixed).merge.silentPaths, ['README.md', 'docs/**']);
+});
+
+test('doctor refuses non-array, blank, or non-string merge.requiredChecks and non-string e2e fields', async (t) => {
+  for (const requiredChecks of ['check', 123, {}, ['', '   '], ['check', '   '], ['check', 42]]) {
+    const layout = layoutFor(t);
+    const settings = validSettings({
+      merge: { autoPaths: [], testGlobs: ['test/**'], safetyPaths: [], requiredChecks },
+    });
+    const { code, polled } = await runWith(layout, settings);
+    assert.equal(code, CONFIG_REFUSAL, `requiredChecks=${JSON.stringify(requiredChecks)}`);
+    assert.equal(polled.value, false);
+  }
+  for (const badField of [123, {}, '   ']) {
+    const layout = layoutFor(t);
+    const settingsCmd = validSettings({ e2e: { command: badField, timeoutMs: 600000, checkName: 'e2e' } });
+    assert.equal((await runWith(layout, settingsCmd)).code, CONFIG_REFUSAL);
+    const settingsName = validSettings({ e2e: { command: 'echo ok', timeoutMs: 600000, checkName: badField } });
+    assert.equal((await runWith(layout, settingsName)).code, CONFIG_REFUSAL);
+  }
+});
+
+test('doctor refuses inherited, non-object, or non-string-model role entries', async (t) => {
+  for (const badRole of [null, true, 'dispatch', 123, []]) {
+    const layout = layoutFor(t);
+    const settings = validSettings({
+      roles: {
+        implementer: badRole,
+        reviewer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+        fixer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+      },
+    });
+    await assert.rejects(
+      () =>
+        doctor({
+          workspace: layout.workspace,
+          entryPath: layout.entryPath,
+          settings,
+          pathEntries: layout.pathEntries,
+        }),
+      (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+      `badRole=${JSON.stringify(badRole)}`,
+    );
+  }
+
+  const layout = layoutFor(t);
+  const protoRoles = Object.create({
+    implementer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+  });
+  protoRoles.reviewer = { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' };
+  protoRoles.fixer = { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' };
+  await assert.rejects(
+    () =>
+      doctor({
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: validSettings({ roles: protoRoles }),
+        pathEntries: layout.pathEntries,
+      }),
+    (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+  );
+
+  await assert.rejects(
+    () =>
+      doctor({
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: validSettings({
+          roles: {
+            implementer: { mode: 'dispatch', harness: 'grok', model: 123 },
+            reviewer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+            fixer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+          },
+        }),
+        pathEntries: layout.pathEntries,
+      }),
+    (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+  );
+});
+
+test('doctor refuses blank or non-string entryPath and workspace', async (t) => {
+  const layout = layoutFor(t);
+  for (const badPath of ['', '   ', null, undefined, 123]) {
+    await assert.rejects(
+      () =>
+        doctor({
+          workspace: layout.workspace,
+          entryPath: badPath,
+          settings: validSettings(),
+          pathEntries: layout.pathEntries,
+        }),
+      (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+      `entryPath=${String(badPath)}`,
+    );
+    await assert.rejects(
+      () =>
+        doctor({
+          workspace: badPath,
+          entryPath: layout.entryPath,
+          settings: validSettings(),
+          pathEntries: layout.pathEntries,
+        }),
+      (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL,
+      `workspace=${String(badPath)}`,
+    );
   }
 });
 
