@@ -33,16 +33,25 @@ function implementerBlockId(issueNumber: number, generation: number): string {
   return generation === 0 ? `block:implementer:${issueNumber}` : `block:implementer:${issueNumber}:${generation}`;
 }
 
+function normalizeImplementerCap(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1) {
+    return DEFAULT_IMPLEMENTER_ATTEMPTS;
+  }
+  return Math.floor(raw);
+}
+
 async function blockImplementerAtCap(
   ctx: RunContext,
   issueNumber: number,
   cap: number,
   generation: number,
 ): Promise<void> {
-  const workspace = ctx.workspace as string;
+  if (typeof ctx.workspace !== 'string') return;
+  const workspace = ctx.workspace.trim();
+  if (!workspace) return;
   const inbox = openInbox(workspace);
   await blockLabeled(
-    ctx,
+    { ...ctx, workspace },
     issueNumber,
     implementerBlockId(issueNumber, generation),
     'implementer_blocked',
@@ -53,12 +62,16 @@ async function blockImplementerAtCap(
 }
 
 export async function runImplementerPullRequest(ctx: RunContext, issueNumber: number): Promise<void> {
-  const workspace = ctx.workspace;
-  const forge = ctx.forge as ForgeClient;
-  const git = ctx.git as GitClient;
-  const spawn = ctx.spawn as ProcessSpawn;
-  const native = ctx.native as AdapterNativeRunner;
+  if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) return;
+  const rawWorkspace = ctx.workspace;
+  if (typeof rawWorkspace !== 'string') return;
+  const workspace = rawWorkspace.trim();
   if (!workspace) return;
+  const runCtx = workspace === rawWorkspace ? ctx : { ...ctx, workspace };
+  const forge = runCtx.forge as ForgeClient;
+  const git = runCtx.git as GitClient;
+  const spawn = runCtx.spawn as ProcessSpawn;
+  const native = runCtx.native as AdapterNativeRunner;
 
   const inbox = openInbox(workspace);
   const branch = issueBranchName(issueNumber);
@@ -71,30 +84,37 @@ export async function runImplementerPullRequest(ctx: RunContext, issueNumber: nu
     inbox,
     { id: `worktree:issue:${issueNumber}`, kind: 'worktree', body: { issue: issueNumber, branch } },
     async () => {
-      worktreePath = await git.ensureWorktree(issueNumber, branch);
+      const ensured = await git.ensureWorktree(issueNumber, branch);
+      worktreePath = typeof ensured === 'string' ? ensured.trim() : '';
     },
   );
   if (!worktreePath) {
-    worktreePath = await git.ensureWorktree(issueNumber, branch);
+    const ensured = await git.ensureWorktree(issueNumber, branch);
+    worktreePath = typeof ensured === 'string' ? ensured.trim() : '';
   }
+  if (!worktreePath) return;
 
   if (generation > 0 && git.resetToDefaultHead) {
     const reset = git.resetToDefaultHead;
     await runJournalStep(
       inbox,
       { id: `worktree:reset:${issueNumber}:${generation}`, kind: 'worktree_reset', body: { issue: issueNumber, branch, generation } },
-      async () => { worktreePath = await reset(issueNumber, branch); },
+      async () => {
+        const next = await reset(issueNumber, branch);
+        const trimmed = typeof next === 'string' ? next.trim() : '';
+        if (trimmed) worktreePath = trimmed;
+      },
     );
   }
 
-  const settings = ctx.settings;
-  const cap = settings.limits.implementerAttempts ?? DEFAULT_IMPLEMENTER_ATTEMPTS;
+  const settings = runCtx.settings;
+  const cap = normalizeImplementerCap(settings.limits.implementerAttempts);
   const implId = implementerStepId(issueNumber, generation);
 
   if (!skipImplementer) {
     const failsBeforeRun = implementerFailsSinceReset(inbox, issueNumber);
     if (failsBeforeRun >= cap) {
-      await blockImplementerAtCap(ctx, issueNumber, cap, generation);
+      await blockImplementerAtCap(runCtx, issueNumber, cap, generation);
       return;
     }
 
@@ -128,7 +148,7 @@ export async function runImplementerPullRequest(ctx: RunContext, issueNumber: nu
           body: implementerFailBody(issueNumber, result),
         });
         if (priorFails + 1 >= cap) {
-          await blockImplementerAtCap(ctx, issueNumber, cap, generation);
+          await blockImplementerAtCap(runCtx, issueNumber, cap, generation);
         }
         return;
       }
@@ -160,8 +180,8 @@ export async function runImplementerPullRequest(ctx: RunContext, issueNumber: nu
     });
   });
 
-  const fixerOutcome = await runFixerForRedHead(ctx, issueNumber, worktreePath);
+  const fixerOutcome = await runFixerForRedHead(runCtx, issueNumber, worktreePath);
   if (fixerOutcome === 'blocked' || fixerOutcome === 'failed') return;
 
-  await runReviewerPullRequest(ctx, issueNumber);
+  await runReviewerPullRequest(runCtx, issueNumber);
 }
