@@ -35,11 +35,17 @@ function isValidPercent(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+function normalizeWindowKey(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\r\n]+/g, ' ').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 function readUsageResetFromRecord(record: Record<string, unknown>): string | null {
   for (const key of USAGE_RESET_KEYS) {
     if (!Object.hasOwn(record, key)) continue;
-    const candidate = record[key];
-    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+    const cleaned = normalizeWindowKey(record[key]);
+    if (cleaned) return cleaned;
   }
   return null;
 }
@@ -79,12 +85,13 @@ export function weeklyUsagePauseReason(
   threshold: number,
   paused: boolean,
 ): string {
+  const valid = isValidPercent(percent) ? percent : null;
   if (!paused) {
-    return percent === null ? 'unknown' : `${percent}%`;
+    return valid === null ? 'unknown' : `${valid}%`;
   }
-  if (percent === null) return 'paused (weekly limit unknown)';
-  if (percent >= threshold) return `paused (${percent}% >= ${threshold}%)`;
-  return `paused (${percent}%)`;
+  if (valid === null) return 'paused (weekly limit unknown)';
+  if (Number.isFinite(threshold) && valid >= threshold) return `paused (${valid}% >= ${threshold}%)`;
+  return `paused (${valid}%)`;
 }
 
 export function usageShouldPause(percent: number | null, threshold: number): boolean {
@@ -144,7 +151,8 @@ function finishWeeklyUsageRead(
 
 export async function readWeeklyUsage(ctx: RunContext): Promise<WeeklyUsageSnapshot> {
   const at = ctx.usagePauseAt ?? new Date();
-  const windowFromAt = ctx.usagePauseWindowKey ?? weeklyUsagePauseWindowKey(null, at);
+  const windowOverride = normalizeWindowKey(ctx.usagePauseWindowKey);
+  const windowFromAt = windowOverride ?? weeklyUsagePauseWindowKey(null, at);
   if (ctx.usagePercent) {
     const raw = await ctx.usagePercent();
     return {
@@ -166,7 +174,7 @@ export async function readWeeklyUsage(ctx: RunContext): Promise<WeeklyUsageSnaps
   } catch {
     return finishWeeklyUsageRead(ctx, null, windowFromAt, 'spawn_failed');
   }
-  const windowFallback = ctx.usagePauseWindowKey ?? weeklyUsagePauseWindowKey(null, at);
+  const windowFallback = windowOverride ?? weeklyUsagePauseWindowKey(null, at);
   if (!stdout.trim()) {
     return finishWeeklyUsageRead(ctx, null, windowFallback, 'empty_output');
   }
@@ -177,7 +185,7 @@ export async function readWeeklyUsage(ctx: RunContext): Promise<WeeklyUsageSnaps
     return finishWeeklyUsageRead(ctx, null, windowFallback, 'invalid_json');
   }
   const percent = parseWeeklyUsagePercent(parsed);
-  const windowKey = ctx.usagePauseWindowKey ?? weeklyUsagePauseWindowKey(parsed, at);
+  const windowKey = windowOverride ?? weeklyUsagePauseWindowKey(parsed, at);
   if (percent === null) {
     return finishWeeklyUsageRead(ctx, null, windowKey, 'missing_percent');
   }
@@ -198,11 +206,13 @@ export function syncUsagePauseJournal(
   paused: boolean,
   percent: number | null,
 ): void {
+  const safeWindowKey = normalizeWindowKey(windowKey) ?? isoWeekKey(new Date());
+  const safePercent = isValidPercent(percent) ? percent : null;
   const inbox = openInbox(workspace);
-  const pauseId = usagePauseJournalId(windowKey);
+  const pauseId = usagePauseJournalId(safeWindowKey);
   if (paused) {
     if (!inbox.row(pauseId)) {
-      inbox.append({ id: pauseId, kind: 'usage_pause', body: { percent, window: windowKey } });
+      inbox.append({ id: pauseId, kind: 'usage_pause', body: { percent: safePercent, window: safeWindowKey } });
     }
     return;
   }
@@ -212,7 +222,7 @@ export function syncUsagePauseJournal(
     const key = row.id.slice(prefix.length);
     const resumeId = usageResumeJournalId(key);
     if (!inbox.row(resumeId)) {
-      inbox.append({ id: resumeId, kind: 'usage_resume', body: { percent, window: key } });
+      inbox.append({ id: resumeId, kind: 'usage_resume', body: { percent: safePercent, window: key } });
     }
   }
 }
@@ -225,7 +235,11 @@ export function formatPollCycleLine(
   paused: boolean,
   threshold: number,
 ): string {
-  const claim = claimedIssue == null ? 'idle' : String(claimedIssue);
+  const safeAt = at instanceof Date && Number.isFinite(at.getTime()) ? at : new Date();
+  const safeEligible = Number.isFinite(eligibleCount) && eligibleCount >= 0 ? Math.floor(eligibleCount) : 0;
+  const claim = Number.isSafeInteger(claimedIssue) && (claimedIssue as number) > 0
+    ? String(claimedIssue)
+    : 'idle';
   const usageText = weeklyUsagePauseReason(usage.percent, threshold, paused);
-  return `${at.toISOString()} eligible=${eligibleCount} claim=${claim} usage=${usageText}`;
+  return `${safeAt.toISOString()} eligible=${safeEligible} claim=${claim} usage=${usageText}`;
 }
