@@ -173,7 +173,7 @@ function readBench(text) {
   return { asOf: events.length ? Math.max(...events.map((e) => Date.parse(e.at))) : undefined, events };
 }
 
-export function runBench(sources, now) {
+export function runBench(sources, now, { includeLegacyL = false } = {}) {
   const u = computeU({ now, sources });
   const li = computeLI({ now, sources });
   const [l15, i] = [li.slice(0, 5), li.slice(5)];
@@ -183,7 +183,7 @@ export function runBench(sources, now) {
   const min = Math.min(...scored.map((r) => r.level));
   const lowestIds = scored.filter((r) => r.level === min).map((r) => r.id);
   const results = [...u, ...l15, ...computeLSelf({ now, sources, lowestIds }), ...i, ...d, ...computeQ({ now, sources }), ...computeC({ now, sources })];
-  return { results, scores: score(results, now, sources.vetoes.events) };
+  return { results, scores: score(results, now, sources.vetoes.events, { includeLegacyL }) };
 }
 
 export function snapshot(results, scores, sources, now) {
@@ -201,9 +201,10 @@ export function snapshot(results, scores, sources, now) {
   };
 }
 
-export function summaryTable(row) {
+export function summaryTable(row, { includeLegacyL = false } = {}) {
   const lines = ['| Dim | Sub-metric | Current value | Level | Level-5 target |', '|---|---|---|---|---|'];
   for (const [id, name, format, target] of ROWS) {
+    if (!includeLegacyL && id[0] === 'L') continue;
     const { value, level, measurable, proxy: isProxy } = row.ids[id];
     const shown = measurable ? format(value) : 'n/m';
     const levelShown = measurable ? level : 'n/m';
@@ -212,7 +213,11 @@ export function summaryTable(row) {
   }
   const d = row.dimensions;
   const fmtScore = (v) => (v === null || v === undefined ? 'n/m' : v);
-  lines.push(`Scores: U ${fmtScore(d.U)} · L ${fmtScore(d.L)} · I ${fmtScore(d.I)} · D ${fmtScore(d.D)} · Q ${fmtScore(d.Q)} · C ${fmtScore(d.C)} · overall ${fmtScore(d.overall)}`);
+  if (includeLegacyL) {
+    lines.push(`Scores: U ${fmtScore(d.U)} · L ${fmtScore(d.L)} · I ${fmtScore(d.I)} · D ${fmtScore(d.D)} · Q ${fmtScore(d.Q)} · C ${fmtScore(d.C)} · overall ${fmtScore(d.overall)}`);
+  } else {
+    lines.push(`Scores: U ${fmtScore(d.U)} · D ${fmtScore(d.D)} · Q ${fmtScore(d.Q)} · I ${fmtScore(d.I)} · C ${fmtScore(d.C)} · overall ${fmtScore(d.overall)}`);
+  }
   return lines.join('\n');
 }
 
@@ -269,7 +274,7 @@ const realIo = {
   stderr: (text) => process.stderr.write(text),
 };
 
-const USAGE = 'usage: rt-bench.mjs (--daily | --summary) [--workspace DIR] [--project-dir DIR] [--state-dir DIR] [--repo OWNER/NAME] [--no-github] [--now ISO] [--metrics-dir DIR]\n';
+const USAGE = 'usage: rt-bench.mjs (--daily | --summary) [--workspace DIR] [--project-dir DIR] [--state-dir DIR] [--repo OWNER/NAME] [--no-github] [--include-legacy-l] [--now ISO] [--metrics-dir DIR]\n';
 
 export async function main(argv, io = realIo) {
   let values;
@@ -285,6 +290,7 @@ export async function main(argv, io = realIo) {
         'state-dir': { type: 'string' },
         repo: { type: 'string' },
         'no-github': { type: 'boolean' },
+        'include-legacy-l': { type: 'boolean' },
         now: { type: 'string' },
         'metrics-dir': { type: 'string' },
       },
@@ -298,6 +304,7 @@ export async function main(argv, io = realIo) {
     io.stderr(USAGE);
     return 2;
   }
+  const includeLegacyL = Boolean(values['include-legacy-l']);
   const opts = {
     projectDir: values['project-dir'],
     stateDir: values['state-dir'],
@@ -307,9 +314,9 @@ export async function main(argv, io = realIo) {
   };
   const { stateDir } = await resolveLedgerDirs(io, values.workspace, opts);
   const sources = await collect(io, values.workspace, opts);
-  const { results, scores } = runBench(sources, now);
+  const { results, scores } = runBench(sources, now, { includeLegacyL });
   const row = snapshot(results, scores, sources, now);
-  if (values.summary) io.stdout(summaryTable(row) + '\n');
+  if (values.summary) io.stdout(summaryTable(row, { includeLegacyL }) + '\n');
   else await appendDaily(io, row, { workspace: values.workspace, metricsDir: values['metrics-dir'], stateDir });
   return 0;
 }

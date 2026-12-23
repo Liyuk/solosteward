@@ -263,7 +263,7 @@ test('failing gh runner logs one stderr line and --summary still exits 0', async
   assert.equal(errLines.length, 1);
   assert.match(errLines[0], /github reader failed/);
   assert.match(io.out, /^\| Dim \| Sub-metric \| Current value \| Level \| Level-5 target \|/m);
-  assert.match(io.out, /Scores: U (?:\d|n\/m) · L (?:\d|n\/m) · I (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)/);
+  assert.match(io.out, /Scores: U (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · I (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)/);
 });
 
 test('--no-github skips the runner even when --repo is provided', async () => {

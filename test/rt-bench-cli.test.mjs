@@ -63,21 +63,35 @@ const fixtureFiles = {
   [join(STATE, 'sched.log')]: SCHED,
 };
 
-test('summary table matches the doc section 9 format for the fixture', async () => {
+const DEFAULT_IDS = IDS.filter((id) => !id.startsWith('L'));
+
+test('summary table omits legacy L by default and focuses on U, D, Q, I, C', async () => {
   const io = memoryIo(fixtureFiles);
   assert.equal(await main(['--summary', '--workspace', WS, '--now', NOW], io), 0);
+  const lines = io.out.trimEnd().split('\n');
+  assert.equal(lines[0], '| Dim | Sub-metric | Current value | Level | Level-5 target |');
+  assert.equal(lines[1], '|---|---|---|---|---|');
+  const rows = lines.slice(2, 24);
+  assert.equal(rows.length, 22);
+  rows.forEach((row, i) => assert.match(row, new RegExp(`^\\| ${DEFAULT_IDS[i][0]} \\| ${DEFAULT_IDS[i]} [^|]+ \\| [^|]+ \\| (?:\\d|n/m) \\| [^|]+ \\|$`)));
+  // Hand-derived: U1 = 136 h / 3 episodes; U3 = 3 live starts - 1 = 2; U5 = 1 timed-out stage.
+  assert.equal(rows[0], '| U | U1 MTBI | 45.3 h | 4 | ≥72 h |');
+  assert.equal(rows[2], '| U | U3 manual starts | 2 | 3 | 0 |');
+  assert.equal(rows[4], '| U | U5 lost stages | 1 | 4 | 0 |');
+  assert.match(lines[24], /^Scores: U (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · I (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)$/);
+  assert.equal(io.files[join(STATE, 'bench.jsonl')], undefined);
+});
+
+test('--include-legacy-l restores L1-L8 rows and L score for historical inspection', async () => {
+  const io = memoryIo(fixtureFiles);
+  assert.equal(await main(['--summary', '--include-legacy-l', '--workspace', WS, '--now', NOW], io), 0);
   const lines = io.out.trimEnd().split('\n');
   assert.equal(lines[0], '| Dim | Sub-metric | Current value | Level | Level-5 target |');
   assert.equal(lines[1], '|---|---|---|---|---|');
   const rows = lines.slice(2, 32);
   assert.equal(rows.length, 30);
   rows.forEach((row, i) => assert.match(row, new RegExp(`^\\| ${IDS[i][0]} \\| ${IDS[i]} [^|]+ \\| [^|]+ \\| (?:\\d|n/m) \\| [^|]+ \\|$`)));
-  // Hand-derived: U1 = 136 h / 3 episodes; U3 = 3 live starts - 1 = 2; U5 = 1 timed-out stage.
-  assert.equal(rows[0], '| U | U1 MTBI | 45.3 h | 4 | ≥72 h |');
-  assert.equal(rows[2], '| U | U3 manual starts | 2 | 3 | 0 |');
-  assert.equal(rows[4], '| U | U5 lost stages | 1 | 4 | 0 |');
   assert.match(lines[32], /^Scores: U (?:\d|n\/m) · L (?:\d|n\/m) · I (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)$/);
-  assert.equal(io.files[join(STATE, 'bench.jsonl')], undefined);
 });
 
 test('daily writes exactly one row with the snapshot schema and 30 ids', async () => {
@@ -107,10 +121,10 @@ test('empty state: all 30 ids not measurable at level 0 and shown as n/m', async
 
   const summary = memoryIo();
   await main(['--summary', '--workspace', WS, '--now', NOW], summary);
-  const rows = summary.out.split('\n').slice(2, 32);
-  assert.equal(rows.length, 30);
+  const rows = summary.out.split('\n').slice(2, 24);
+  assert.equal(rows.length, 22);
   for (const row of rows) assert.match(row, /\| n\/m \| n\/m \|/);
-  assert.match(summary.out, /^Scores: U n\/m · L n\/m · I n\/m · D n\/m · Q n\/m · C n\/m · overall n\/m$/m);
+  assert.match(summary.out, /^Scores: U n\/m · D n\/m · Q n\/m · I n\/m · C n\/m · overall n\/m$/m);
 });
 
 test('--metrics-dir also appends one line to the metrics file', async () => {
@@ -267,16 +281,17 @@ test('snapshot preserves boolean proxy on L5 and omits non-boolean proxy', () =>
   assert.equal('proxy' in withNonBool.ids.L5, false);
 });
 
-test('summaryTable appends (proxy) on L5 only when proxy === true', () => {
+test('summaryTable appends (proxy) on L5 only when proxy === true with includeLegacyL', () => {
   const makeRow = (l5) => ({
     ids: Object.fromEntries(IDS.map((id) => [id, id === 'L5' ? l5 : { value: 0, level: 0, measurable: false }])),
     dimensions: { U: 0, L: 0, I: 0, D: 0, overall: 0 },
   });
-  const l5Line = (row) => summaryTable(row).split('\n').find((line) => line.includes('| L5 idle hours |'));
+  const l5Line = (row) => summaryTable(row, { includeLegacyL: true }).split('\n').find((line) => line.includes('| L5 idle hours |'));
 
   assert.equal(l5Line(makeRow({ value: 2.5, level: 4, measurable: true, proxy: false })), '| L | L5 idle hours | 2.5 h | 4 | ≤1 h |');
   assert.equal(l5Line(makeRow({ value: 2.5, level: 4, measurable: true, proxy: true })), '| L | L5 idle hours | 2.5 h (proxy) | 4 | ≤1 h |');
   assert.equal(l5Line(makeRow({ value: 2.5, level: 4, measurable: true })), '| L | L5 idle hours | 2.5 h | 4 | ≤1 h |');
+  assert.equal(summaryTable(makeRow({ value: 2.5, level: 4, measurable: true, proxy: true })).includes('| L5 idle hours |'), false);
 });
 
 test('daily and summary preserve proxy=false from fresh queue-snapshot.jsonl and proxy=true from sched.log fallback', async () => {
@@ -294,11 +309,11 @@ test('daily and summary preserve proxy=false from fresh queue-snapshot.jsonl and
   assert.equal(queueRow.ids.L5.proxy, false);
 
   const summaryQueue = memoryIo(queueFiles);
-  assert.equal(await main(['--summary', '--workspace', WS, '--now', NOW], summaryQueue), 0);
+  assert.equal(await main(['--summary', '--include-legacy-l', '--workspace', WS, '--now', NOW], summaryQueue), 0);
   assert.equal(summaryQueue.out.split('\n').find((l) => l.includes('| L5 idle hours |')), '| L | L5 idle hours | 2.0 h | 4 | ≤1 h |');
 
   const summaryFallback = memoryIo(fixtureFiles);
-  assert.equal(await main(['--summary', '--workspace', WS, '--now', NOW], summaryFallback), 0);
+  assert.equal(await main(['--summary', '--include-legacy-l', '--workspace', WS, '--now', NOW], summaryFallback), 0);
   assert.match(summaryFallback.out.split('\n').find((l) => l.includes('| L5 idle hours |')), /\(proxy\) \|/);
 });
 
@@ -579,7 +594,7 @@ test('invoking rt-bench.mjs and v2-exam-scorer.mjs through symlinks executes mai
 
     const benchRes = await execFileAsync(process.execPath, [rtBenchLink, '--summary', '--no-github', '--workspace', dir]);
     assert.match(benchRes.stdout, /^\| Dim \| Sub-metric \| Current value \| Level \| Level-5 target \|/m);
-    assert.match(benchRes.stdout, /^Scores: U (?:\d|n\/m) · L (?:\d|n\/m) · I (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)$/m);
+    assert.match(benchRes.stdout, /^Scores: U (?:\d|n\/m) · D (?:\d|n\/m) · Q (?:\d|n\/m) · I (?:\d|n\/m) · C (?:\d|n\/m) · overall (?:\d|n\/m)$/m);
 
     const scorerTarget = fileURLToPath(new URL('../scripts/v2-exam-scorer.mjs', import.meta.url));
     const scorerLink = join(dir, 'v2-exam-scorer.mjs');

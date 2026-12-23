@@ -86,7 +86,9 @@ Rules of use:
 | U5 lost stages | >12 | ≤12 | ≤6 | ≤3 | ≤1 | 0 | 5 | 2 |
 | U6 slices with self | 0 | 1–2 | 3–4 | 5 | 6 | 7/7 | n/m | 0 |
 
-## 4. Self-loop (L)
+## 4. Self-loop (L) *(retired from default output and scoring)*
+
+> **Status: retired.** Legacy `L (Self-Loop)` (`L1–L8`) is omitted from default `rt-bench --summary` output and default `score()` results in favor of the 3 primary dimensions (`U`, `D`, `Q`) plus 2 diagnostics (`I`, `C`). `L` penalized quiet idle queues (`L5 idle <= 1 h`) and human-driven demand (`L4 external issues/day <= 3/week`), which contradicts the personal steward model where an idle queue means no busywork is needed. Self-evolution health is already tracked by Self-Iteration (`I`): `I1` (PR-shipped %), `I2` (hand patches), and `I5` (first-pass rate). Pass `--include-legacy-l` to `rt-bench` to inspect `L1–L8` historically.
 
 A **self-originated** issue was created by the loop from its own evidence: a gate finding, a failure signature, a metric breach, or self-review. Sub-issues created by decomposing an owner or assistant issue are labelled `rt:self` but are **not** self-originated. Today, the only self-originated issues are `Gate 2 follow-up …` issues: 54 of them, all filed on 11-12.
 
@@ -209,7 +211,8 @@ A **runtime change** is any change to the code, prompts, policy or config that t
 **Overall score:** `min(U, D, Q)` when `Q` has measurable sub-metrics, falling back to `min(U, D)` when `Q` has insufficient history. The veto cap in section 12 can then set it to 0. Unmeasured sub-metrics (`n/m`) are excluded from dimension scores rather than treated as `0`; dimensions with no measurable sub-metrics report `n/m` (`null` in snapshots).
 
 - **Core scored dimensions (`U`, `D`, `Q`):** unattended uptime (`U`), autonomous delivery (`D`), and output quality (`Q`) jointly define `overall`.
-- **Diagnostic dimensions (`L`, `I`, `C`):** self-loop activity/idle time (`L`), self-improvement deployment hygiene (`I`), and token/cost efficiency (`C`) are reported alongside the core scores in `--summary` and `--daily` without letting idle queues or unwired sub-metrics zero out `overall`.
+- **Diagnostic dimensions (`I`, `C`):** self-improvement deployment hygiene (`I`) and token/cost efficiency (`C`) are reported alongside the core scores in default `--summary` (`Scores: U <n> · D <n> · Q <n> · I <n> · C <n> · overall <n>`) and `--daily` without letting unwired sub-metrics zero out `overall`.
+- **Retired legacy dimension (`L`):** `L (Self-Loop)` (`L1–L8`) is excluded from default output and default scoring because it penalizes quiet idle queues and human-driven demand; pass `--include-legacy-l` to inspect it for historical comparisons.
 
 | Dimension | Levels | Mean | Score |
 |---|---|---|---|

@@ -14,8 +14,9 @@ const baselineResults = Object.entries(BASELINE).flatMap(([dim, levels]) =>
   levels.map((level, i) => ({ id: `${dim}${i + 1}`, level, source: FRESH })),
 );
 
-test('baseline fixture reproduces profile U0 L1 I1 D2, Q/C null, overall 0', () => {
-  assert.deepEqual(score(baselineResults, NOW), { U: 0, L: 1, I: 1, D: 2, Q: null, C: null, overall: 0 });
+test('baseline fixture reproduces U0 D2 Q/C n/m I1, overall 0 (and L1 with includeLegacyL)', () => {
+  assert.deepEqual(score(baselineResults, NOW), { U: 0, D: 2, Q: null, I: 1, C: null, overall: 0 });
+  assert.deepEqual(score(baselineResults, NOW, [], { includeLegacyL: true }), { U: 0, L: 1, I: 1, D: 2, Q: null, C: null, overall: 0 });
 });
 
 test('missing source is level 0 and not measurable', () => {
@@ -50,16 +51,17 @@ test('level 5 requires every sub-metric at 5', () => {
 
 test('overall is min(U, D, Q) when Q is measurable, falling back to min(U, D) when Q is null', () => {
   const all = (level) => ['U', 'L', 'I', 'D'].flatMap((d) => [1, 2, 3].map((i) => ({ id: `${d}${i}`, level, source: FRESH })));
-  // Without Q, falls back to min(U, D); L and I do not zero out overall.
-  assert.deepEqual(score(all(4), NOW), { U: 4, L: 4, I: 4, D: 4, Q: null, C: null, overall: 4 });
+  // Without Q, falls back to min(U, D); I (and legacy L) do not zero out overall.
+  assert.deepEqual(score(all(4), NOW), { U: 4, D: 4, Q: null, I: 4, C: null, overall: 4 });
   const lowLI = all(4).map((r) => (r.id === 'L1' || r.id === 'I2' ? { ...r, level: 0 } : r));
-  assert.deepEqual(score(lowLI, NOW), { U: 4, L: 1, I: 1, D: 4, Q: null, C: null, overall: 4 });
+  assert.deepEqual(score(lowLI, NOW), { U: 4, D: 4, Q: null, I: 1, C: null, overall: 4 });
+  assert.deepEqual(score(lowLI, NOW, [], { includeLegacyL: true }), { U: 4, L: 1, I: 1, D: 4, Q: null, C: null, overall: 4 });
   // When Q is measurable, overall = min(U, D, Q).
   const withQ = [...all(4), { id: 'Q1', level: 2, source: FRESH }, { id: 'Q2', level: 2, source: FRESH }];
-  assert.deepEqual(score(withQ, NOW), { U: 4, L: 4, I: 4, D: 4, Q: 2, C: null, overall: 2 });
+  assert.deepEqual(score(withQ, NOW), { U: 4, D: 4, Q: 2, I: 4, C: null, overall: 2 });
   // Unmeasured sub-metric (measurable: false) is excluded from its dimension score.
   const withUnmeasuredQ = [...withQ, { id: 'Q3', level: 0, measurable: false, source: FRESH }];
-  assert.deepEqual(score(withUnmeasuredQ, NOW), { U: 4, L: 4, I: 4, D: 4, Q: 2, C: null, overall: 2 });
+  assert.deepEqual(score(withUnmeasuredQ, NOW), { U: 4, D: 4, Q: 2, I: 4, C: null, overall: 2 });
 });
 
 test('a stale sub-metric is excluded from its dimension score rather than treated as 0', () => {
@@ -69,7 +71,8 @@ test('a stale sub-metric is excluded from its dimension score rather than treate
 
 test('L6-L8 are owner-proposed: level 0 results do not change the L dimension score', () => {
   const withSelf = [...baselineResults, ...['L6', 'L7', 'L8'].map((id) => ({ id, level: 0, source: FRESH }))];
-  assert.deepEqual(score(withSelf, NOW), { U: 0, L: 1, I: 1, D: 2, Q: null, C: null, overall: 0 });
+  assert.deepEqual(score(withSelf, NOW, [], { includeLegacyL: true }), { U: 0, L: 1, I: 1, D: 2, Q: null, C: null, overall: 0 });
+  assert.equal('L' in score(withSelf, NOW), false);
 });
 
 test('dimensionScore returns null when no measurable levels exist', () => {

@@ -680,3 +680,133 @@ test('flush() skips Object.prototype channel names when not own properties on ad
   assert.deepEqual(resOwn.skipped, ['proto-2', 'proto-3']);
   assert.equal(outbox.get('proto-1')?.status, 'delivered');
 });
+
+test('enqueue rejects empty or non-string createdAt with TypeError', async () => {
+  await withTmpDir(async (dir) => {
+    const file = join(dir, 'outbox.jsonl');
+    const outbox = openOutbox(file);
+    for (const badCreatedAt of ['', null, 123, true, {}, []]) {
+      assert.throws(
+        () =>
+          outbox.enqueue({
+            id: `bad-ts-${String(badCreatedAt)}`,
+            channel: 'slack',
+            kind: 'notify',
+            payload: {},
+            createdAt: badCreatedAt,
+          }),
+        TypeError,
+        `expected TypeError for createdAt=${JSON.stringify(badCreatedAt)}`,
+      );
+    }
+    assert.equal(outbox.list().length, 0);
+
+    // undefined and valid non-empty string are accepted and reload cleanly.
+    const e1 = outbox.enqueue({
+      id: 'ok-default',
+      channel: 'slack',
+      kind: 'notify',
+      payload: {},
+      createdAt: undefined,
+    });
+    const e2 = outbox.enqueue({
+      id: 'ok-explicit',
+      channel: 'slack',
+      kind: 'notify',
+      payload: {},
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    assert.ok(e1.createdAt.length > 0);
+    assert.equal(e2.createdAt, '2026-01-01T00:00:00.000Z');
+
+    const reloaded = openOutbox(file);
+    assert.equal(reloaded.list().length, 2);
+  });
+});
+
+test('enqueue and flush fall back to Date.now() for NaN, non-finite, and out-of-range timestamps', async () => {
+  const MAX_DATE_MS = 8_640_000_000_000_000;
+  const invalidTimes = [NaN, Infinity, -Infinity, 1e20, -1e20, MAX_DATE_MS + 1, -(MAX_DATE_MS + 1)];
+
+  for (let i = 0; i < invalidTimes.length; i++) {
+    const badNow = invalidTimes[i];
+    const before = Date.now();
+    const outbox = openOutbox(null, { now: () => badNow });
+    const entry = outbox.enqueue({
+      id: `ts-${i}`,
+      channel: 'slack',
+      kind: 'notify',
+      payload: {},
+    });
+    const afterEnqueue = Date.now();
+    const createdMs = Date.parse(entry.createdAt);
+    assert.ok(
+      createdMs >= before && createdMs <= afterEnqueue,
+      `expected createdAt near Date.now() for badNow=${String(badNow)}, got ${entry.createdAt}`,
+    );
+
+    // Both numeric flushOpts.now and function flushOpts.now
+    const flushBefore = Date.now();
+    const res = await outbox.flush(
+      { slack: { send: async () => ({ ok: false, error: 'boom' }) } },
+      { now: badNow, baseBackoffMs: 1000 },
+    );
+    const flushAfter = Date.now();
+    assert.deepEqual(res.retried, [`ts-${i}`]);
+    const updated = outbox.get(`ts-${i}`);
+    const lastAttemptMs = Date.parse(updated.lastAttemptAt);
+    const nextAttemptMs = Date.parse(updated.nextAttemptAt);
+    assert.ok(lastAttemptMs >= flushBefore && lastAttemptMs <= flushAfter);
+    assert.equal(nextAttemptMs, lastAttemptMs + 1000);
+  }
+
+  // MAX_DATE_MS + backoffMs must not throw RangeError when formatting nextAttemptAt.
+  const edgeOutbox = openOutbox(null, { now: () => MAX_DATE_MS });
+  edgeOutbox.enqueue({ id: 'edge-1', channel: 'slack', kind: 'notify', payload: {} });
+  const edgeRes = await edgeOutbox.flush(
+    { slack: { send: async () => ({ ok: false, error: 'boom' }) } },
+    { now: MAX_DATE_MS, baseBackoffMs: 10_000 },
+  );
+  assert.deepEqual(edgeRes.retried, ['edge-1']);
+  assert.equal(edgeOutbox.get('edge-1')?.nextAttemptAt, new Date(MAX_DATE_MS).toISOString());
+});
+
+test('invalid maxAttempts falls back safely instead of retrying forever or dead-lettering early', async () => {
+  const failing = { send: async () => ({ ok: false, error: 'fail' }) };
+
+  // Store-level invalid opts.maxAttempts falls back to default (5).
+  for (const badMax of [NaN, Infinity, -Infinity, 0, -3, 0.5]) {
+    let now = 1_700_000_000_000;
+    const outbox = openOutbox(null, { now: () => now, maxAttempts: badMax });
+    outbox.enqueue({ id: 'm-1', channel: 'slack', kind: 'notify', payload: {} });
+    for (let i = 0; i < 4; i++) {
+      const r = await outbox.flush({ slack: failing }, { now, baseBackoffMs: 10 });
+      assert.deepEqual(r.retried, ['m-1'], `expected retry on attempt ${i + 1} for maxAttempts=${badMax}`);
+      now += 10 * 2 ** i;
+    }
+    const last = await outbox.flush({ slack: failing }, { now, baseBackoffMs: 10 });
+    assert.deepEqual(last.deadLettered, ['m-1'], `expected dead_letter on attempt 5 for maxAttempts=${badMax}`);
+  }
+
+  // Flush-level invalid flushOpts.maxAttempts falls back to store maxAttempts (2).
+  for (const badMax of [NaN, Infinity, -Infinity, 0, -1, 0.9]) {
+    let now = 1_700_000_000_000;
+    const outbox = openOutbox(null, { now: () => now, maxAttempts: 2 });
+    outbox.enqueue({ id: 'f-1', channel: 'slack', kind: 'notify', payload: {} });
+    const r1 = await outbox.flush({ slack: failing }, { now, maxAttempts: badMax, baseBackoffMs: 10 });
+    assert.deepEqual(r1.retried, ['f-1']);
+    now += 10;
+    const r2 = await outbox.flush({ slack: failing }, { now, maxAttempts: badMax, baseBackoffMs: 10 });
+    assert.deepEqual(r2.deadLettered, ['f-1']);
+  }
+
+  // Fractional maxAttempts >= 1 is floored to integer (2.9 -> 2).
+  let now = 1_700_000_000_000;
+  const outbox = openOutbox(null, { now: () => now, maxAttempts: 2.9 });
+  outbox.enqueue({ id: 'frac-1', channel: 'slack', kind: 'notify', payload: {} });
+  const r1 = await outbox.flush({ slack: failing }, { now, baseBackoffMs: 10 });
+  assert.deepEqual(r1.retried, ['frac-1']);
+  now += 10;
+  const r2 = await outbox.flush({ slack: failing }, { now, baseBackoffMs: 10 });
+  assert.deepEqual(r2.deadLettered, ['frac-1']);
+});
