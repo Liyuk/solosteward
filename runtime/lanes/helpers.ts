@@ -40,7 +40,7 @@ export function blockedNote(reason: string): string {
 
 export function displayStage(lane: LaneState): string {
   if (lane.stage === 'fix') {
-    const round = Number.isFinite(lane.fixRound) ? Math.max(1, Math.trunc(lane.fixRound)) : 1;
+    const round = Number.isFinite(lane.fixRound) ? Math.max(1, Math.floor(lane.fixRound)) : 1;
     return `fix ${round}`;
   }
   return lane.stage;
@@ -85,7 +85,7 @@ export function isPullMergeable(pr: PullCard): boolean {
 }
 
 export function hasLabel(issue: IssueCard, name: string): boolean {
-  return issue.labels.includes(name);
+  return Array.isArray(issue?.labels) && issue.labels.includes(name);
 }
 
 export function hasStateLabel(issue: IssueCard, tag: string): boolean {
@@ -98,7 +98,8 @@ export async function findLanePull(forge: LaneForge, issue: number): Promise<Pul
 
 export async function activeLaneBranch(forge: LaneForge, issue: number): Promise<string> {
   const pr = await findLanePull(forge, issue);
-  return pr?.branch || laneBranch(issue);
+  const branch = pr?.branch?.trim();
+  return branch || laneBranch(issue);
 }
 
 export function byAge(a: IssueCard, b: IssueCard): number {
@@ -133,7 +134,7 @@ export async function resumeContext(
   worktree: string,
   timeoutSec: number,
 ): Promise<string> {
-  if (!lane.lastFailure && lane.failedRounds <= 0) return '';
+  if (!lane.lastFailure && (!Number.isFinite(lane.failedRounds) || lane.failedRounds <= 0)) return '';
   let status: { dirty: string[]; stat: string };
   try {
     status = git.status ? await git.status(worktree) : { dirty: [], stat: '' };
@@ -266,8 +267,9 @@ export async function runLaneHarness(
 
 export async function remember(lane: LaneState, stage: string, outcome: HarnessOutcome): Promise<void> {
   lane.tokens.push({ step: stage, ...outcome.tokens });
-  if (roleWrites(stage)) lane.writerRunId = outcome.result.runId;
-  if (stage === 'review') lane.reviewRunId = outcome.result.runId;
+  const runId = typeof outcome.result.runId === 'string' ? outcome.result.runId.trim() || null : null;
+  if (roleWrites(stage)) lane.writerRunId = runId;
+  if (stage === 'review') lane.reviewRunId = runId;
 }
 
 export function failureCause(outcome: HarnessOutcome, timeoutSec: number): string {
