@@ -124,6 +124,7 @@ export function validateIm(config: Partial<ImConfig>): Partial<ImConfig> {
   const channels = config.channels === undefined ? {} : config.channels;
   if (!isPlainObject(channels)) throw new Error('IM channels must be a plain object');
   for (const [name, spec] of Object.entries(channels)) {
+    if (!name.trim()) throw new Error('IM channel name must be a non-empty string');
     if (!isPlainObject(spec)) throw new Error(`IM channel ${name} must be a plain object`);
     if (typeof spec.type !== 'string' || !(CHANNEL_TYPES as readonly string[]).includes(spec.type)) {
       throw new Error(`IM channel ${name} has an unknown type`);
