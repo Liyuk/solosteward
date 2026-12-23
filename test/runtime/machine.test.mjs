@@ -96,3 +96,103 @@ test('the machine exposes no merge action', async () => {
   const mod = await import('../../runtime/machine.ts');
   assert.equal(Object.keys(mod).some((k) => /merge/i.test(k)), false);
 });
+
+test('decide rejects array inputs with TypeError', () => {
+  assert.throws(() => decide([]), TypeError);
+  assert.throws(() => decide([{ decision: 'continue' }]), TypeError);
+});
+
+test('decide rejects whitespace-only wait event and trims unblockAt', () => {
+  const at = '2026-11-15T00:00:00Z';
+  for (const event of ['', '   ', '\t\n']) {
+    assert.throws(
+      () => decide({ decision: 'wait', event, unblockAt: at }),
+      (e) => e instanceof IllegalTransitionError && e.code === 'WAIT_NO_EVENT',
+    );
+  }
+  assert.deepEqual(
+    decide({ decision: 'wait', event: 'ci:done', unblockAt: `  ${at}  ` }),
+    { decision: 'wait', event: 'ci:done', unblockAt: at },
+  );
+  assert.throws(
+    () => decide({ decision: 'wait', event: 'ci:done', unblockAt: '   ' }),
+    (e) => e instanceof IllegalTransitionError && e.code === 'WAIT_NO_UNBLOCK',
+  );
+});
+
+test('decide rejects whitespace-only string pr and non-positive or non-finite numeric pr', () => {
+  for (const pr of ['', '   ', '\t', 0, -1, -42, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.throws(
+      () => decide({ ...ready, pr }),
+      (e) => e instanceof IllegalTransitionError && e.code === 'DONE_NOT_READY',
+    );
+  }
+  assert.deepEqual(
+    decide({ ...ready, pr: 'https://github.com/org/repo/pull/42' }),
+    { decision: 'done', pr: 'https://github.com/org/repo/pull/42', ciGreen: true, reviewAccepted: true },
+  );
+});
+
+test('classifyPause ignores blank entries, skips invalid regexes, and normalizes paths', () => {
+  assert.equal(
+    classifyPause({ labels: ['', '   ', 'bug'], body: 'normal change', diffPaths: ['src/index.ts'] }, {
+      productionLabels: ['', '   ', 'deploy'],
+      bodyPatterns: ['', '   ', '[invalid-regex', 'prod-only'],
+      diffPrefixes: ['', '   ', './', 'infra/'],
+    }).decision,
+    'continue',
+  );
+
+  // Invalid regex is skipped while a subsequent valid regex still matches
+  assert.equal(
+    classifyPause({ labels: [], body: 'touching prod cluster', diffPaths: [] }, {
+      bodyPatterns: ['[unclosed', '\\bprod\\b'],
+    }).rule,
+    'body:\\bprod\\b',
+  );
+
+  // Normalizes backslashes and leading ./ in both diffPaths and diffPrefixes
+  assert.deepEqual(
+    classifyPause({ labels: [], body: '', diffPaths: ['.\\live\\app.yaml'] }, {
+      diffPrefixes: ['live/'],
+    }),
+    { decision: 'ask', category: 'production', rule: 'path:.\\live\\app.yaml' },
+  );
+  assert.deepEqual(
+    classifyPause({ labels: [], body: '', diffPaths: ['././live/app.yaml'] }, {
+      diffPrefixes: ['.\\live\\'],
+    }),
+    { decision: 'ask', category: 'production', rule: 'path:././live/app.yaml' },
+  );
+});
+
+test('validPause rejects non-plain objects and non-string or whitespace-only provenance fields', () => {
+  const full = { runnerId: 'r1', runId: 'run-9', at: '2026-11-14T10:00:00Z', issueUpdatedAt: 'U', decision: 'ask' };
+  const issue = { updatedAt: 'U' };
+  for (const nonPlain of [null, undefined, 'pause', 42, true, [], new Date(), new Map()]) {
+    assert.equal(validPause(nonPlain, issue), null);
+    assert.deepEqual(resumeFromPause(nonPlain, issue), { decision: 'continue' });
+  }
+  for (const field of ['runnerId', 'runId', 'at', 'issueUpdatedAt']) {
+    for (const bad of ['', '   ', '\n', 123, true, {}, []]) {
+      const pause = { ...full, [field]: bad };
+      assert.equal(validPause(pause, issue), null, `${field}=${String(bad)}`);
+      assert.deepEqual(resumeFromPause(pause, issue), { decision: 'continue' }, `${field}=${String(bad)}`);
+    }
+  }
+});
+
+test('pickQueue safely handles missing/non-array labels and filters rt:proposed and ss:proposed (trimmed)', () => {
+  const issues = [
+    { id: 1, labels: ['rt:proposed'] },
+    { id: 2, labels: [' ss:proposed '] },
+    { id: 3, labels: ['  rt:proposed\t', 'rt:approved'] },
+    { id: 4, labels: ['ss:proposed', 'rt:approved'] },
+    { id: 5, labels: ['rt:approved'] },
+    { id: 6 },
+    { id: 7, labels: 'rt:proposed' },
+    { id: 8, labels: null },
+    { id: 9, labels: [null, 42, 'bug'] },
+  ];
+  assert.deepEqual(pickQueue(issues).map((i) => i.id), [5, 6, 7, 8, 9]);
+});
