@@ -1,6 +1,5 @@
 /** One superagent call turns an ss:requirement + ss:go issue into child issues. */
 import { runWithPolicy, type FallbackCandidate, type HarnessAdapter } from './harness.ts';
-import { issueHasLabel } from './intake.ts';
 import { listedPaths, type IssueCard, type LaneForge } from './lanes.ts';
 import type { ProjectConfig } from './project-config.ts';
 import { postAsk, type Ask } from './ask.ts';
@@ -9,13 +8,21 @@ import type { RoleResult } from './types.ts';
 
 export type ChildSpec = { title: string; body: string; files: string[]; acceptance?: string };
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 function sanitizeSingleLine(value: unknown): string {
-  return typeof value === 'string' ? value.replace(/[\r\n]+/g, ' ').trim() : '';
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
 }
 
 export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; ask: Ask | null } {
+  if (!result || typeof result !== 'object' || !Array.isArray(result.evidence)) {
+    return { children: [], ask: null };
+  }
   let parsed: Record<string, unknown> | null = null;
   for (const line of result.evidence) {
+    if (typeof line !== 'string') continue;
     try {
       const candidate: unknown = JSON.parse(line);
       if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
@@ -63,15 +70,20 @@ export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; 
 }
 
 export function childBody(parent: number, child: ChildSpec): string {
-  const cleanFiles = [...new Set(child.files.map(sanitizeSingleLine).filter((file) => file.length > 0))];
-  const fallbackFiles = [...new Set(listedPaths(child.body).map(sanitizeSingleLine).filter((file) => file.length > 0))];
+  if (!isPositiveSafeInteger(parent)) {
+    throw new Error(`Invalid parent issue number: ${String(parent)}`);
+  }
+  const body = typeof child.body === 'string' ? child.body : '';
+  const rawFiles = Array.isArray(child.files) ? child.files : [];
+  const cleanFiles = [...new Set(rawFiles.map(sanitizeSingleLine).filter((file) => file.length > 0))];
+  const fallbackFiles = [...new Set(listedPaths(body).map(sanitizeSingleLine).filter((file) => file.length > 0))];
   const files = (cleanFiles.length ? cleanFiles : fallbackFiles).join(', ');
   const acceptance = sanitizeSingleLine(child.acceptance);
   return [
     `Parent: #${parent}`,
     files ? `Files: ${files}` : '',
     acceptance ? `Acceptance: ${acceptance}` : '',
-    child.body,
+    body,
   ].filter((line) => line !== '').join('\n');
 }
 
@@ -87,8 +99,18 @@ export async function splitOpenRequirements(input: {
   let filed = 0;
   const issues = await input.forge.listIssues();
   for (const issue of issues) {
-    if (issue.state !== 'open') continue;
-    const hasTag = (tag: string): boolean => issueHasLabel(issue, `ss:${tag}`) || issueHasLabel(issue, `rt:${tag}`);
+    if (!issue || issue.state !== 'open' || !isPositiveSafeInteger(issue.number)) continue;
+    const labels = Array.isArray(issue.labels)
+      ? issue.labels.map((label) => (typeof label === 'string' ? label : String(label)))
+      : [];
+    const hasTag = (tag: string): boolean => {
+      const ss = `ss:${tag}`.toLowerCase();
+      const rt = `rt:${tag}`.toLowerCase();
+      return labels.some((label) => {
+        const lower = label.toLowerCase();
+        return lower === ss || lower === rt;
+      });
+    };
     if (!hasTag('requirement') || !hasTag('go')) continue;
     if (hasTag('ask') || hasTag('blocked') || input.inbox?.hasPending(issue.number, input.slug)) continue;
     const outcome = await runWithPolicy(input.harness, {
@@ -124,7 +146,10 @@ export async function splitOpenRequirements(input: {
       filed += 1;
     }
     if (payload.children.length) {
-      const goLabels = ['ss:go', 'rt:go'].filter((label) => issueHasLabel(issue, label));
+      const goLabels = [...new Set(labels.filter((label) => {
+        const lower = label.toLowerCase();
+        return lower === 'ss:go' || lower === 'rt:go';
+      }))];
       if (goLabels.length) await input.forge.removeLabels(issue.number, goLabels);
     }
   }
