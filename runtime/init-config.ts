@@ -15,6 +15,13 @@ import { resolveRole } from './routing.ts';
 export const RUNTIME_DIR = fileURLToPath(new URL('.', import.meta.url));
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
 const CHANNEL_TYPES = ['webhook', 'slack', 'telegram'] as const;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString']);
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 
 const splitOnce = (text: string, sep: string): [string, string] => {
   const at = text.indexOf(sep);
@@ -44,13 +51,21 @@ export async function writeJson(file: string, value: unknown): Promise<'written'
 // `role=native` or `role=dispatch:harness:model`. A non-codex dispatch row gets the role's family: its `families` label from the
 // table (else the #567 default), as the concrete family. The merged table is validated by the settings-table validator.
 export function harnessTable(table: HarnessConfig, specs: string[]): HarnessConfig {
-  const roles: Record<string, unknown> = {};
+  const roles: Record<string, unknown> = Object.create(null);
   for (const spec of specs) {
     const [role, value] = splitOnce(spec, '=');
     if (!role || !value) throw new Error(`role spec must be role=native or role=dispatch:harness:model: ${spec}`);
+    if (FORBIDDEN_KEYS.has(role)) throw new Error(`invalid role key: ${role}`);
     const [mode, harness, ...model] = value.split(':');
     const canonical = resolveRole(role);
-    const family = FAMILY_MODEL[table.families?.[canonical]?.family ?? ROLE_FAMILY[canonical]];
+    const familyKey = table.families && Object.hasOwn(table.families, canonical)
+      ? table.families[canonical]?.family
+      : Object.hasOwn(ROLE_FAMILY, canonical)
+        ? ROLE_FAMILY[canonical]
+        : undefined;
+    const family = familyKey !== undefined && Object.hasOwn(FAMILY_MODEL, familyKey)
+      ? FAMILY_MODEL[familyKey]
+      : undefined;
     roles[role] = value === 'native' ? { mode } : { mode, harness, model: model.join(':'), ...(harness !== 'codex' && { family }) };
   }
   return validateModes({ ...table, roles: { ...table.roles, ...roles } });
@@ -62,12 +77,14 @@ export interface IntakeConfig {
 }
 
 export function validateIntake(config: unknown): IntakeConfig {
-  const cfg = config as IntakeConfig;
-  if (!Array.isArray(cfg.sources)) throw new Error('sources must be an array');
-  for (const source of cfg.sources) {
-    if (![source?.name, source?.module].every((v) => typeof v === 'string' && v)) throw new Error('each intake source needs a name and a module');
+  if (!isPlainObject(config)) throw new Error('intake config must be a plain object');
+  if (!Array.isArray(config.sources)) throw new Error('sources must be an array');
+  for (const source of config.sources) {
+    if (!isPlainObject(source) || ![source.name, source.module].every((v) => typeof v === 'string' && v)) {
+      throw new Error('each intake source needs a name and a module');
+    }
   }
-  return cfg;
+  return config as IntakeConfig;
 }
 
 // `name=module`, merged by name into the existing sources.
@@ -88,14 +105,29 @@ export interface ImConfig {
 
 // Channels: `name=webhook:URL_ENV`, `name=slack:URL_ENV` or `name=telegram:TOKEN_ENV:CHAT_ENV`. Routes: `subtype=channel[,channel]`.
 export function validateIm(config: Partial<ImConfig>): Partial<ImConfig> {
-  const channels = config.channels ?? {};
+  if (!isPlainObject(config)) throw new Error('IM config must be a plain object');
+  const channels = config.channels === undefined ? {} : config.channels;
+  if (!isPlainObject(channels)) throw new Error('IM channels must be a plain object');
   for (const [name, spec] of Object.entries(channels)) {
-    if (!(CHANNEL_TYPES as readonly string[]).includes(spec.type)) throw new Error(`IM channel ${name} has an unknown type`);
+    if (!isPlainObject(spec)) throw new Error(`IM channel ${name} must be a plain object`);
+    if (typeof spec.type !== 'string' || !(CHANNEL_TYPES as readonly string[]).includes(spec.type)) {
+      throw new Error(`IM channel ${name} has an unknown type`);
+    }
     for (const field of envFields(spec.type)) {
-      if (!ENV_NAME.test(spec[field] ?? '')) throw new Error(`IM channel ${name} ${field} must be an environment variable name`);
+      const value = Object.hasOwn(spec, field) ? spec[field] : undefined;
+      if (typeof value !== 'string' || !ENV_NAME.test(value)) {
+        throw new Error(`IM channel ${name} ${field} must be an environment variable name`);
+      }
     }
   }
-  loadRoutes({ channels, routes: config.routes ?? {} });
+  const routes = config.routes === undefined ? {} : config.routes;
+  if (!isPlainObject(routes)) throw new Error('IM routes must be a plain object');
+  for (const [subtype, names] of Object.entries(routes)) {
+    if (!Array.isArray(names) || !names.every((n) => typeof n === 'string')) {
+      throw new Error(`IM route ${subtype} must be an array of channel names`);
+    }
+  }
+  loadRoutes({ channels, routes });
   return config;
 }
 
@@ -109,11 +141,13 @@ export function imTables(
     const [type, ...envs] = value.split(':');
     const fields = envFields(type);
     if (!name || envs.length !== fields.length) throw new Error(`IM channel must be name=webhook:URL_ENV, name=slack:URL_ENV or name=telegram:TOKEN_ENV:CHAT_ENV: ${name}`);
+    if (FORBIDDEN_KEYS.has(name)) throw new Error(`invalid IM channel key: ${name}`);
     next.channels[name] = { type, ...Object.fromEntries(fields.map((field, i) => [field, envs[i]])) };
   }
   for (const spec of routes) {
     const [subtype, names] = splitOnce(spec, '=');
     if (!subtype || !names) throw new Error(`IM route must be subtype=channel[,channel]: ${subtype}`);
+    if (FORBIDDEN_KEYS.has(subtype)) throw new Error(`invalid IM route key: ${subtype}`);
     next.routes[subtype] = names.split(',');
   }
   return validateIm(next);
@@ -125,11 +159,12 @@ export interface E2eConfig {
 }
 
 export function validateE2e(config: unknown): E2eConfig {
-  const cfg = config as E2eConfig;
-  const { command, timeoutMs } = cfg.e2e ?? {};
+  if (!isPlainObject(config)) throw new Error('e2e config must be a plain object');
+  if (!isPlainObject(config.e2e)) throw new Error('e2e must be a plain object');
+  const { command, timeoutMs } = config.e2e;
   if (command !== null && (typeof command !== 'string' || !command.trim())) throw new Error('e2e.command must be null or a non-empty string');
-  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) throw new Error('e2e.timeoutMs must be a positive integer');
-  return cfg;
+  if (!Number.isSafeInteger(timeoutMs) || (timeoutMs as number) <= 0) throw new Error('e2e.timeoutMs must be a positive safe integer');
+  return config as E2eConfig;
 }
 
 export function e2eTable(table: E2eConfig, { command, timeoutMs }: { command?: string | null; timeoutMs?: number }): E2eConfig {
@@ -148,15 +183,31 @@ export function tightenAutonomy(
   specs: string[],
 ): { host: Record<string, unknown>; ignored: string[] } {
   const current = mergeAutonomy(defaults, host).autonomy;
-  const requested: Record<string, unknown> = {};
+  const requested: Record<string, unknown> = Object.create(null);
   for (const spec of specs) {
     if (!spec.includes('=')) throw new Error(`autonomy value must be key=value: ${spec}`);
     const [key, value] = splitOnce(spec, '=');
-    requested[key] = Array.isArray(defaults[key]) ? value.split(',').filter(Boolean) : typeof defaults[key] === 'number' ? Number(value) : value;
+    if (FORBIDDEN_KEYS.has(key)) throw new Error(`invalid autonomy key: ${key}`);
+    if (!Object.hasOwn(defaults, key)) throw new Error(`unknown autonomy key: ${key}`);
+    const defaultValue = defaults[key];
+    if (Array.isArray(defaultValue)) {
+      requested[key] = value.split(',').filter(Boolean);
+    } else if (typeof defaultValue === 'number') {
+      if (!value.trim()) throw new Error(`autonomy value for ${key} must be a finite number`);
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed)) throw new Error(`autonomy value for ${key} must be a finite number`);
+      requested[key] = parsed;
+    } else {
+      requested[key] = value;
+    }
   }
   const { autonomy, ignored } = mergeAutonomy(current, requested);
   if (typeof requested.notifyTtlDays === 'number' && requested.notifyTtlDays > current.notifyTtlDays) ignored.push('notifyTtlDays: looser than current');
-  return { host: { ...host, ...Object.fromEntries(Object.keys(requested).map((key) => [key, autonomy[key]])) }, ignored };
+  const nextHost: Record<string, unknown> = { ...host };
+  for (const key of Object.keys(requested)) {
+    nextHost[key] = autonomy[key];
+  }
+  return { host: nextHost, ignored };
 }
 
 export interface ConfigCheckResult {
