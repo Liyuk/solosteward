@@ -646,6 +646,9 @@ test('safetyFiles detects non-canonical POSIX safety paths with .., ., //, leadi
     'foo/../.github/workflows/ci.yml',
     '  .github//workflows/ci.yml  ',
     'scripts//check.mjs',
+    './scripts/./check.mjs',
+    'docs/../scripts/check.mjs',
+    '  .githooks/pre-commit  ',
     'runtime/./goals.json',
     '/.githooks/pre-push',
     '../bin/gh',
@@ -658,6 +661,7 @@ test('safetyFiles detects non-canonical POSIX safety paths with .., ., //, leadi
     '',
   ]);
   assert.deepEqual(result, [
+    '.githooks/pre-commit',
     '.githooks/pre-push',
     '.github/workflows/ci.yml',
     'bin/gh',
@@ -698,4 +702,33 @@ test('sumLaneTokens, checkBudgetLimits, and detectWorktreeMutation handle malfor
   assert.equal(mixedEntries.mutated, true);
   assert.equal(mixedEntries.headChanged, false);
   assert.deepEqual(mixedEntries.changedPaths, ['runtime/safety.ts']);
+
+  const trimmedSameHead = detectWorktreeMutation(
+    { head: '  abc123\n', status: [] },
+    { head: 'abc123', status: [] },
+  );
+  assert.equal(trimmedSameHead.mutated, false);
+  assert.equal(trimmedSameHead.headChanged, false);
+
+  const blankHeadsAsNull = detectWorktreeMutation(
+    { head: '   ', status: [] },
+    { head: '', status: [] },
+  );
+  assert.equal(blankHeadsAsNull.mutated, false);
+  assert.equal(blankHeadsAsNull.headChanged, false);
+
+  const blankToNull = detectWorktreeMutation(
+    { head: null, status: [] },
+    { head: ' \t ', status: [] },
+  );
+  assert.equal(blankToNull.mutated, false);
+  assert.equal(blankToNull.headChanged, false);
+
+  const blankToTrimmedHead = detectWorktreeMutation(
+    { head: '   ', status: [] },
+    { head: '  def456  ', status: [] },
+  );
+  assert.equal(blankToTrimmedHead.mutated, true);
+  assert.equal(blankToTrimmedHead.headChanged, true);
+  assert.equal(blankToTrimmedHead.summary, 'HEAD changed (null -> def456)');
 });
