@@ -1,4 +1,4 @@
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -61,6 +61,8 @@ export async function executableOnPath(name: string, dirs: string[]): Promise<bo
     if (!dir) continue;
     const file = join(dir, name);
     try {
+      const st = await stat(file);
+      if (!st.isFile()) continue;
       await access(file, constants.X_OK);
       return true;
     } catch {
