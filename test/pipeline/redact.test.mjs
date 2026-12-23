@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { clipRedacted, diffHasSecret, failureSignature, failureSignatureLine, oneLine, redactDiff } from '../../runtime/redact.ts';
+import { clipRedacted, diffHasSecret, failureSignature, failureSignatureLine, oneLine, redactDiff, redactSecrets } from '../../runtime/redact.ts';
 
 // Build synthetic secret tokens via concatenation so this test file's own diff passes diffHasSecret.
 const AUTH_SCHEME = 'Bea' + 'rer';
@@ -229,7 +229,7 @@ test('clipRedacted guards max <= 0, non-finite max, fractional max, and surrogat
   assert.equal(clipRedacted('abcdef', 3.9), 'def');
 
   const long = 'a'.repeat(2500);
-  assert.equal(clipRedacted(long, Number.NaN).length, 2000);
+  assert.equal(clipRedacted(long, Number.NaN), '');
   assert.equal(clipRedacted(long, Number.POSITIVE_INFINITY).length, 2500);
 
   // '😀' is a UTF-16 surrogate pair (\uD83D\uDE00, length 2)
@@ -239,7 +239,7 @@ test('clipRedacted guards max <= 0, non-finite max, fractional max, and surrogat
   assert.equal(clipRedacted('ab😀c', 3), '😀c');
 });
 
-test('oneLine guards max <= 0, NaN default, Infinity, and fractional max', () => {
+test('oneLine guards max <= 0, NaN, Infinity, and fractional max', () => {
   assert.equal(oneLine('hello\n  world', 0), '');
   assert.equal(oneLine('hello\n  world', -0), '');
   assert.equal(oneLine('hello\n  world', -5), '');
@@ -248,7 +248,7 @@ test('oneLine guards max <= 0, NaN default, Infinity, and fractional max', () =>
   assert.equal(oneLine('hello\n  world', 5.9), 'world');
 
   const long = 'a'.repeat(400);
-  assert.equal(oneLine(long, Number.NaN).length, 240);
+  assert.equal(oneLine(long, Number.NaN), '');
   assert.equal(oneLine(long, Number.POSITIVE_INFINITY).length, 400);
 });
 
@@ -324,4 +324,27 @@ test('redactDiff matches sensitivePaths with backslashes, leading /, duplicate /
   for (const ignored of ['', '/', '///', '.', './']) {
     assert.equal(redactDiff(diff, [ignored]), diff, `ignored needle ${JSON.stringify(ignored)}`);
   }
+});
+
+test('redactSecrets does not match Bearer or key/value patterns across newlines', () => {
+  const bearerNewline = `${AUTH_SCHEME}\nnext_line_value`;
+  assert.equal(redactSecrets(bearerNewline), bearerNewline);
+
+  const bearerCrLf = `${AUTH_SCHEME}\r\nnext_line_value`;
+  assert.equal(redactSecrets(bearerCrLf), bearerCrLf);
+
+  const bearerSameLine = `${AUTH_SCHEME}\tinline_secret_value\nkeep_me`;
+  assert.equal(redactSecrets(bearerSameLine), '[redacted]\nkeep_me');
+
+  const keyColonNewline = `${'tok' + 'en'}:\nnext_line_word`;
+  assert.equal(redactSecrets(keyColonNewline), keyColonNewline);
+
+  const keyBeforeColonNewline = `${'sec' + 'ret'}\n:value`;
+  assert.equal(redactSecrets(keyBeforeColonNewline), keyBeforeColonNewline);
+
+  const keyEqNewline = `${TOKEN_KEY}\nnext_line_word`;
+  assert.equal(redactSecrets(keyEqNewline), keyEqNewline);
+
+  const apiKeySameLine = `${'api' + '_key'}:\tinline_key_val\nkeep_me`;
+  assert.equal(redactSecrets(apiKeySameLine), '[redacted]\nkeep_me');
 });
