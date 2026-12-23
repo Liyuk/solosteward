@@ -49,10 +49,13 @@ export function recordUsage(ledger: UsageLedger, row: UsageRow): void {
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
-const finiteNumber = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const finiteNumber = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
 
-const nonEmptyString = (v: unknown, fallback: string): string =>
-  typeof v === 'string' && v.length > 0 ? v : fallback;
+const nonEmptyString = (v: unknown, fallback: string): string => {
+  if (typeof v !== 'string') return fallback;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : fallback;
+};
 
 // Event rows (e.g. a fallback switch) are kept for audit and never counted as calls.
 const callRows = (rows: UsageRow[]): UsageRow[] => rows.filter((r) => isPlainObject(r) && r.event === undefined);
@@ -103,7 +106,7 @@ export const roleTotals = (ledger: UsageLedger, issue: string | number, role: st
 
 /** Input plus output tokens spent on an issue by rows recorded strictly after `afterAt`. */
 export const tokensSince = (ledger: UsageLedger, { issue, afterAt }: { issue: string | number; afterAt: number }): number => callRows(ledger.rows)
-  .filter((r) => r.issue === issue && typeof r.at === 'number' && r.at > afterAt)
+  .filter((r) => r.issue === issue && typeof r.at === 'number' && Number.isFinite(r.at) && r.at > afterAt)
   .reduce((sum, r) => sum + finiteNumber(r.inputTokens) + finiteNumber(r.outputTokens), 0);
 
 const usagePath = (issue: string | number): string => `state/usage/${assertSafeId(issue)}.json`;
@@ -119,7 +122,13 @@ export async function loadUsageLedger(workRoot: string, issue: string | number):
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return createLedger();
     throw err;
   }
-  const parsed: unknown = JSON.parse(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: unknown) {
+    if (err instanceof SyntaxError) return createLedger();
+    throw err;
+  }
   if (!Array.isArray(parsed)) return createLedger();
   return { rows: parsed.filter((entry): entry is UsageRow => isPlainObject(entry)) };
 }
