@@ -32,6 +32,13 @@ type RedCheckForge = ForgeClient & {
   getFailedCheckLog?(runId: string): Promise<string>;
 };
 
+const FAILING_CHECK_CONCLUSIONS = new Set(['failure', 'timed_out']);
+
+function normalizePositiveInt(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return fallback;
+  return Math.floor(value);
+}
+
 async function pushRecordedHead(
   inbox: InboxHandle,
   git: GitClient,
@@ -52,29 +59,38 @@ export async function runFixerForRedHead(
   issueNumber: number,
   worktreePath: string,
 ): Promise<'fixed' | 'blocked' | 'failed' | 'skipped'> {
-  const workspace = ctx.workspace;
+  const workspace = typeof ctx.workspace === 'string' ? ctx.workspace.trim() : '';
   const forge = ctx.forge as RedCheckForge;
   const git = ctx.git as GitClient;
-  if (!workspace || !forge.listCheckRuns || !worktreePath) return 'skipped';
+  const worktree = typeof worktreePath === 'string' ? worktreePath.trim() : '';
+  if (!workspace || !forge.listCheckRuns || !worktree) return 'skipped';
   const branch = issueBranchName(issueNumber);
-  const head = (await forge.findPullRequestForBranch(branch))?.headSha;
+  const rawHead = (await forge.findPullRequestForBranch(branch))?.headSha;
+  const head = typeof rawHead === 'string' ? rawHead.trim() : '';
   if (!head) return 'skipped';
   const inbox = openInbox(workspace);
   const fixerRows = inbox.rows().filter((row) => row.body.issue === issueNumber && (
     row.kind === INBOX_KIND.fixerRun || row.kind === INBOX_KIND.fixerFail
   ));
-  const pending = [...fixerRows].reverse().find((row) => row.kind === INBOX_KIND.fixerRun && typeof row.body.head === 'string' && row.body.head);
-  const pendingHead = typeof pending?.body.head === 'string' ? pending.body.head : '';
+  const pending = [...fixerRows].reverse().find(
+    (row) => row.kind === INBOX_KIND.fixerRun && typeof row.body.head === 'string' && row.body.head.trim().length > 0,
+  );
+  const pendingHead = typeof pending?.body.head === 'string' ? pending.body.head.trim() : '';
   if (pendingHead && !inbox.applied(`push:${branch}:${pendingHead}`)) {
-    await pushRecordedHead(inbox, git, issueNumber, branch, worktreePath, pendingHead);
+    await pushRecordedHead(inbox, git, issueNumber, branch, worktree, pendingHead);
     return 'fixed';
   }
   const required = pollMergeRequiredCheckNames(ctx.settings);
-  const failing = (await forge.listCheckRuns(head)).filter((check) => (
-    required.includes(check.name) && check.status === 'completed' && check.conclusion === 'failure'
+  const checkRuns = await forge.listCheckRuns(head);
+  const failing = (Array.isArray(checkRuns) ? checkRuns : []).filter((check) => (
+    check != null
+    && required.includes(check.name)
+    && check.status === 'completed'
+    && check.conclusion != null
+    && FAILING_CHECK_CONCLUSIONS.has(check.conclusion)
   ));
   if (!failing.length) return 'skipped';
-  const cap = ctx.settings.limits.acceptanceRounds;
+  const cap = normalizePositiveInt(ctx.settings.limits.acceptanceRounds, 1);
   const blockId = `block:fixer:${issueNumber}`;
   if (fixerRows.length >= cap || inbox.row(blockId)) {
     await blockLabeled(ctx, issueNumber, blockId, 'fixer_blocked', { issue: issueNumber, cap }, FIXER_BLOCK_COMMENT);
@@ -84,9 +100,10 @@ export async function runFixerForRedHead(
   if (!issue) return 'skipped';
   const logs: string[] = [];
   for (const check of failing) {
-    if (!check.runId || !forge.getFailedCheckLog) continue;
+    const runId = typeof check.runId === 'string' ? check.runId.trim() : '';
+    if (!runId || !forge.getFailedCheckLog) continue;
     try {
-      const excerpt = clipRedacted(await forge.getFailedCheckLog(check.runId));
+      const excerpt = clipRedacted(await forge.getFailedCheckLog(runId));
       if (excerpt) logs.push(`Check ${check.name} log:\n${excerpt}`);
     } catch { /* the check name is still in the prompt */ }
   }
@@ -96,7 +113,7 @@ export async function runFixerForRedHead(
     ...logs,
     buildPrompt(issue),
   ].join('\n\n');
-  await git.checkoutHead(worktreePath, head);
+  await git.checkoutHead(worktree, head);
   const result = await createAdapter({
     settings: ctx.settings,
     native: ctx.native as AdapterNativeRunner,
@@ -106,7 +123,7 @@ export async function runFixerForRedHead(
   }).run({
     role: 'fixer',
     prompt,
-    worktree: worktreePath,
+    worktree,
     timeoutMs: ctx.settings.limits.cycleDeadlineMs,
     maxTurns: ctx.settings.limits.maxTurns,
     write: true,
@@ -123,13 +140,14 @@ export async function runFixerForRedHead(
     }
     return 'failed';
   }
+  const nextHead = typeof result.head === 'string' ? result.head.trim() : '';
   inbox.append({
     id: `fixer:run:${issueNumber}:${n}`,
     kind: INBOX_KIND.fixerRun,
-    body: { issue: issueNumber, head: result.head, runId: result.runId, usage: result.usage },
+    body: { issue: issueNumber, head: nextHead || null, runId: result.runId, usage: result.usage },
   });
-  if (typeof result.head === 'string' && result.head.length > 0) {
-    await pushRecordedHead(inbox, git, issueNumber, branch, worktreePath, result.head);
+  if (nextHead.length > 0) {
+    await pushRecordedHead(inbox, git, issueNumber, branch, worktree, nextHead);
   }
   return 'fixed';
 }
@@ -143,7 +161,7 @@ function buildReviewPrompt(issue: ForgeIssue, input: { branch: string; head: str
 }
 
 export async function runReviewerPullRequest(ctx: RunContext, issueNumber: number): Promise<void> {
-  const workspace = ctx.workspace;
+  const workspace = typeof ctx.workspace === 'string' ? ctx.workspace.trim() : '';
   const forge = ctx.forge as ForgeClient;
   const git = ctx.git as GitClient;
   const spawn = ctx.spawn as ProcessSpawn;
@@ -154,7 +172,7 @@ export async function runReviewerPullRequest(ctx: RunContext, issueNumber: numbe
   const pr = await forge.findPullRequestForBranch(branch);
   if (!pr) return;
 
-  const head = pr.headSha;
+  const head = typeof pr.headSha === 'string' ? pr.headSha.trim() : '';
   if (!head) return;
 
   const inbox = openInbox(workspace);
@@ -165,7 +183,7 @@ export async function runReviewerPullRequest(ctx: RunContext, issueNumber: numbe
   if (!issue) return;
 
   const settings = ctx.settings;
-  const cap = settings.limits.implementerAttempts ?? DEFAULT_IMPLEMENTER_ATTEMPTS;
+  const cap = normalizePositiveInt(settings.limits.implementerAttempts, DEFAULT_IMPLEMENTER_ATTEMPTS);
   const reviewBlock = `block:review:${head}`;
   if (reviewFailCount(inbox, head) >= cap || inbox.row(reviewBlock)) {
     await blockLabeled(ctx, issueNumber, reviewBlock, 'review_blocked', { issue: issueNumber, head, cap }, REVIEW_BLOCK_COMMENT);
