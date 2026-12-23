@@ -9,6 +9,10 @@ import type { RoleResult } from './types.ts';
 
 export type ChildSpec = { title: string; body: string; files: string[]; acceptance?: string };
 
+function sanitizeSingleLine(value: unknown): string {
+  return typeof value === 'string' ? value.replace(/[\r\n]+/g, ' ').trim() : '';
+}
+
 export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; ask: Ask | null } {
   let parsed: Record<string, unknown> | null = null;
   for (const line of result.evidence) {
@@ -29,15 +33,14 @@ export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; 
     for (const row of rec.children) {
       if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
       const item = row as { title?: unknown; body?: unknown; files?: unknown; acceptance?: unknown };
-      const title = typeof item.title === 'string' ? item.title.trim() : '';
+      const title = sanitizeSingleLine(item.title);
       const body = typeof item.body === 'string' ? item.body.trim() : '';
       const files = Array.isArray(item.files)
         ? item.files
-            .filter((file): file is string => typeof file === 'string')
-            .map((file) => file.trim())
+            .map(sanitizeSingleLine)
             .filter((file) => file.length > 0)
         : [];
-      const acceptance = typeof item.acceptance === 'string' ? item.acceptance.trim() : '';
+      const acceptance = sanitizeSingleLine(item.acceptance);
       if (!title) continue;
       children.push(acceptance ? { title, body, files: files.slice(0, 5), acceptance } : { title, body, files: files.slice(0, 5) });
     }
@@ -45,14 +48,13 @@ export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; 
   let ask: Ask | null = null;
   if (rec.ask && typeof rec.ask === 'object' && !Array.isArray(rec.ask)) {
     const row = rec.ask as { question?: unknown; options?: unknown; default?: unknown; timeout?: unknown };
-    const question = typeof row.question === 'string' ? row.question.trim() : '';
-    const defaultOption = typeof row.default === 'string' ? row.default.trim() : '';
-    const trimmedTimeout = typeof row.timeout === 'string' ? row.timeout.trim() : '';
+    const question = sanitizeSingleLine(row.question);
+    const defaultOption = sanitizeSingleLine(row.default);
+    const trimmedTimeout = sanitizeSingleLine(row.timeout);
     const timeout = trimmedTimeout || '24h';
     const options = Array.isArray(row.options)
       ? row.options
-          .filter((option): option is string => typeof option === 'string')
-          .map((option) => option.trim())
+          .map(sanitizeSingleLine)
           .filter((option) => option.length > 0)
       : [];
     if (question && defaultOption) ask = { question, options, defaultOption, timeout };
@@ -61,8 +63,10 @@ export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; 
 }
 
 export function childBody(parent: number, child: ChildSpec): string {
-  const files = child.files.length ? child.files.join(', ') : listedPaths(child.body).join(', ');
-  const acceptance = child.acceptance?.trim() ?? '';
+  const cleanFiles = [...new Set(child.files.map(sanitizeSingleLine).filter((file) => file.length > 0))];
+  const fallbackFiles = [...new Set(listedPaths(child.body).map(sanitizeSingleLine).filter((file) => file.length > 0))];
+  const files = (cleanFiles.length ? cleanFiles : fallbackFiles).join(', ');
+  const acceptance = sanitizeSingleLine(child.acceptance);
   return [
     `Parent: #${parent}`,
     files ? `Files: ${files}` : '',
