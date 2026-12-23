@@ -132,9 +132,16 @@ export function renderSystemdUnit(input: UnitInput, template = ''): string {
   assertValidPath('entry', input.entry);
   const body = template || '';
   assertNoUnresolvedPlaceholders(body.replace(/<workspace>|<entry>/g, ''));
-  return body.replace(/<workspace>|<entry>/g, (match) =>
-    match === '<workspace>' ? input.workspace : input.entry,
-  );
+  return body
+    .split('\n')
+    .map((line) => {
+      const isExecStart = line.trimStart().startsWith('ExecStart=');
+      return line.replace(/<workspace>|<entry>/g, (match) => {
+        const value = match === '<workspace>' ? input.workspace : input.entry;
+        return isExecStart ? quoteSystemdArg(value) : escapeSystemdSpecifiers(value);
+      });
+    })
+    .join('\n');
 }
 
 /** Load the shipped systemd user unit template. */
@@ -202,6 +209,8 @@ export function isHomebrewCellarNodePath(nodePath: string): boolean {
 
 /** Return `~/Documents`, `~/Desktop`, or `~/Downloads` when `targetPath` is inside one, else null. */
 export function findTccProtectedFolder(targetPath: string, home: string = homedir()): string | null {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return null;
+  if (typeof home !== 'string' || !home.trim()) return null;
   const resolvedTarget = resolve(targetPath);
   for (const dir of TCC_PROTECTED_DIRS) {
     const protectedRoot = resolve(home, dir);
@@ -225,7 +234,7 @@ const NAMED_XML_ENTITIES: Record<string, string> = {
 };
 
 function decodeBasicXmlEntities(value: string): string {
-  return value.replace(/&(lt|gt|amp|quot|apos|#(\d+)|#x([0-9a-fA-F]+));/g, (match, name, dec, hex) => {
+  return value.replace(/&(lt|gt|amp|quot|apos|#(\d+)|#[xX]([0-9a-fA-F]+));/g, (match, name, dec, hex) => {
     if (dec !== undefined || hex !== undefined) {
       const cp = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10);
       if (cp >= 0 && cp <= 0x10ffff) {
@@ -238,6 +247,7 @@ function decodeBasicXmlEntities(value: string): string {
 }
 
 export function extractPlistProgramArguments(plistXml: string): string[] {
+  if (typeof plistXml !== 'string') return [];
   const match = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plistXml);
   if (!match) return [];
   const args: string[] = [];
