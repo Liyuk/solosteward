@@ -313,6 +313,12 @@ function asMap(value: Yaml | undefined, label: string): { [key: string]: Yaml } 
   return value;
 }
 
+/** Read a config field only when it is an own data property. Inherited keys, including a YAML `__proto__` map, are ignored. */
+function ownYaml(map: object | null | undefined, key: string): Yaml | undefined {
+  if (!map || !Object.hasOwn(map, key)) return undefined;
+  return (map as { [key: string]: Yaml })[key];
+}
+
 function asString(value: Yaml | undefined, fallback = ''): string {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
@@ -346,32 +352,40 @@ export function parseFallbackChain(raw: unknown): FallbackChainEntry[] | undefin
   return chain.length ? chain : undefined;
 }
 
+function assignPartialRole(target: LaneProfileConfig, source: Partial<RoleConfig>): void {
+  if (source.harness) target.harness = source.harness;
+  if (source.model) target.model = source.model;
+  if (source.effort) target.effort = source.effort;
+  if (source.command) target.command = source.command;
+  if (source.jsonSchema === true) target.jsonSchema = true;
+}
+
 function readRole(map: { [key: string]: Yaml } | undefined): RoleConfig {
   if (!map) return emptyRole();
   const role: RoleConfig = {
-    harness: asString(map.harness),
-    model: asString(map.model),
+    harness: asString(ownYaml(map, 'harness')),
+    model: asString(ownYaml(map, 'model')),
   };
-  const effort = asString(map.effort);
+  const effort = asString(ownYaml(map, 'effort'));
   if (effort) role.effort = effort;
-  const command = asString(map.command);
+  const command = asString(ownYaml(map, 'command'));
   if (command) role.command = command;
-  if (map.jsonSchema === true) role.jsonSchema = true;
+  if (ownYaml(map, 'jsonSchema') === true) role.jsonSchema = true;
   return applyHarnessPreset(role);
 }
 
 function readPartialRole(map: { [key: string]: Yaml } | undefined): Partial<RoleConfig> | undefined {
   if (!map) return undefined;
   const role: Partial<RoleConfig> = {};
-  const harness = asString(map.harness);
+  const harness = asString(ownYaml(map, 'harness'));
   if (harness) role.harness = harness;
-  const model = asString(map.model);
+  const model = asString(ownYaml(map, 'model'));
   if (model) role.model = model;
-  const effort = asString(map.effort);
+  const effort = asString(ownYaml(map, 'effort'));
   if (effort) role.effort = effort;
-  const command = asString(map.command);
+  const command = asString(ownYaml(map, 'command'));
   if (command) role.command = command;
-  if (map.jsonSchema === true) role.jsonSchema = true;
+  if (ownYaml(map, 'jsonSchema') === true) role.jsonSchema = true;
   if (role.harness && Object.hasOwn(HARNESS_PRESETS, role.harness)) {
     role.command = role.command || HARNESS_PRESETS[role.harness];
     role.harness = 'command';
@@ -383,12 +397,12 @@ function readLaneProfile(map: { [key: string]: Yaml } | undefined): LaneProfileC
   if (!map) return undefined;
   const profile: LaneProfileConfig = {};
   const topLevel = readPartialRole(map);
-  if (topLevel) Object.assign(profile, topLevel);
-  const rolesMap = asMapOrEmpty(map.roles);
+  if (topLevel) assignPartialRole(profile, topLevel);
+  const rolesMap = asMapOrEmpty(ownYaml(map, 'roles'));
   if (rolesMap) {
     const roles: Partial<Record<LaneRoleName, Partial<RoleConfig>>> = {};
     for (const name of ['implementer', 'reviewer', 'fixer', 'splitter'] as const) {
-      const entry = readPartialRole(asMapOrEmpty(rolesMap[name]));
+      const entry = readPartialRole(asMapOrEmpty(ownYaml(rolesMap, name)));
       if (entry) roles[name] = entry;
     }
     if (Object.keys(roles).length) profile.roles = roles;
@@ -401,7 +415,7 @@ function readProfiles(value: Yaml | undefined): LaneProfilesConfig | undefined {
   if (!map) return undefined;
   const profiles: LaneProfilesConfig = {};
   for (const name of ['standard', 'deep'] as const) {
-    const entry = readLaneProfile(asMapOrEmpty(map[name]));
+    const entry = readLaneProfile(asMapOrEmpty(ownYaml(map, name)));
     if (entry) profiles[name] = entry;
   }
   return Object.keys(profiles).length ? profiles : undefined;
@@ -410,51 +424,55 @@ function readProfiles(value: Yaml | undefined): LaneProfilesConfig | undefined {
 export function projectConfigFromDocument(value: Yaml): ProjectConfig {
   const root = asMap(value, 'config');
   const config = defaultProjectConfig();
-  config.checkCommand = asString(root.checkCommand);
-  const timeout = root.checkTimeoutSec;
+  config.checkCommand = asString(ownYaml(root, 'checkCommand'));
+  const timeout = ownYaml(root, 'checkTimeoutSec');
   if (typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0) config.checkTimeoutSec = timeout;
   for (const key of ['implementTimeoutSec', 'fixTimeoutSec', 'reviewTimeoutSec'] as const) {
-    const val = root[key];
+    const val = ownYaml(root, key);
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) config[key] = val;
   }
-  config.lanes = clampLanes(root.lanes);
-  config.sensitivePaths = asStringList(root.sensitivePaths);
-  config.requiredChecks = asStringList(root.requiredChecks);
-  const roles = root.roles;
-  const roleMap = roles && typeof roles === 'object' && !Array.isArray(roles) ? roles : {};
-  config.roles.implementer = readRole(asMapOrEmpty(roleMap.implementer));
-  config.roles.reviewer = readRole(asMapOrEmpty(roleMap.reviewer));
-  config.roles.fixer = readRole(asMapOrEmpty(roleMap.fixer));
-  const splitter = readRole(asMapOrEmpty(roleMap.splitter));
+  config.lanes = clampLanes(ownYaml(root, 'lanes'));
+  config.sensitivePaths = asStringList(ownYaml(root, 'sensitivePaths'));
+  config.requiredChecks = asStringList(ownYaml(root, 'requiredChecks'));
+  const roles = ownYaml(root, 'roles');
+  const roleMap = roles && typeof roles === 'object' && !Array.isArray(roles) ? roles : undefined;
+  config.roles.implementer = readRole(asMapOrEmpty(roleMap ? ownYaml(roleMap, 'implementer') : undefined));
+  config.roles.reviewer = readRole(asMapOrEmpty(roleMap ? ownYaml(roleMap, 'reviewer') : undefined));
+  config.roles.fixer = readRole(asMapOrEmpty(roleMap ? ownYaml(roleMap, 'fixer') : undefined));
+  const splitter = readRole(asMapOrEmpty(roleMap ? ownYaml(roleMap, 'splitter') : undefined));
   config.roles.splitter = splitter.harness ? splitter : { ...config.roles.implementer };
-  const supervisor = readRole(asMapOrEmpty(roleMap.supervisor));
+  const supervisor = readRole(asMapOrEmpty(roleMap ? ownYaml(roleMap, 'supervisor') : undefined));
   if (hasRoleConfig(supervisor)) config.roles.supervisor = supervisor;
-  const profiles = readProfiles(root.profiles);
+  const profiles = readProfiles(ownYaml(root, 'profiles'));
   if (profiles) config.profiles = profiles;
-  const fallback = asString(root.fallbackModel);
+  const fallback = asString(ownYaml(root, 'fallbackModel'));
   if (fallback) config.fallbackModel = fallback;
-  const escalation = asString(root.escalationModel);
+  const escalation = asString(ownYaml(root, 'escalationModel'));
   if (escalation) config.escalationModel = escalation;
-  const fallbackChain = parseFallbackChain(root.fallbackChain);
+  const fallbackChain = parseFallbackChain(ownYaml(root, 'fallbackChain'));
   if (fallbackChain) config.fallbackChain = fallbackChain;
-  config.pinAfterMerge = root.pinAfterMerge === true;
-  if (typeof root.quotaFiveHourMin === 'number' && Number.isFinite(root.quotaFiveHourMin) && root.quotaFiveHourMin >= 0) {
-    config.quotaFiveHourMin = root.quotaFiveHourMin;
+  config.pinAfterMerge = ownYaml(root, 'pinAfterMerge') === true;
+  const quotaFiveHourMin = ownYaml(root, 'quotaFiveHourMin');
+  if (typeof quotaFiveHourMin === 'number' && Number.isFinite(quotaFiveHourMin) && quotaFiveHourMin >= 0) {
+    config.quotaFiveHourMin = quotaFiveHourMin;
   }
-  if (typeof root.quotaWeeklyMin === 'number' && Number.isFinite(root.quotaWeeklyMin) && root.quotaWeeklyMin >= 0) {
-    config.quotaWeeklyMin = root.quotaWeeklyMin;
+  const quotaWeeklyMin = ownYaml(root, 'quotaWeeklyMin');
+  if (typeof quotaWeeklyMin === 'number' && Number.isFinite(quotaWeeklyMin) && quotaWeeklyMin >= 0) {
+    config.quotaWeeklyMin = quotaWeeklyMin;
   }
-  if (typeof root.cycleMs === 'number' && Number.isFinite(root.cycleMs) && root.cycleMs >= 1000) {
-    config.cycleMs = root.cycleMs;
+  const cycleMs = ownYaml(root, 'cycleMs');
+  if (typeof cycleMs === 'number' && Number.isFinite(cycleMs) && cycleMs >= 1000) {
+    config.cycleMs = cycleMs;
   }
-  if (typeof root.maxFixRounds === 'number' && Number.isFinite(root.maxFixRounds) && root.maxFixRounds >= 1) {
-    config.maxFixRounds = Math.floor(root.maxFixRounds);
+  const maxFixRounds = ownYaml(root, 'maxFixRounds');
+  if (typeof maxFixRounds === 'number' && Number.isFinite(maxFixRounds) && maxFixRounds >= 1) {
+    config.maxFixRounds = Math.floor(maxFixRounds);
   }
-  const askTimeout = asString(root.askTimeout);
+  const askTimeout = asString(ownYaml(root, 'askTimeout'));
   if (askTimeout) config.askTimeout = askTimeout;
-  const limitsMap = asMapOrEmpty(root.limits);
+  const limitsMap = asMapOrEmpty(ownYaml(root, 'limits'));
   for (const key of ['maxLaneInvocations', 'maxLaneTokens', 'maxDailyInvocations', 'maxDailyTokens'] as const) {
-    const raw = root[key] ?? limitsMap?.[key];
+    const raw = ownYaml(root, key) ?? (limitsMap ? ownYaml(limitsMap, key) : undefined);
     if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) {
       config[key] = Math.floor(raw);
     }
@@ -500,9 +518,11 @@ export async function findGlobalConfigPath(home: string): Promise<string | null>
 
 export function globalConfigFromDocument(value: Yaml): GlobalConfig {
   const root = asMap(value, 'global config');
-  const roles = asMapOrEmpty(root.roles);
-  const supervisor = readRole(asMapOrEmpty(roles?.supervisor) ?? asMapOrEmpty(root.supervisor));
-  const fallbackChain = parseFallbackChain(root.fallbackChain);
+  const roles = asMapOrEmpty(ownYaml(root, 'roles'));
+  const supervisor = readRole(
+    asMapOrEmpty(roles ? ownYaml(roles, 'supervisor') : undefined) ?? asMapOrEmpty(ownYaml(root, 'supervisor')),
+  );
+  const fallbackChain = parseFallbackChain(ownYaml(root, 'fallbackChain'));
   const out: GlobalConfig = {};
   if (hasRoleConfig(supervisor)) out.supervisor = supervisor;
   if (fallbackChain) out.fallbackChain = fallbackChain;
