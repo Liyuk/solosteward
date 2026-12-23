@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, readdir, rm, rmdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { IN_REPO_DIR } from './project-paths.ts';
@@ -40,7 +41,15 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
+function assertValidSkillRoot(skillRoot: unknown): string {
+  if (typeof skillRoot !== 'string' || skillRoot.trim().length === 0) {
+    throw new TypeError(`skillRoot must be a non-empty string, got ${typeof skillRoot === 'string' ? JSON.stringify(skillRoot) : String(skillRoot)}`);
+  }
+  return skillRoot;
+}
+
 export async function readManifest(skillRoot: string): Promise<SkillManifest | null> {
+  assertValidSkillRoot(skillRoot);
   const manifestPath = join(skillRoot, MANIFEST_REL);
   let raw: string;
   try {
@@ -96,6 +105,7 @@ export async function installSkill({
   withAgents?: boolean;
   shipped?: { thinDir: string; agentsDir: string; solostewardDir?: string };
 }): Promise<{ written: string[]; removed: string[] }> {
+  assertValidSkillRoot(skillRoot);
   const root = resolve(skillRoot);
   const prev = (await readManifest(skillRoot)) ?? { version: 1, files: [], dirs: [] };
   const written: string[] = [];
@@ -142,12 +152,20 @@ export async function installSkill({
     files: unique([...prev.files, ...written.map(rel), MANIFEST_REL]),
     dirs: unique([...prev.dirs, ...created.map(rel)]),
   };
-  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const tempPath = `${manifestPath}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  try {
+    await writeFile(tempPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    await rename(tempPath, manifestPath);
+  } catch (err) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw err;
+  }
   return { written: [...written, manifestPath], removed: [] };
 }
 
 /** Removes exactly the files the install manifest lists, then the empty directories the install created. */
 export async function uninstallSkill({ skillRoot }: { skillRoot: string }): Promise<{ written: string[]; removed: string[] }> {
+  assertValidSkillRoot(skillRoot);
   const manifest = await readManifest(skillRoot);
   if (!manifest) throw new Error(`no solosteward skill install manifest in ${skillRoot}`);
   const root = resolve(skillRoot);
@@ -157,9 +175,12 @@ export async function uninstallSkill({ skillRoot }: { skillRoot: string }): Prom
   );
   const removed: string[] = [];
   for (const path of files) {
-    if (!existsSync(path)) continue;
-    await rm(path);
-    removed.push(path);
+    try {
+      await rm(path);
+      removed.push(path);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
   }
   for (const dir of dirs) {
     await rmdir(dir).catch((err: unknown) => {
