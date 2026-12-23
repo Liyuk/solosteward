@@ -17,7 +17,7 @@ export interface ResolvedRelease {
   path: string;
 }
 
-const fail = (reason: string): never => { throw new ReleaseError(`${reason}; no work started`); };
+function fail(reason: string): never { throw new ReleaseError(`${reason}; no work started`); }
 const SHA = /^[0-9a-f]{7,40}$/;
 
 const resolveBaseDir = (baseDir: string): string => {
@@ -49,7 +49,7 @@ export async function assertCurrentReplaceable(baseDir: string): Promise<void> {
     existing = await lstat(join(base, 'current'));
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
-    fail(`cannot inspect current: ${err instanceof Error ? err.message : String(err)}`);
+    return fail(`cannot inspect current: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (!existing.isSymbolicLink()) fail('current exists and is not a symlink');
 }
