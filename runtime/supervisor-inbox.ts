@@ -175,7 +175,8 @@ function isValidResolution(value: unknown): value is SupervisorInboxResolution {
 
 function formatIsoTimestamp(value: number | undefined): string {
   const ms = typeof value === 'number' && Number.isFinite(value) ? value : Date.now();
-  return new Date(ms).toISOString();
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 }
 
 export function parseJournalLine(slice: Buffer): JournalLine {
@@ -317,6 +318,9 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
     path: file,
 
     enqueue(input) {
+      if (!isValidKind(input.kind)) {
+        throw new TypeError(`supervisor inbox enqueue input.kind is invalid: ${String(input.kind)}`);
+      }
       if (input.externalId) {
         for (const id of order) {
           const hit = entries.get(id);
@@ -334,7 +338,7 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
         const existing = list({ status: 'pending', kind: input.kind, issue, slug: input.slug })[0];
         if (existing) return existing;
       }
-      const at = input.createdAt ?? formatIsoTimestamp(nowMs());
+      const at = isNonEmptyString(input.createdAt) ? input.createdAt : formatIsoTimestamp(nowMs());
       const nextSeq = seq + 1;
       const id = `${input.kind}:${input.slug ?? 'default'}:${issue}:${nextSeq}`;
       const entry: SupervisorNotice = {
@@ -378,7 +382,7 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
         by: input.by?.trim() || 'owner',
         reply: input.reply,
         action,
-        resolvedAt: input.resolvedAt ?? formatIsoTimestamp(nowMs()),
+        resolvedAt: isNonEmptyString(input.resolvedAt) ? input.resolvedAt : formatIsoTimestamp(nowMs()),
       };
       appendRecord({ type: 'resolve', id: hit.id, resolution });
       return cloneNotice(entries.get(hit.id)!);
@@ -386,7 +390,7 @@ function createStore(file: string | null, initial: JournalLine[], nowMs: () => n
     markApplied(id, appliedAt) {
       const hit = entries.get(id);
       if (!hit || hit.appliedAt) return false;
-      appendRecord({ type: 'applied', id, appliedAt: appliedAt ?? formatIsoTimestamp(nowMs()) });
+      appendRecord({ type: 'applied', id, appliedAt: isNonEmptyString(appliedAt) ? appliedAt : formatIsoTimestamp(nowMs()) });
       return true;
     },
   };
