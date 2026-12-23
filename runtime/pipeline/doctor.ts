@@ -1,5 +1,5 @@
 import { readFile, realpath } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { executableOnPath, splitPath } from './env.ts';
 import { refuse, ROLE_NAMES, type DoctorDeps, type Settings } from './types.ts';
 
@@ -28,7 +28,19 @@ export async function loadSettings(workspace: string): Promise<Settings> {
   return normalizeSettings(parsed as Settings);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function assertSettingsShape(settings: unknown): asserts settings is Settings {
+  if (!isPlainObject(settings)) refuse('invalid .solosteward/settings.json');
+  for (const section of ['e2e', 'merge', 'limits', 'roles'] as const) {
+    if (!isPlainObject(settings[section])) refuse(`missing or invalid settings.${section}`);
+  }
+}
+
 export function normalizeSettings(settings: Settings): Settings {
+  assertSettingsShape(settings);
   if (!settings.merge.silentPaths?.length) {
     settings.merge.silentPaths = [...DEFAULT_SILENT_PATHS];
   }
@@ -43,7 +55,7 @@ function pathInside(child: string, root: string): boolean {
   const r = resolve(root);
   if (c === r) return true;
   const rel = relative(r, c);
-  return rel !== '' && !rel.startsWith('..') && !rel.includes('..');
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 }
 
 export async function doctor(deps: DoctorDeps): Promise<void> {
@@ -56,16 +68,22 @@ export async function doctor(deps: DoctorDeps): Promise<void> {
   if (!settings.merge.requiredChecks?.length) refuse('empty merge.requiredChecks');
 
   const limits = settings.limits;
-  if (limits.usageCap == null || Number.isNaN(Number(limits.usageCap))) {
-    refuse('missing usage cap');
+  if (!Number.isFinite(limits.usageCap) || limits.usageCap < 0) {
+    refuse('invalid usage cap');
   }
-  if (limits.acceptanceRounds < 1) refuse('acceptanceRounds below 1');
-  if (limits.maxTurns < 1) refuse('maxTurns below 1');
-  if (limits.implementerAttempts == null || limits.implementerAttempts < 1) {
-    refuse('implementerAttempts below 1');
+  if (!Number.isFinite(limits.acceptanceRounds) || limits.acceptanceRounds < 1) {
+    refuse('acceptanceRounds must be a finite number >= 1');
+  }
+  if (!Number.isFinite(limits.maxTurns) || limits.maxTurns < 1) {
+    refuse('maxTurns must be a finite number >= 1');
+  }
+  if (!Number.isFinite(limits.implementerAttempts) || limits.implementerAttempts < 1) {
+    refuse('implementerAttempts must be a finite number >= 1');
   }
   const pause = limits.usagePausePercent;
-  if (pause < 1 || pause > 99) refuse('usagePausePercent outside 1–99');
+  if (!Number.isFinite(pause) || pause < 1 || pause > 99) {
+    refuse('usagePausePercent outside 1–99');
+  }
   if (settings.heartbeat?.issue !== undefined && (!Number.isInteger(settings.heartbeat.issue) || settings.heartbeat.issue < 1)) refuse('invalid heartbeat.issue');
 
   const pathDirs = deps.pathEntries ?? splitPath(process.env.PATH);
