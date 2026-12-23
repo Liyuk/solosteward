@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ROLES } from '../../runtime/routing.ts';
-import { FAMILY_MODEL } from '../../runtime/claude-code-native.ts';
+import { FAMILY_MODEL, nativeSubagentSpec } from '../../runtime/claude-code-native.ts';
 import { HARNESS_CONFIG, dispatchTarget, loadHarnessConfig, nativeLaunch, roleFamily, validateModes } from '../../runtime/harness-config.ts';
 
 // Settings tables are validated in memory: the seams under test are validateModes, dispatchTarget and nativeLaunch.
@@ -67,4 +67,61 @@ test('missing native capability fails closed: an unreported or false capability,
 
 test('a main session without native subagent capability still fails at config load', () => {
   assert.throws(() => validateModes({ ...base(), mainSession: 'pi' }), /mainSession "pi" has no native subagent capability/);
+});
+
+test('nativeSubagentSpec rejects null, undefined, array, and non-object rows with a descriptive Error', () => {
+  for (const row of [null, undefined, [], 'native', 42, true]) {
+    assert.throws(
+      () => nativeSubagentSpec({ role: 'developer', row, family: 'execution', prompt: 'P', capability: CAPABLE }),
+      (err) => err instanceof Error && !(err instanceof TypeError) && /invalid settings row/.test(err.message),
+      `row=${JSON.stringify(row)}`,
+    );
+  }
+});
+
+test('nativeSubagentSpec validates role and prompt as non-blank strings and trims role', () => {
+  const row = { mode: 'native' };
+  for (const role of ['', '   ', '\t\n', null, undefined, 123]) {
+    assert.throws(
+      () => nativeSubagentSpec({ role, row, family: 'execution', prompt: 'P', capability: CAPABLE }),
+      /role must be a non-blank string/,
+      `role=${JSON.stringify(role)}`,
+    );
+  }
+  for (const prompt of ['', '   ', '\t\n', null, undefined, 123]) {
+    assert.throws(
+      () => nativeSubagentSpec({ role: 'developer', row, family: 'execution', prompt, capability: CAPABLE }),
+      /prompt must be a non-blank string/,
+      `prompt=${JSON.stringify(prompt)}`,
+    );
+  }
+  assert.deepEqual(
+    nativeSubagentSpec({ role: '  developer  ', row, family: '  execution  ', prompt: '  P  ', capability: CAPABLE }),
+    { role: 'developer', model: EXEC, prompt: '  P  ' },
+  );
+});
+
+test('nativeSubagentSpec validates row.model when provided and trims it', () => {
+  for (const model of ['', '   ', '\n', null, 123, {}]) {
+    assert.throws(
+      () => nativeSubagentSpec({ role: 'developer', row: { mode: 'native', model }, family: 'execution', prompt: 'P', capability: CAPABLE }),
+      /model must be a non-blank string/,
+      `model=${JSON.stringify(model)}`,
+    );
+  }
+  assert.deepEqual(
+    nativeSubagentSpec({ role: 'developer', row: { mode: 'native', model: '  custom-model  ' }, family: 'unknown', prompt: 'P', capability: CAPABLE }),
+    { role: 'developer', model: 'custom-model', prompt: 'P' },
+  );
+});
+
+test('nativeSubagentSpec guards FAMILY_MODEL lookup against prototype keys, blank families, and unknown families', () => {
+  const row = { mode: 'native' };
+  for (const family of ['toString', 'constructor', 'valueOf', '__proto__', 'hasOwnProperty', '', '   ', 'unknown', null, undefined]) {
+    assert.throws(
+      () => nativeSubagentSpec({ role: 'developer', row, family, prompt: 'P', capability: CAPABLE }),
+      /unknown model family/,
+      `family=${JSON.stringify(family)}`,
+    );
+  }
 });

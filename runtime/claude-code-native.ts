@@ -27,7 +27,30 @@ export function nativeSubagentSpec({
   prompt: string;
   capability?: { nativeSubagents?: boolean } | null;
 }): NativeSubagentSpec {
-  if (row.mode !== 'native') throw new Error(`role "${role}" is dispatch: the Claude Code native adapter launches native roles only`);
-  if (capability?.nativeSubagents !== true) throw new Error(`role "${role}" is native but Claude Code reports no native subagent capability`);
-  return { role, model: row.model ?? FAMILY_MODEL[family], prompt };
+  if (typeof role !== 'string' || !role.trim()) {
+    throw new Error('role must be a non-blank string');
+  }
+  const normalizedRole = role.trim();
+  if (!row || typeof row !== 'object' || Array.isArray(row)) {
+    throw new Error(`role "${normalizedRole}" has invalid settings row: expected an object`);
+  }
+  if (row.mode !== 'native') throw new Error(`role "${normalizedRole}" is dispatch: the Claude Code native adapter launches native roles only`);
+  if (capability?.nativeSubagents !== true) throw new Error(`role "${normalizedRole}" is native but Claude Code reports no native subagent capability`);
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    throw new Error(`role "${normalizedRole}" prompt must be a non-blank string`);
+  }
+  let model: string;
+  if (row.model !== undefined) {
+    if (typeof row.model !== 'string' || !row.model.trim()) {
+      throw new Error(`role "${normalizedRole}" model must be a non-blank string`);
+    }
+    model = row.model.trim();
+  } else {
+    const familyKey = typeof family === 'string' ? family.trim() : '';
+    if (!familyKey || !Object.hasOwn(FAMILY_MODEL, familyKey)) {
+      throw new Error(`role "${normalizedRole}" has unknown model family "${typeof family === 'string' ? familyKey : String(family)}"`);
+    }
+    model = FAMILY_MODEL[familyKey];
+  }
+  return { role: normalizedRole, model, prompt };
 }
