@@ -7,7 +7,7 @@ import test from 'node:test';
 import { main } from '../../runtime/cli.ts';
 import { runLaneCycle } from '../../runtime/lanes.ts';
 import { defaultProjectConfig } from '../../runtime/project-config.ts';
-import { addProject, emptyState, saveState } from '../../runtime/registry.ts';
+import { addProject, emptyState, saveState, supervisorDir } from '../../runtime/registry.ts';
 import { supervise } from '../../runtime/supervisor.ts';
 import { openSupervisorInbox } from '../../runtime/supervisor-inbox.ts';
 import {
@@ -15,6 +15,7 @@ import {
   deliverSupervisorWake,
   DIRECTIVES,
   executeSupervisorActions,
+  formatChatResult,
   loadSupervisorRolePrompt,
   parseSupervisorDirectives,
   readSupervisorMemory,
@@ -613,4 +614,232 @@ test('mirrorBlock and mirrorUnblock emit ss:blocked and ss:go while cleaning up 
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('buildSupervisorPrompt handles unsafe event bodies and sanitizes metadata', () => {
+  const circular = { name: 'loop' };
+  circular.self = circular;
+  const prompt = buildSupervisorPrompt({
+    role: 'Role text',
+    status: 'idle',
+    activeLanes: [
+      { repo: 'acme/widget', laneId: 'lane-1', issue: 10, pr: 0 },
+      { repo: 'acme/widget', laneId: 'lane-2', issue: 11, pr: -5 },
+      { repo: 'acme/widget', laneId: 'lane-3', issue: 12, pr: 1.5 },
+      { repo: 'acme/widget', laneId: 'lane-4', issue: 13, pr: Number.NaN },
+      { repo: 'acme/widget', laneId: 'lane-5', issue: 14, pr: 42 },
+    ],
+    events: [
+      { id: 'ev1', kind: 'tick', body: undefined },
+      { id: 'ev2', kind: 'loop', body: circular },
+      { id: 'ev3', kind: 'big', body: { count: 123n } },
+    ],
+    pending: [
+      {
+        id: 'n1',
+        kind: 'block',
+        issue: 20,
+        channel: '   ',
+        sender: '\t\n',
+        reason: 'line one\nline two\n\tline three',
+      },
+      {
+        id: 'n2',
+        kind: 'ask',
+        issue: 21,
+        channel: ' slack ',
+        sender: ' alice ',
+        title: 'first\nsecond',
+      },
+      {
+        id: 'm1',
+        kind: 'message',
+        issue: 0,
+        channel: '   ',
+        sender: '   ',
+        reason: 'hello from default',
+      },
+      {
+        id: 'm2',
+        kind: 'message',
+        issue: 1.5,
+        channel: ' telegram ',
+        sender: ' bob ',
+        reason: 'fractional issue ignored',
+      },
+      {
+        id: 'm3',
+        kind: 'message',
+        issue: 99,
+        channel: ' discord ',
+        sender: '  ',
+        reason: 'valid issue kept',
+      },
+    ],
+    transcript: [],
+    mode: 'wake',
+  });
+
+  // Safe event bodies
+  assert.match(prompt, /^ev1 tick$/m);
+  assert.match(prompt, /^ev2 loop \[object Object\]$/m);
+  assert.match(prompt, /^ev3 big \[object Object\]$/m);
+
+  // Active lane PR validation
+  assert.doesNotMatch(prompt, /lane-1: #10.*pr=#/);
+  assert.doesNotMatch(prompt, /lane-2: #11.*pr=#/);
+  assert.doesNotMatch(prompt, /lane-3: #12.*pr=#/);
+  assert.doesNotMatch(prompt, /lane-4: #13.*pr=#/);
+  assert.match(prompt, /lane-5: #14 \| pr=#42/);
+
+  // Notice source trimming and single-line sanitization
+  assert.match(prompt, /^n1 block #20 line one line two line three \| next:/m);
+  assert.match(prompt, /^n2 ask \[slack:alice\] #21 first second \| next:/m);
+
+  // Inbound message source trimming and issue validation
+  assert.match(prompt, /^m1 \[default\] hello from default$/m);
+  assert.match(prompt, /^m2 \[telegram:bob\] fractional issue ignored$/m);
+  assert.match(prompt, /^m3 \[discord\] \(#99\) valid issue kept$/m);
+});
+
+test('deliverSupervisorWake guards invalid now() timestamps and throwing onNote', async () => {
+  for (const badNow of [() => Number.NaN, () => Number.POSITIVE_INFINITY, () => 1e20]) {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-badnow-'));
+    try {
+      await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+      const mock = fakeForge([]);
+      const inbox = openSupervisorInbox(home, { now: () => 1_700_000_000_000 });
+      inbox.enqueue({
+        kind: 'message',
+        slug: 'acme__widget',
+        issue: 0,
+        title: 'hi',
+        reason: 'ping',
+        channel: 'slack',
+        sender: 'alice',
+      });
+
+      const primary = {
+        name: 'primary-fail',
+        supportsJsonSchema: false,
+        async run() { throw new Error('unused'); },
+        async runSession(request) {
+          return {
+            ok: false,
+            sessionId: request.sessionId,
+            error: 'rate limit 429',
+            retryable: true,
+            timedOut: false,
+            tokens: tokens(),
+          };
+        },
+      };
+      const fallback = {
+        name: 'fallback-ok',
+        supportsJsonSchema: false,
+        async run() { throw new Error('unused'); },
+        async runSession(request) {
+          return {
+            ok: true,
+            sessionId: request.sessionId,
+            text: 'no directive here',
+            retryable: false,
+            timedOut: false,
+            tokens: tokens(),
+          };
+        },
+      };
+
+      const wake = await deliverSupervisorWake({
+        home,
+        events: [{ id: 'tick:1', kind: 'tick', body: {} }],
+        status: 'idle',
+        deps: {
+          now: badNow,
+          onNote(line) {
+            if (line.includes('no directive')) {
+              throw new Error('onNote exploded');
+            }
+          },
+          binding: {
+            adapter: primary,
+            model: 'primary-model',
+            worktree: tmpdir(),
+            fallbackChain: [{ harness: 'fallback-ok', model: 'fallback-model', adapter: fallback }],
+          },
+          openForge: async () => mock.forge,
+        },
+      });
+      assert.deepEqual(wake, {});
+      const switchLog = readFileSync(join(supervisorDir(home), 'fallback-switches.jsonl'), 'utf8').trim();
+      const row = JSON.parse(switchLog);
+      assert.equal(row.toHarness, 'fallback-ok');
+      assert.equal(Number.isFinite(Date.parse(row.at)), true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+test('deliverSupervisorWake ignores async rejected onNote on no-directive hold', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-onnote-reject-'));
+  try {
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    const mock = fakeForge([]);
+    const harness = binding(() => 'plain text without directives');
+    const wake = await deliverSupervisorWake({
+      home,
+      events: [{ id: 'tick:1', kind: 'tick', body: {} }],
+      status: 'idle',
+      deps: {
+        binding: harness.binding,
+        openForge: async () => mock.forge,
+        onNote: async (line) => {
+          if (line.includes('no directive')) {
+            throw new Error('async onNote failure');
+          }
+        },
+      },
+    });
+    assert.deepEqual(wake, {});
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('formatChatResult guards invalid skip.issue and single-line sanitizes reasons', () => {
+  const formatted = formatChatResult({
+    sessionId: 'sess-1',
+    resumed: true,
+    turnCount: 2,
+    text: 'done',
+    pending: [
+      { id: 'p1', kind: 'block', issue: 5, reason: 'bad\nmulti\nline' },
+      { id: 'p2', kind: 'ask', issue: 6, title: 'title\none\ntwo' },
+    ],
+    actions: [
+      { type: 'promote', issue: 0 },
+      { type: 'promote', issue: -2 },
+      { type: 'promote', issue: 1.5 },
+      { type: 'promote', issue: 42 },
+      { type: 'advance' },
+    ],
+    wake: {
+      skippedActions: [
+        { type: 'promote', issue: 0, reason: 'zero\nissue' },
+        { type: 'promote', issue: -2, reason: 'neg\nissue' },
+        { type: 'promote', issue: 1.5, reason: 'float\nissue' },
+        { type: 'promote', issue: 42, reason: 'valid\nissue' },
+        { type: 'advance', reason: 'no\nissue' },
+      ],
+    },
+  });
+
+  assert.match(formatted, /^  block #5 bad multi line$/m);
+  assert.match(formatted, /^  ask #6 title one two$/m);
+  assert.match(formatted, /^skipped promote: zero issue$/m);
+  assert.match(formatted, /^skipped promote: neg issue$/m);
+  assert.match(formatted, /^skipped promote: float issue$/m);
+  assert.match(formatted, /^skipped promote #42: valid issue$/m);
+  assert.match(formatted, /^skipped advance: no issue$/m);
 });
