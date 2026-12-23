@@ -146,16 +146,19 @@ test('tokensSince ignores rows with non-finite timestamps while supporting after
   assert.equal(tokensSince(ledger, { issue: 801, afterAt: -Infinity }), 15);
 });
 
-test('rollup normalizes whitespace-only harness and mode to unknown', () => {
+test('rollup maps whitespace-only harness and mode to unknown and trims valid values', () => {
   const ledger = createLedger();
   recordUsage(ledger, { issue: 802, role: 'fixer', harness: '   ', mode: '\t\n', model: 'a', inputTokens: 7, outputTokens: 3, wallMs: 10, cost: 0.1, at: 1 });
   recordUsage(ledger, { issue: 802, role: 'fixer', harness: '\n ', mode: '   ', model: 'a', inputTokens: 3, outputTokens: 2, wallMs: 5, cost: 0.2, at: 2 });
+  recordUsage(ledger, { issue: 802, role: 'fixer', harness: '  pi  ', mode: ' auto ', model: 'a', inputTokens: 1, outputTokens: 1, wallMs: 1, cost: 0.1, at: 3 });
 
   assert.deepEqual(rollup(ledger, 'harness'), {
     unknown: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 15, cost: 0.30000000000000004 },
+    pi: { calls: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 1, cost: 0.1 },
   });
   assert.deepEqual(rollup(ledger, 'mode'), {
     unknown: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 15, cost: 0.30000000000000004 },
+    auto: { calls: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 1, cost: 0.1 },
   });
 });
 
