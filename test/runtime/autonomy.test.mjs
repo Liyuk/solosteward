@@ -159,3 +159,105 @@ test('loadAutonomy rejects non-object defaults JSON and invalid defaults JSON', 
   assert.deepEqual(loaded.autonomy, baseConfig);
   assert.deepEqual(loaded.ignored, []);
 });
+
+test('mergeAutonomy validates defaults schema and names only the key on error', () => {
+  for (const key of ['kinds', 'silentKinds', 'silentPaths']) {
+    const missing = { ...baseConfig };
+    delete missing[key];
+    assert.throws(() => mergeAutonomy(missing, {}), (err) => {
+      assert.match(err.message, new RegExp(`array of strings: ${key}$`));
+      return true;
+    });
+
+    for (const invalidValue of [null, 'secret-val', 42, {}, [123], ['ok', 'secret-val', null]]) {
+      const bad = { ...baseConfig, [key]: invalidValue };
+      assert.throws(() => mergeAutonomy(bad, {}), (err) => {
+        assert.match(err.message, new RegExp(`array of strings: ${key}$`));
+        assert.doesNotMatch(err.message, /secret-val/);
+        return true;
+      });
+    }
+  }
+
+  const missingTtl = { ...baseConfig };
+  delete missingTtl.notifyTtlDays;
+  assert.throws(() => mergeAutonomy(missingTtl, {}), /finite number >= 0: notifyTtlDays$/);
+
+  for (const invalidTtl of [null, '7', NaN, Infinity, -Infinity, -1, -0.1, {}]) {
+    assert.throws(
+      () => mergeAutonomy({ ...baseConfig, notifyTtlDays: invalidTtl }, {}),
+      /finite number >= 0: notifyTtlDays$/,
+    );
+  }
+
+  const missingApprover = { ...baseConfig };
+  delete missingApprover.safetyApprover;
+  assert.throws(() => mergeAutonomy(missingApprover, {}), /non-empty string: safetyApprover$/);
+
+  for (const invalidApprover of [null, 42, '', '   ', [], {}]) {
+    assert.throws(
+      () => mergeAutonomy({ ...baseConfig, safetyApprover: invalidApprover }, {}),
+      /non-empty string: safetyApprover$/,
+    );
+  }
+});
+
+test('loadAutonomy rejects defaults JSON with invalid schema fields', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-autonomy-schema-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const missingHost = join(dir, 'missing-host.json');
+  const invalidCases = [
+    [{ ...baseConfig, kinds: undefined }, /array of strings: kinds$/],
+    [{ ...baseConfig, silentKinds: 'merge' }, /array of strings: silentKinds$/],
+    [{ ...baseConfig, silentPaths: ['docs/**', 99] }, /array of strings: silentPaths$/],
+    [{ ...baseConfig, notifyTtlDays: -5 }, /finite number >= 0: notifyTtlDays$/],
+    [{ ...baseConfig, safetyApprover: '' }, /non-empty string: safetyApprover$/],
+  ];
+
+  for (const [payload, pattern] of invalidCases) {
+    const defaultsPath = join(dir, 'defaults.json');
+    writeFileSync(defaultsPath, JSON.stringify(payload));
+    await assert.rejects(
+      () => loadAutonomy({ defaultsPath, hostPath: missingHost }),
+      pattern,
+    );
+  }
+});
+
+test('autonomyTier fails closed on non-array labels', () => {
+  for (const badLabels of [null, 'rt:tier-approve', 'other', 123, true, {}]) {
+    assert.deepEqual(
+      autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels: badLabels }, baseConfig),
+      { tier: 'approve-first', reasons: ['invalid-labels'] },
+    );
+  }
+
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels: undefined }, baseConfig),
+    { tier: 'auto-silent', reasons: [] },
+  );
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels: ['rt:tier-approve'] }, baseConfig),
+    { tier: 'approve-first', reasons: ['owner-override'] },
+  );
+});
+
+test('autonomyTier fails closed when autonomy list fields are missing or non-arrays', () => {
+  for (const badList of [undefined, null, 'merge', 42, {}]) {
+    assert.deepEqual(
+      autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, kinds: badList }),
+      { tier: 'approve-first', reasons: ['kind-not-allowed'] },
+    );
+
+    assert.deepEqual(
+      autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, silentKinds: badList }),
+      { tier: 'auto-notify', reasons: [] },
+    );
+
+    assert.deepEqual(
+      autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, silentPaths: badList }),
+      { tier: 'auto-notify', reasons: [] },
+    );
+  }
+});
