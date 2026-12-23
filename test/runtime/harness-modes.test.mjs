@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { HARNESS_CONFIG, HARNESSES, MODES, buildCandidates, dispatchTarget, implementerLaunch, loadHarnessConfig, nativeTarget, roleMode } from '../../runtime/harness-config.ts';
+import { HARNESS_CONFIG, HARNESSES, MODES, buildCandidates, dispatchTarget, implementerLaunch, loadHarnessConfig, nativeTarget, roleMode, selectHarness, validateCandidates, validateModes } from '../../runtime/harness-config.ts';
 import { ROLES, validateRouting } from '../../runtime/routing.ts';
 
 const withDir = (fn) => async () => {
@@ -140,3 +140,123 @@ test('candidates: a native role lists the main session, a dispatch role its decl
   assert.deepEqual(candidates.developer, [{ harness: 'pi', model: 'model-dev' }, { harness: 'host-agent', model: 'model-host' }]);
   assert.deepEqual(candidates.chief, [{ harness: 'host-agent', model: 'model-host' }]);
 }));
+
+test('strict string harness checks reject non-string values in validateModes and selectHarness', () => {
+  assert.throws(() => validateModes({ ...base(), mainSession: ['host-agent'] }), /mainSession must name a known harness/);
+  assert.throws(() => validateModes({ ...base(), mainSession: 123 }), /mainSession must name a known harness/);
+  assert.throws(() => selectHarness(['pi']), /unknown harness/);
+  assert.throws(() => selectHarness({ toString: () => 'pi' }), /unknown harness/);
+});
+
+test('validateModes rejects explicit roles: null, arrays, and non-objects', () => {
+  assert.throws(() => validateModes({ ...base(), roles: null }), /roles must be an object/);
+  assert.throws(() => validateModes({ ...base(), roles: [] }), /roles must be an object/);
+  assert.throws(() => validateModes({ ...base(), roles: 'invalid' }), /roles must be an object/);
+});
+
+test('roleMode falls back to defaultMode for inherited property names', async () => {
+  const config = await loadHarnessConfig(HARNESS_CONFIG);
+  assert.deepEqual(roleMode(config, 'toString'), { mode: config.defaultMode });
+  assert.deepEqual(roleMode(config, 'constructor'), { mode: config.defaultMode });
+  assert.deepEqual(roleMode(config, '__proto__'), { mode: config.defaultMode });
+});
+
+test('dispatchTarget rejects empty/whitespace command, directories, and non-executable files; accepts executable files and symlinks', withDir(async (dir) => {
+  const config = await loadHarnessConfig(await tableFile(dir, base({ developer: dispatch('pi', 'model-dev') })));
+
+  // Empty and whitespace commands
+  assert.throws(() => dispatchTarget(config, 'developer', {}, { env: { PATH: dir }, command: '' }), /is not installed/);
+  assert.throws(() => dispatchTarget(config, 'developer', {}, { env: { PATH: dir }, command: '   ' }), /is not installed/);
+
+  // Directory on PATH and as explicit path
+  const subDir = join(dir, 'pi');
+  await mkdir(subDir);
+  assert.throws(() => dispatchTarget(config, 'developer', {}, { env: { PATH: dir } }), /is not installed/);
+  assert.throws(() => dispatchTarget(config, 'developer', {}, { env: { PATH: '' }, command: subDir }), /is not installed/);
+
+  // Non-executable regular file on PATH and as explicit path
+  const nonExecDir = join(dir, 'nonexec');
+  await mkdir(nonExecDir);
+  const nonExec = join(nonExecDir, 'pi');
+  await writeFile(nonExec, '#!/usr/bin/env node\n');
+  await chmod(nonExec, 0o644);
+  assert.throws(() => dispatchTarget(config, 'developer', {}, { env: { PATH: nonExecDir } }), /is not installed/);
+  assert.throws(() => dispatchTarget(config, 'developer', {}, { env: { PATH: '' }, command: nonExec }), /is not installed/);
+
+  // Executable regular file
+  const execDir = join(dir, 'exec');
+  await mkdir(execDir);
+  const fake = await fakeBinary(execDir, 'real-pi');
+  assert.equal(dispatchTarget(config, 'developer', {}, { env: { PATH: '' }, command: fake.bin }).command, fake.bin);
+
+  // Symlink to executable regular file
+  const linkDir = join(dir, 'links');
+  await mkdir(linkDir);
+  const linkPath = join(linkDir, 'pi');
+  await symlink(fake.bin, linkPath);
+  assert.equal(dispatchTarget(config, 'developer', {}, { env: { PATH: linkDir } }).command, 'pi');
+  assert.equal(dispatchTarget(config, 'developer', {}, { env: { PATH: '' }, command: linkPath }).command, linkPath);
+
+  // Broken symlink is rejected
+  const brokenLink = join(linkDir, 'broken-pi');
+  await symlink(join(dir, 'does-not-exist'), brokenLink);
+  assert.throws(() => dispatchTarget(config, 'developer', {}, { env: { PATH: '' }, command: brokenLink }), /is not installed/);
+}));
+
+test('validateCandidates fails closed on non-object tables/entries and non-string harness/model fields', () => {
+  const routing = validateRouting({
+    version: 1,
+    windows: [{
+      id: 'w',
+      from: '2020-01-01T00:00:00Z',
+      to: '2100-01-01T00:00:00Z',
+      roles: Object.fromEntries(ROLES.map((role) => [role, { harness: 'host-agent', model: 'model-host', tier: 'strong' }])),
+    }],
+  });
+  const validRoles = () => Object.fromEntries(ROLES.map((role) => [role, [{ harness: 'host-agent', model: 'model-host' }]]));
+
+  // Non-object table
+  assert.throws(() => validateCandidates(null, { routing }), /candidates table must be an object/);
+  assert.throws(() => validateCandidates([], { routing }), /candidates table must be an object/);
+  assert.throws(() => validateCandidates('bad', { routing }), /candidates table must be an object/);
+
+  // Non-object table.roles
+  assert.throws(() => validateCandidates({ roles: null }, { routing }), /candidates roles must be an object/);
+  assert.throws(() => validateCandidates({ roles: [] }, { routing }), /candidates roles must be an object/);
+  assert.throws(() => validateCandidates({}, { routing }), /candidates roles must be an object/);
+
+  // Non-object table.fallbackChain (when defined)
+  assert.throws(() => validateCandidates({ roles: validRoles(), fallbackChain: null }, { routing }), /candidates fallbackChain must be an object/);
+  assert.throws(() => validateCandidates({ roles: validRoles(), fallbackChain: [] }, { routing }), /candidates fallbackChain must be an object/);
+  assert.throws(() => validateCandidates({ roles: validRoles(), fallbackChain: 'bad' }, { routing }), /candidates fallbackChain must be an object/);
+
+  // Non-object entry
+  const withBadEntry = validRoles();
+  withBadEntry.developer = [null];
+  assert.throws(() => validateCandidates({ roles: withBadEntry }, { routing }), /candidates for role "developer" must be objects/);
+  withBadEntry.developer = [['host-agent', 'model-host']];
+  assert.throws(() => validateCandidates({ roles: withBadEntry }, { routing }), /candidates for role "developer" must be objects/);
+
+  // Non-string harness / model
+  const withBadHarness = validRoles();
+  withBadHarness.developer = [{ harness: ['host-agent'], model: 'model-host' }];
+  assert.throws(() => validateCandidates({ roles: withBadHarness }, { routing }), /candidates for role "developer" must have a string harness/);
+
+  const withBadModel = validRoles();
+  withBadModel.developer = [{ harness: 'host-agent', model: ['model-host'] }];
+  assert.throws(() => validateCandidates({ roles: withBadModel }, { routing }), /candidates for role "developer" must have a string model/);
+
+  // Fallback chain entry validation
+  assert.throws(
+    () => validateCandidates({ roles: validRoles(), fallbackChain: { developer: [{ harness: 'host-agent', model: 42 }] } }, { routing }),
+    /fallback chain entries for role "developer" must have a string model/,
+  );
+  assert.throws(
+    () => validateCandidates({ roles: validRoles(), fallbackChain: { developer: [null] } }, { routing }),
+    /fallback chain entries for role "developer" must be objects/,
+  );
+
+  // Valid table passes
+  const validTable = { roles: validRoles(), fallbackChain: { developer: [{ harness: 'host-agent', model: 'model-host' }] } };
+  assert.equal(validateCandidates(validTable, { routing }), validTable);
+});

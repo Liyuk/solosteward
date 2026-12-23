@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -102,7 +102,7 @@ export interface CandidatesTable {
 
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 function fail(message: string): never { throw new Error(`harness config: ${message}`); }
-const harnessOf = (name: string): HarnessEntry | undefined => (Object.hasOwn(HARNESSES, name) ? HARNESSES[name] : undefined);
+const harnessOf = (name: unknown): HarnessEntry | undefined => (typeof name === 'string' && Object.hasOwn(HARNESSES, name) ? HARNESSES[name] : undefined);
 
 function validateRow(role: string, rawRow: unknown, mainSession: string): RoleModeRow {
   if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) fail(`role "${role}" must be an object`);
@@ -166,8 +166,8 @@ export function validateModes(config: unknown): HarnessConfig {
   const mainSession = cfg.mainSession as string;
   if (!harnessOf(mainSession)) fail(`mainSession must name a known harness, not "${cfg.mainSession}"`);
   if (harnessOf(mainSession)!.capabilities.subSession !== true) fail(`mainSession "${cfg.mainSession}" has no native subagent capability (subSession: true)`);
-  const roles = cfg.roles ?? {};
-  if (typeof roles !== 'object' || Array.isArray(roles)) fail('roles must be an object');
+  const roles = cfg.roles === undefined ? {} : cfg.roles;
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles)) fail('roles must be an object');
   const families = validateFamilies(cfg.families);
   const canonical: Record<string, RoleModeRow> = {};
   for (const [name, row] of Object.entries(roles as Record<string, unknown>)) {
@@ -192,7 +192,7 @@ export function familyOverridesOf(config: HarnessConfig): Array<{ role: Canonica
 }
 
 export function selectHarness(name: string): HarnessEntry {
-  if (!Object.hasOwn(HARNESSES, name)) throw new Error(`unknown harness: ${name}`);
+  if (typeof name !== 'string' || !Object.hasOwn(HARNESSES, name)) throw new Error(`unknown harness: ${name}`);
   return HARNESSES[name];
 }
 
@@ -229,15 +229,30 @@ export async function loadHarnessConfig(
 }
 
 /** A role's resolved row: `{ mode: 'native' }`, or `{ mode: 'dispatch', harness, model }`. Omitted roles take defaultMode. */
-export const roleMode = (config: HarnessConfig, role: string): RoleModeRow => config.roles[role] ?? { mode: config.defaultMode };
+export const roleMode = (config: HarnessConfig, role: string): RoleModeRow => (
+  Object.hasOwn(config.roles, role) ? config.roles[role] : { mode: config.defaultMode }
+);
 
 /** A role's family entry: `{ family }`, plus `override` (a reason) when the table sets one. Aliases resolve to the target role. */
 export const roleFamily = (config: HarnessConfig, role: string): FamilyEntry => config.families[resolveRole(role)];
 
+const executableFile = (candidate: string): boolean => {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 // A command given as a path is checked as a file; a bare name is looked up on PATH.
-const installed = (command: string, env: NodeJS.ProcessEnv): boolean => (command.includes('/')
-  ? existsSync(command)
-  : (env.PATH ?? '').split(delimiter).some((dir) => dir && existsSync(join(dir, command))));
+const installed = (command: string, env: NodeJS.ProcessEnv): boolean => {
+  if (!nonEmpty(command)) return false;
+  return command.includes('/')
+    ? executableFile(command)
+    : (env.PATH ?? '').split(delimiter).some((dir) => dir && executableFile(join(dir, command)));
+};
 
 /**
  * The only launch gate. A dispatch role may be launched only on the harness and model its row names. `attempt` is what
@@ -349,14 +364,23 @@ export function validateCandidates(
   table: CandidatesTable,
   { routing, deny = [] }: { routing: RoutingConfig; deny?: string[] },
 ): CandidatesTable {
+  if (!table || typeof table !== 'object' || Array.isArray(table)) throw new Error('candidates table must be an object');
+  if (!table.roles || typeof table.roles !== 'object' || Array.isArray(table.roles)) throw new Error('candidates roles must be an object');
+  if (table.fallbackChain !== undefined && (!table.fallbackChain || typeof table.fallbackChain !== 'object' || Array.isArray(table.fallbackChain))) {
+    throw new Error('candidates fallbackChain must be an object');
+  }
   const authorized = authorizedModels(routing);
-  const checkEntry = (where: string, entry: CandidateEntry): void => {
-    if (!Object.hasOwn(HARNESSES, entry.harness)) throw new Error(`${where} have unknown harness "${entry.harness}"`);
-    if (!authorized.has(entry.model)) throw new Error(`${where} use model "${entry.model}" which is not authorized by the routing table`);
-    if (deny.includes(entry.model)) throw new Error(`${where} use model "${entry.model}" which is on the deny list`);
+  const checkEntry = (where: string, entry: unknown): void => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`${where} must be objects`);
+    const { harness, model } = entry as Record<string, unknown>;
+    if (typeof harness !== 'string') throw new Error(`${where} must have a string harness`);
+    if (!Object.hasOwn(HARNESSES, harness)) throw new Error(`${where} have unknown harness "${harness}"`);
+    if (typeof model !== 'string') throw new Error(`${where} must have a string model`);
+    if (!authorized.has(model)) throw new Error(`${where} use model "${model}" which is not authorized by the routing table`);
+    if (deny.includes(model)) throw new Error(`${where} use model "${model}" which is on the deny list`);
   };
   for (const role of ROLES) {
-    const list = table.roles?.[role];
+    const list = Object.hasOwn(table.roles, role) ? table.roles[role] : undefined;
     if (!Array.isArray(list) || list.length === 0) throw new Error(`candidates for role "${role}" are empty`);
     for (const entry of list) checkEntry(`candidates for role "${role}"`, entry);
   }
