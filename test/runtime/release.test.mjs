@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { replaceCurrentLink, resolveCurrentRelease, ReleaseError } from '../../runtime/release.ts';
+import { assertCurrentReplaceable, replaceCurrentLink, resolveCurrentRelease, ReleaseError } from '../../runtime/release.ts';
 
 async function setup() {
   const base = await mkdtemp(join(tmpdir(), 'rt-release-'));
@@ -74,8 +74,53 @@ test('a malformed sha directory name is rejected', async () => {
   } finally { await cleanup(); }
 });
 
-test('an empty base dir is a TypeError', async () => {
-  await assert.rejects(resolveCurrentRelease(''), TypeError);
+test('empty, whitespace-only, or non-string baseDir is a TypeError', async () => {
+  for (const invalid of ['', '   ', '\t\n', null, undefined, 42, {}]) {
+    await assert.rejects(resolveCurrentRelease(invalid), TypeError);
+    await assert.rejects(assertCurrentReplaceable(invalid), TypeError);
+    await assert.rejects(replaceCurrentLink(invalid, 'abc1234'), TypeError);
+  }
+});
+
+test('resolveCurrentRelease rejects non-directory release target', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await writeFile(join(rtd, 'releases', 'abc1234'), 'not a dir');
+    await symlink(join(rtd, 'releases', 'abc1234'), join(rtd, 'current'));
+    await rejectsRelease(resolveCurrentRelease(rtd), /not a directory/);
+  } finally { await cleanup(); }
+});
+
+test('assertCurrentReplaceable allows absent or symlink current and rejects file or directory', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    // absent
+    await assertCurrentReplaceable(rtd);
+
+    // symlink (even dangling)
+    const current = join(rtd, 'current');
+    await symlink(join(rtd, 'releases', 'abc1234'), current);
+    await assertCurrentReplaceable(rtd);
+    await rm(current);
+
+    // regular file
+    await writeFile(current, 'not a symlink');
+    await rejectsRelease(assertCurrentReplaceable(rtd), /not a symlink/);
+    await rm(current);
+
+    // directory
+    await mkdir(current);
+    await rejectsRelease(assertCurrentReplaceable(rtd), /not a symlink/);
+  } finally { await cleanup(); }
+});
+
+test('assertCurrentReplaceable fails closed on non-ENOENT lstat errors', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rt-release-file-'));
+  try {
+    const fileBase = join(base, 'not-a-dir');
+    await writeFile(fileBase, 'regular file');
+    await rejectsRelease(assertCurrentReplaceable(fileBase), /cannot inspect current.*ENOTDIR/);
+  } finally { await rm(base, { recursive: true, force: true }); }
 });
 
 async function assertNoTempLinks(rtd) {
