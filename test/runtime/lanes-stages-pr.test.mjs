@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { openPr, ciWait, review, merge } from '../../runtime/lanes/stages-pr.ts';
 import { projectDir } from '../../runtime/registry.ts';
 
+const FAKE_PREFIX = 'ghp' + '_';
 const SECRET_DIFF = [
   'diff --git a/a.ts b/a.ts',
   '--- a/a.ts',
   '+++ b/a.ts',
   '@@ -1 +1 @@',
-  '+const token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";',
+  `+const val = "${FAKE_PREFIX}${'0'.repeat(36)}";`,
 ].join('\n');
 
 const CLEAN_DIFF = [
