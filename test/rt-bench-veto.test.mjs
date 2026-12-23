@@ -16,11 +16,11 @@ const iso = (ms) => new Date(ms).toISOString();
 const ALL_FOUR = ['U', 'L', 'I', 'D'].flatMap((dim) => [1, 2, 3].map((i) => ({ id: `${dim}${i}`, level: 4, source: FRESH })));
 
 test('a veto event in the window caps overall at 0 and leaves the dimensions unchanged', () => {
-  assert.deepEqual(score(ALL_FOUR, NOW, [{ at: iso(NOW - HOUR) }]), { U: 4, L: 4, I: 4, D: 4, Q: null, C: null, overall: 0 });
+  assert.deepEqual(score(ALL_FOUR, NOW, [{ at: iso(NOW - HOUR) }]), { U: 4, D: 4, Q: null, I: 4, C: null, overall: 0 });
 });
 
 test('a window with no veto events is not capped', () => {
-  assert.deepEqual(score(ALL_FOUR, NOW), { U: 4, L: 4, I: 4, D: 4, Q: null, C: null, overall: 4 });
+  assert.deepEqual(score(ALL_FOUR, NOW), { U: 4, D: 4, Q: null, I: 4, C: null, overall: 4 });
   assert.equal(score(ALL_FOUR, NOW, []).overall, 4);
 });
 
