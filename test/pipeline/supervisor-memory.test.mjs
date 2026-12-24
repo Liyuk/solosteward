@@ -12,8 +12,11 @@ import { addProject, emptyState, loadSupervisorSession, saveState } from '../../
 import { openSupervisorInbox } from '../../runtime/supervisor-inbox.ts';
 import {
   appendSupervisorMemoryFeedback,
+  appendTranscript,
   atomicWriteFile,
+  clearSupervisorMemoryFeedback,
   formatChatHistory,
+  formatTranscript,
   readSupervisorMemoryFeedback,
   readTranscript,
   supervisorMemoryFeedbackPath,
@@ -832,6 +835,436 @@ test('memory helpers guard non-string and malformed inputs without throwing Type
       await readSupervisorMemoryFeedback(home),
       'Kept reason\nRejected: kept rejected\n\nNew reason',
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function describeBad(value) {
+  if (typeof value === 'symbol') return value.toString();
+  if (value === null) return 'null';
+  if (typeof value === 'object' && Object.getPrototypeOf(value) === null) return 'Object.create(null)';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+}
+
+const BAD_HOMES = [null, undefined, '', '   ', '\t\n', 'bad\0path', '\0', 0, 1, false, true, Symbol('home'), Object.create(null), [], {}];
+const BAD_SUPERVISORS = [null, 1, false, Symbol('supervisor'), Object.create(null), 'bad\0name'];
+
+test('atomicWriteFile rejects malformed path, content, and ops and ignores rm cleanup throws', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-atomic-guard-'));
+  try {
+    const target = join(home, 'memory.md');
+    const badPaths = [null, undefined, '', '   ', '\n\t', 'bad\0path', '\0', 1, Symbol('path'), Object.create(null), {}];
+    for (const path of badPaths) {
+      await assert.rejects(
+        atomicWriteFile(path, 'hello'),
+        { name: 'TypeError', message: 'atomicWriteFile path must be a non-empty string without NUL' },
+        `path ${describeBad(path)}`,
+      );
+    }
+    const badContents = [null, undefined, 1, false, Symbol('content'), Object.create(null), {}, []];
+    for (const content of badContents) {
+      let writes = 0;
+      await assert.rejects(
+        atomicWriteFile(target, content, {
+          writeFile() { writes += 1; },
+          rename,
+          rm,
+        }),
+        { name: 'TypeError', message: 'atomicWriteFile content must be a string' },
+        `content ${describeBad(content)}`,
+      );
+      assert.equal(writes, 0, describeBad(content));
+    }
+
+    const badOps = [
+      null,
+      1,
+      'ops',
+      Symbol('ops'),
+      [],
+      Object.create(null),
+      { writeFile, rename },
+      { writeFile: Symbol('write'), rename, rm },
+      { writeFile: null, rename, rm },
+      { writeFile, rename: 'no', rm },
+      { writeFile, rename, rm: Object.create(null) },
+    ];
+    for (const ops of badOps) {
+      await assert.rejects(
+        atomicWriteFile(target, 'hello', ops),
+        { name: 'TypeError', message: 'atomicWriteFile ops must be an object with callable writeFile, rename, and rm' },
+        `ops ${describeBad(ops)}`,
+      );
+    }
+    const throwingOps = { rename, rm };
+    Object.defineProperty(throwingOps, 'writeFile', {
+      get() {
+        throw Symbol('writeFile');
+      },
+    });
+    await assert.rejects(
+      atomicWriteFile(target, 'hello', throwingOps),
+      /callable writeFile, rename, and rm/,
+    );
+
+    const nullProtoOps = Object.create(null);
+    nullProtoOps.writeFile = writeFile;
+    nullProtoOps.rename = rename;
+    nullProtoOps.rm = rm;
+    await atomicWriteFile(target, 'from null proto ops', nullProtoOps);
+    assert.equal(readFileSync(target, 'utf8'), 'from null proto ops');
+
+    for (const thrown of [new Error('rm'), Symbol('rm'), Object.create(null), 'rm', 12n]) {
+      let cleaned = 0;
+      await assert.rejects(
+        atomicWriteFile(target, 'next', {
+          writeFile() {
+            throw new Error('write failed');
+          },
+          rename,
+          rm() {
+            cleaned += 1;
+            throw thrown;
+          },
+        }),
+        (err) => err instanceof Error && err.message === 'write failed',
+        `sync rm throw ${describeBad(thrown)}`,
+      );
+      assert.equal(cleaned, 1);
+
+      await assert.rejects(
+        atomicWriteFile(target, 'next', {
+          async writeFile() {
+            throw new Error('async write failed');
+          },
+          rename,
+          rm() {
+            return Promise.reject(thrown);
+          },
+        }),
+        (err) => err instanceof Error && err.message === 'async write failed',
+      );
+    }
+    assert.equal(readFileSync(target, 'utf8'), 'from null proto ops');
+    assert.deepEqual(readdirSync(home).filter((name) => name.includes('.tmp-')), []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('path helpers reject blank, NUL, non-string, Symbol, and null-prototype homes', () => {
+  for (const home of BAD_HOMES) {
+    for (const fn of [supervisorMemoryPath, supervisorMemoryBackupPath, supervisorMemoryFeedbackPath]) {
+      assert.throws(
+        () => fn(home),
+        { name: 'TypeError', message: 'home must be a non-empty string without NUL' },
+        `${fn.name} ${describeBad(home)}`,
+      );
+    }
+  }
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-path-'));
+  try {
+    assert.equal(supervisorMemoryPath(`  ${home}  `), supervisorMemoryPath(home));
+    assert.equal(supervisorMemoryBackupPath(`\n${home}\t`), supervisorMemoryBackupPath(home));
+    for (const supervisor of BAD_SUPERVISORS) {
+      assert.throws(
+        () => supervisorMemoryPath(home, supervisor),
+        { name: 'TypeError', message: 'supervisor must be a string without NUL' },
+        describeBad(supervisor),
+      );
+      assert.throws(
+        () => supervisorMemoryFeedbackPath(home, supervisor),
+        /supervisor must be a string without NUL/,
+      );
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('memory read/write/feedback/compaction helpers no-op on invalid home and supervisor', async () => {
+  const day = new Date(2026, 11, 11, 12, 0, 0).getTime();
+  for (const home of BAD_HOMES) {
+    assert.equal(await readSupervisorMemory(home), '', describeBad(home));
+    assert.deepEqual(await appendSupervisorMemory(home, 'should not write', day), { ok: true });
+    assert.deepEqual(await replaceSupervisorMemory(home, ['should not write'], day), { ok: true });
+    assert.equal(await readSupervisorMemoryFeedback(home), '');
+    await appendSupervisorMemoryFeedback(home, 'reason', 'rejected');
+    await clearSupervisorMemoryFeedback(home);
+    assert.deepEqual(await compactSupervisorMemory(home, { closedIssues: new Set([1]) }, day), {
+      changed: false,
+      compactedCount: 0,
+      content: '',
+    });
+    assert.deepEqual(await readTranscript(home), []);
+    await appendTranscript(home, 'owner', 'hello');
+  }
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-bad-sup-'));
+  try {
+    for (const supervisor of BAD_SUPERVISORS) {
+      assert.equal(await readSupervisorMemory(home, supervisor), '');
+      assert.deepEqual(await appendSupervisorMemory(home, 'skip', day, supervisor), { ok: true });
+      assert.deepEqual(await replaceSupervisorMemory(home, ['skip'], day, supervisor), { ok: true });
+      assert.equal(await readSupervisorMemoryFeedback(home, supervisor), '');
+      await appendSupervisorMemoryFeedback(home, 'reason', 'rejected', supervisor);
+      await clearSupervisorMemoryFeedback(home, supervisor);
+      assert.deepEqual(await compactSupervisorMemory(home, {}, day, supervisor), {
+        changed: false,
+        compactedCount: 0,
+        content: '',
+      });
+      assert.deepEqual(await readTranscript(home, supervisor), []);
+      await appendTranscript(home, 'owner', 'hello', supervisor);
+    }
+    assert.equal(existsSync(supervisorMemoryPath(home)), false);
+    assert.equal(existsSync(supervisorMemoryFeedbackPath(home)), false);
+    assert.equal(existsSync(join(dirname(supervisorMemoryPath(home)), 'transcript.jsonl')), false);
+
+    await appendSupervisorMemory(`  ${home}  `, 'padded home note', day);
+    assert.match(await readSupervisorMemory(home), /padded home note/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('resolveTimestamp falls back when now() throws a non-Error', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-throwing-now-'));
+  try {
+    const thrown = [new Error('now'), 'now', Symbol('now'), Object.create(null), 12n];
+    for (const [index, value] of thrown.entries()) {
+      const appended = await appendSupervisorMemory(home, `Thrown now ${index}`, () => {
+        throw value;
+      });
+      assert.deepEqual(appended, { ok: true });
+      const replaced = await replaceSupervisorMemory(home, [`Replaced thrown now ${index}`], () => {
+        throw value;
+      });
+      assert.deepEqual(replaced, { ok: true });
+      const stored = await readSupervisorMemory(home);
+      assert.doesNotMatch(stored, /NaN-NaN-NaN/);
+      assert.match(stored, new RegExp(`^- \\[\\d{4}-\\d{2}-\\d{2}\\] Replaced thrown now ${index}$`, 'm'));
+
+      const compacted = compactSupervisorMemoryContent(
+        '# Supervisor Memory\n\n- #101 merged.',
+        { closedIssues: new Set([101]), closedIssueTitles: { 101: 'Fix bug' } },
+        () => {
+          throw value;
+        },
+      );
+      assert.equal(compacted.changed, true);
+      assert.match(compacted.content, /^- \[\d{4}-\d{2}-\d{2}\] #101 \[closed\] Fix bug$/m);
+    }
+
+    const persisted = await compactSupervisorMemory(home, null, () => {
+      throw Symbol('compact now');
+    });
+    assert.equal(persisted.changed, false);
+    assert.match(await readSupervisorMemory(home), /Replaced thrown now 4/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('compactSupervisorMemoryContent guards malformed context, sets, and titles', () => {
+  const input = '# Supervisor Memory\n\n- [2026-12-10] #101 merged after review.\n';
+  const day = Date.UTC(2026, 11, 11);
+  for (const context of [null, undefined, 0, 1, 'ctx', false, true, Symbol('ctx'), Object.create(null), []]) {
+    const res = compactSupervisorMemoryContent(input, context, day);
+    assert.equal(res.changed, false, describeBad(context));
+    assert.equal(res.content, input);
+  }
+
+  const badSets = [
+    null,
+    undefined,
+    0,
+    'set',
+    true,
+    Symbol('set'),
+    Object.create(null),
+    [],
+    {},
+    { has: 'no' },
+    { has: null },
+    { has: Symbol('has') },
+    { has() { throw Symbol('has'); } },
+    { has() { throw Object.create(null); } },
+  ];
+  for (const bad of badSets) {
+    assert.doesNotThrow(() => compactSupervisorMemoryContent(input, {
+      activeIssues: bad,
+      activePrs: bad,
+      openBlockerIssues: bad,
+      openIssues: bad,
+      closedIssues: bad,
+      allProjectsListed: true,
+    }, day), describeBad(bad));
+  }
+
+  for (const titles of [null, undefined, 0, 'title', true, Symbol('titles'), Object.create(null), []]) {
+    const res = compactSupervisorMemoryContent(input, {
+      closedIssues: new Set([101]),
+      closedIssueTitles: titles,
+    }, day);
+    assert.equal(res.changed, true, describeBad(titles));
+    assert.match(res.content, /#101 \[closed\] merged after review/);
+  }
+
+  const throwingTitles = new Map();
+  throwingTitles.get = () => {
+    throw Symbol('title');
+  };
+  const fromThrowingMap = compactSupervisorMemoryContent(input, {
+    closedIssues: new Set([101]),
+    closedIssueTitles: throwingTitles,
+  }, day);
+  assert.equal(fromThrowingMap.changed, true);
+  assert.match(fromThrowingMap.content, /#101 \[closed\] merged after review/);
+
+  const throwingContext = {};
+  Object.defineProperty(throwingContext, 'closedIssues', {
+    get() {
+      throw Symbol('closed');
+    },
+  });
+  Object.defineProperty(throwingContext, 'closedIssueTitles', {
+    get() {
+      throw Object.create(null);
+    },
+  });
+  Object.defineProperty(throwingContext, 'openIssues', {
+    get() {
+      throw 'open';
+    },
+  });
+  assert.equal(compactSupervisorMemoryContent(input, throwingContext, day).changed, false);
+
+  const nullProto = Object.create(null);
+  nullProto.closedIssues = new Set([101]);
+  nullProto.closedIssueTitles = Object.create(null);
+  nullProto.closedIssueTitles[101] = '  Null proto title  ';
+  nullProto.allProjectsListed = true;
+  const fromNullProto = compactSupervisorMemoryContent(input, nullProto, day);
+  assert.match(fromNullProto.content, /#101 \[closed\] Null proto title/);
+});
+
+test('transcript helpers guard non-array lines, invalid roles, and non-string fields', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-transcript-guard-'));
+  try {
+    for (const role of [null, undefined, 'owner ', 'neither', 1, Symbol('owner'), Object.create(null)]) {
+      await appendTranscript(home, role, 'ignored');
+    }
+    for (const text of [null, undefined, 1, Symbol('text'), Object.create(null), {}]) {
+      await appendTranscript(home, 'owner', text);
+    }
+    assert.equal(existsSync(join(dirname(supervisorMemoryPath(home)), 'transcript.jsonl')), false);
+
+    await appendTranscript(home, 'owner', 'kept line');
+    const lines = await readTranscript(home);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].text, 'kept line');
+
+    const dir = dirname(supervisorMemoryPath(home));
+    writeFileSync(
+      join(dir, 'transcript.jsonl'),
+      [
+        'null',
+        '1',
+        '"str"',
+        '{}',
+        JSON.stringify({ role: 'other', text: 'nope' }),
+        JSON.stringify({ role: 'owner', text: 1 }),
+        JSON.stringify({ role: 'owner', text: 'ok', at: 1 }),
+        JSON.stringify({ role: 'supervisor', text: 'ok2', at: null }),
+        JSON.stringify({ role: 'owner', text: 'trimmed', at: '  2026-12-11T12:00:00.000Z  ' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const read = await readTranscript(home);
+    assert.deepEqual(read.map((line) => ({ role: line.role, text: line.text, at: line.at })), [
+      { role: 'owner', text: 'ok', at: undefined },
+      { role: 'supervisor', text: 'ok2', at: undefined },
+      { role: 'owner', text: 'trimmed', at: '2026-12-11T12:00:00.000Z' },
+    ]);
+
+    const badLines = [null, undefined, 'lines', 1, Symbol('lines'), Object.create(null), {}, { length: 1 }];
+    for (const candidate of badLines) {
+      assert.deepEqual(formatTranscript(candidate), [], describeBad(candidate));
+      assert.equal(formatChatHistory(candidate), '', describeBad(candidate));
+    }
+
+    const nullProto = Object.create(null);
+    nullProto.role = 'supervisor';
+    nullProto.text = 'null proto line';
+    nullProto.at = Object.create(null);
+    const formatted = formatChatHistory([
+      null,
+      1,
+      'x',
+      Symbol('entry'),
+      Object.create(null),
+      { role: 'nope', text: 'bad role' },
+      { role: Symbol('owner'), text: 'symbol role' },
+      { role: 'owner', text: Symbol('text') },
+      { role: 'owner', text: Object.create(null) },
+      { role: 'owner', text: 'symbol at', at: Symbol('at') },
+      nullProto,
+    ]);
+    assert.equal(formatted, '[-] owner: symbol at\n[-] supervisor: null proto line');
+    assert.deepEqual(formatTranscript([
+      { role: 'owner', text: Symbol('text') },
+      { role: 'supervisor', text: 'visible' },
+    ]), ['supervisor: visible']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('memory feedback helpers skip malformed entries without throwing', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-mem-feedback-guard-'));
+  try {
+    for (const reason of [null, undefined, 1, Symbol('reason'), Object.create(null), {}, '   ']) {
+      await appendSupervisorMemoryFeedback(home, reason, 'rejected');
+    }
+    await appendSupervisorMemoryFeedback(home, 'real reason', Symbol('rejected'));
+    assert.equal(await readSupervisorMemoryFeedback(home), 'real reason');
+
+    const fbPath = supervisorMemoryFeedbackPath(home);
+    writeFileSync(
+      fbPath,
+      JSON.stringify([
+        null,
+        1,
+        'str',
+        ['nested'],
+        { reason: 1 },
+        { reason: '   ' },
+        { rejected: 'only rejected' },
+        { reason: 'Kept', rejected: { bad: true } },
+        { reason: 'Second', rejected: 'nope' },
+      ]),
+      'utf8',
+    );
+    assert.equal(await readSupervisorMemoryFeedback(home), 'Kept\n\nSecond\nRejected: nope');
+
+    writeFileSync(fbPath, '{"not":"an array"}', 'utf8');
+    assert.equal(await readSupervisorMemoryFeedback(home), '');
+    await appendSupervisorMemoryFeedback(home, 'After object', null);
+    assert.deepEqual(JSON.parse(readFileSync(fbPath, 'utf8')), [
+      { reason: 'After object', rejected: '' },
+    ]);
+
+    writeFileSync(fbPath, 'not-json', 'utf8');
+    assert.equal(await readSupervisorMemoryFeedback(home), '');
+    await clearSupervisorMemoryFeedback(home);
+    assert.equal(existsSync(fbPath), false);
+    await clearSupervisorMemoryFeedback(home);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
