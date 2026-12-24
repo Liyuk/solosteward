@@ -19,7 +19,12 @@ import {
   renderSystemdUnit,
 } from '../runtime/cli.ts';
 import { CURRENT_LINK, PACKAGE_BIN } from '../runtime/upgrade.ts';
-import { extractPlistProgramArguments } from '../runtime/service-units.ts';
+import {
+  defaultWorkingDirectory,
+  extractPlistProgramArguments,
+  installedSupervisorPlistPath,
+  isHomebrewCellarNodePath,
+} from '../runtime/service-units.ts';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -598,4 +603,220 @@ test('buildUpgradeHooks rejects cleanly on child spawn errors in runDoctor and r
     () => hooks.runSmoke(missingEntry),
     (err) => err && err.code === 'ENOENT',
   );
+});
+
+function extractSystemdPathEntries(unit) {
+  const match = /^Environment="PATH=([^"]+)"$/m.exec(unit);
+  assert.ok(match, 'expected PATH entry in systemd unit');
+  return match[1].split(':');
+}
+
+function extractPlistPathEntries(xml) {
+  const match = /<key>PATH<\/key>\s*<string>([^<]+)<\/string>/.exec(xml);
+  assert.ok(match, 'expected PATH entry in plist');
+  return match[1].split(':');
+}
+
+test('service unit renderers reject CR/LF/NUL in home and omit or trim blank, padded, and non-string home', () => {
+  const base = {
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: '/usr/bin/node',
+  };
+  const homeError = /home must not contain CR, LF, or NUL/;
+  for (const bad of ['/Users/me\nEnvironment=EVIL=1', '/Users/me\r', '/Users/me\0bin', '  \n  ', '\0']) {
+    assert.throws(() => renderGlobalSystemdUnit({ ...base, home: bad }), homeError);
+    assert.throws(() => renderGlobalLaunchdPlist({ ...base, workingDirectory: '/Users/test/.solosteward', home: bad }), homeError);
+    assert.throws(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: '/opt/pins', nodePath: '/usr/bin/node', home: bad }), homeError);
+  }
+
+  const omitted = ['', '   ', '\t', null, undefined, 1, { toString() { return '/Users/injected'; } }];
+  for (const home of omitted) {
+    if (home === undefined) continue;
+    const unit = renderGlobalSystemdUnit({ ...base, home });
+    const globalPlist = renderGlobalLaunchdPlist({ ...base, workingDirectory: '/Users/test/.solosteward', home });
+    const workspacePlist = renderLaunchdPlist({ workspace: '/ws', releasesRoot: '/opt/pins', nodePath: '/usr/bin/node', home });
+    for (const entries of [extractSystemdPathEntries(unit), extractPlistPathEntries(globalPlist), extractPlistPathEntries(workspacePlist)]) {
+      assert.equal(entries.includes(join(homedir(), '.local', 'bin')), false);
+      assert.ok(entries.every((entry) => !entry.includes('.local') && !/[\r\n\0]/.test(entry)));
+    }
+  }
+
+  const undefinedUnit = renderGlobalSystemdUnit(base);
+  assert.ok(extractSystemdPathEntries(undefinedUnit).includes(join(homedir(), '.local', 'bin')));
+
+  const padded = '  /Users/tester  ';
+  const localBin = '/Users/tester/.local/bin';
+  assert.ok(extractSystemdPathEntries(renderGlobalSystemdUnit({ ...base, home: padded })).includes(localBin));
+  assert.ok(extractPlistPathEntries(renderGlobalLaunchdPlist({
+    ...base,
+    workingDirectory: '/Users/test/.solosteward',
+    home: padded,
+  })).includes(localBin));
+  assert.ok(extractPlistPathEntries(renderLaunchdPlist({
+    workspace: '/ws',
+    releasesRoot: '/opt/pins',
+    nodePath: '/usr/bin/node',
+    home: padded,
+  })).includes(localBin));
+});
+
+test('installedSupervisorPlistPath and defaultWorkingDirectory fall back on blank home, trim padding, and keep env overrides', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ss-home-guard-'));
+  mkdirSync(join(home, '.roundtable'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const plistName = 'io.solosteward.supervisor.plist';
+  const expectedPlist = join(homedir(), 'Library', 'LaunchAgents', plistName);
+  assert.equal(installedSupervisorPlistPath(), expectedPlist);
+  assert.equal(installedSupervisorPlistPath(undefined), expectedPlist);
+  for (const bad of ['', '   ', '\t', null, 0, false, { toString() { return 'Library'; } }]) {
+    assert.equal(installedSupervisorPlistPath(bad), expectedPlist);
+    const working = defaultWorkingDirectory(bad, {});
+    assert.ok(
+      working === join(homedir(), '.solosteward') || working === join(homedir(), '.roundtable'),
+      `expected homedir fallback, got ${working}`,
+    );
+    assert.equal(working.startsWith(homedir()), true);
+  }
+  assert.equal(
+    installedSupervisorPlistPath(`  ${home}  `),
+    join(home, 'Library', 'LaunchAgents', plistName),
+  );
+  assert.equal(defaultWorkingDirectory(`  ${home}  `, {}), join(home, '.roundtable'));
+  assert.equal(defaultWorkingDirectory(home, {}), join(home, '.roundtable'));
+
+  assert.equal(
+    defaultWorkingDirectory('', { SOLOSTEWARD_HOME: '  /override/solo  ', ROUNDTABLE_HOME: '/override/rt' }),
+    '/override/solo',
+  );
+  assert.equal(
+    defaultWorkingDirectory(home, { SOLOSTEWARD_HOME: '   ', ROUNDTABLE_HOME: '  /override/rt  ' }),
+    '/override/rt',
+  );
+  assert.equal(defaultWorkingDirectory(null, { ROUNDTABLE_HOME: '/override/rt' }), '/override/rt');
+  assert.equal(typeof defaultWorkingDirectory(home, null), 'string');
+  assert.equal(typeof defaultWorkingDirectory(null, null), 'string');
+  assert.doesNotThrow(() => defaultWorkingDirectory(home, undefined));
+  assert.doesNotThrow(() => defaultWorkingDirectory());
+});
+
+test('homebrew node path helpers reject non-string inputs without coercion', () => {
+  const coerced = {
+    toString() { return '/opt/homebrew/Cellar/node/1.0.0/bin/node'; },
+    valueOf() { return '/opt/homebrew/Cellar/node/1.0.0/bin/node'; },
+  };
+  for (const bad of [null, undefined, 1, false, coerced, ['/opt/homebrew/Cellar/node/1.0.0/bin/node']]) {
+    assert.equal(isHomebrewCellarNodePath(bad), false);
+    assert.equal(collapseHomebrewNodePath(bad, () => { throw new Error('exists should not be called'); }), '');
+  }
+  assert.equal(isHomebrewCellarNodePath('/opt/homebrew/Cellar/node/1.0.0/bin/node'), true);
+  assert.equal(isHomebrewCellarNodePath('/usr/bin/node'), false);
+});
+
+test('checkMacosTccWarnings tolerates omitted, malformed options, blank home, and bad path entries', async (t) => {
+  assert.ok(Array.isArray(await checkMacosTccWarnings()));
+  assert.ok(Array.isArray(await checkMacosTccWarnings(undefined)));
+  for (const bad of [null, 'darwin', 1, true, false]) {
+    assert.ok(Array.isArray(await checkMacosTccWarnings(bad)));
+  }
+
+  const home = mkdtempSync(join(tmpdir(), 'ss-tcc-guard-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const missingPlist = join(home, 'missing.plist');
+  const desktop = join(homedir(), 'Desktop', 'ss-tcc-probe');
+  const blankHomeWarnings = await checkMacosTccWarnings({
+    home: '   ',
+    platform: 'darwin',
+    paths: [{ label: 'repo checkout', path: desktop }],
+    plistPath: missingPlist,
+  });
+  assert.equal(blankHomeWarnings.length, 1);
+  assert.match(blankHomeWarnings[0], /~\/Desktop/);
+
+  const nonStringHomeWarnings = await checkMacosTccWarnings({
+    home: null,
+    platform: 'darwin',
+    paths: [{ label: 'repo checkout', path: join(homedir(), 'Downloads', 'x') }],
+    plistPath: missingPlist,
+  });
+  assert.match(nonStringHomeWarnings[0], /~\/Downloads/);
+
+  const paddedHomeWarnings = await checkMacosTccWarnings({
+    home: `  ${home}  `,
+    platform: 'darwin',
+    paths: [{ label: 'repo checkout', path: join(home, 'Documents', 'repo') }],
+    plistPath: missingPlist,
+  });
+  assert.equal(paddedHomeWarnings.length, 1);
+  assert.match(paddedHomeWarnings[0], /~\/Documents/);
+
+  const ignored = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: { label: 'repo checkout', path: join(home, 'Desktop', 'proj') },
+    plistPath: missingPlist,
+  });
+  assert.deepEqual(ignored, []);
+  const ignoredStringPaths = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: join(home, 'Desktop', 'proj'),
+    plistPath: missingPlist,
+  });
+  assert.deepEqual(ignoredStringPaths, []);
+
+  const malformed = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: [
+      null,
+      undefined,
+      'nope',
+      1,
+      { label: 'missing path' },
+      { label: 'blank', path: '   ' },
+      { label: 'empty', path: '' },
+      { path: 12 },
+      { label: 'ok', path: join(home, 'Desktop', 'proj') },
+    ],
+    plistPath: missingPlist,
+  });
+  assert.equal(malformed.length, 1);
+  assert.match(malformed[0], /~\/Desktop/);
+  assert.match(malformed[0], /ok/);
+
+  const launchAgents = join(home, 'Library', 'LaunchAgents');
+  mkdirSync(launchAgents, { recursive: true });
+  const installed = join(launchAgents, 'io.solosteward.supervisor.plist');
+  const cellarXml = '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>ProgramArguments</key><array><string>/opt/homebrew/Cellar/node@24/24.20.0/bin/node</string></array></dict></plist>\n';
+  writeFileSync(installed, cellarXml);
+  const blankPlistWarnings = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: [],
+    plistPath: '   ',
+  });
+  assert.equal(blankPlistWarnings.length, 1);
+  assert.match(blankPlistWarnings[0], /Cellar/);
+  assert.ok(blankPlistWarnings[0].includes(installed));
+
+  const nonStringPlistWarnings = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    plistPath: null,
+  });
+  assert.ok(nonStringPlistWarnings[0].includes(installed));
+
+  const customPlist = join(home, 'custom.plist');
+  writeFileSync(customPlist, cellarXml);
+  const paddedPlistWarnings = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: 'not-an-array',
+    plistPath: `  ${customPlist}  `,
+  });
+  assert.equal(paddedPlistWarnings.length, 1);
+  assert.ok(paddedPlistWarnings[0].includes(customPlist));
+  assert.equal(paddedPlistWarnings[0].includes(`  ${customPlist}`), false);
 });
