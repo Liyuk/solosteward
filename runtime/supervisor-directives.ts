@@ -5,6 +5,7 @@ import type { ChildSpec } from './split.ts';
 export const MEMORY_NOTE_MAX_CHARS = 500;
 
 export function cleanMemoryNote(text: string, max = MEMORY_NOTE_MAX_CHARS): string {
+  if (typeof text !== 'string') return '';
   if (!Number.isFinite(max) || max <= 0) return '';
   const limit = Math.floor(max);
   if (limit <= 0) return '';
@@ -89,6 +90,7 @@ export const DIRECTIVES = {
 } as const satisfies Record<SupervisorAction['type'], DirectiveMeta>;
 
 export function parseSupervisorDirectives(text: string): SupervisorAction[] {
+  if (typeof text !== 'string') return [];
   const openFence = /```(?:solosteward|roundtable)-directives\s*/g;
   let lastActions: SupervisorAction[] | null = null;
   let minIndex = 0;
@@ -247,11 +249,13 @@ function normalizeAction(item: unknown): SupervisorAction | null {
     };
   }
   if (row.type === 'upgrade') {
-    if (typeof row.sha !== 'string' || !/^[0-9a-f]{7,64}$/i.test(row.sha)) return null;
+    if (typeof row.sha !== 'string' || /[\r\n\0]/.test(row.sha)) return null;
+    const sha = trimHorizontal(row.sha);
+    if (!/^[0-9a-f]{7,64}$/i.test(sha)) return null;
     const checkout = optionalTrimmedString(row.checkout);
     return {
       type: 'upgrade',
-      sha: row.sha,
+      sha,
       ...(checkout ? { checkout } : {}),
     };
   }
@@ -262,21 +266,35 @@ function collapseWhitespace(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
 }
 
+function trimHorizontal(value: string): string {
+  return value.replace(/^[\t \u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]+|[\t \u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]+$/g, '');
+}
+
+function normalizeFiles(files: unknown): string[] {
+  const entries = Array.isArray(files)
+    ? files.filter((file): file is string => typeof file === 'string')
+    : typeof files === 'string'
+      ? files.split(',')
+      : [];
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.includes('\0')) continue;
+    const file = collapseWhitespace(entry);
+    if (!file || seen.has(file)) continue;
+    seen.add(file);
+    normalized.push(file);
+  }
+  return normalized.slice(0, 8);
+}
+
 function normalizeIssueSpec(row: Record<string, unknown>): ChildSpec | null {
   const title = typeof row.title === 'string' ? oneLine(row.title, 200) : '';
   const body = typeof row.body === 'string' ? row.body.trim() : '';
   const rawAcceptance = typeof row.acceptance === 'string' ? collapseWhitespace(row.acceptance) : '';
   const acceptance = rawAcceptance || undefined;
   if (!title || (!body && !acceptance)) return null;
-  const files = Array.isArray(row.files)
-    ? row.files
-        .filter((f): f is string => typeof f === 'string')
-        .map(collapseWhitespace)
-        .filter(Boolean)
-        .slice(0, 8)
-    : typeof row.files === 'string'
-      ? row.files.split(',').map(collapseWhitespace).filter(Boolean).slice(0, 8)
-      : [];
+  const files = normalizeFiles(row.files);
   return { title, body, files, ...(acceptance ? { acceptance } : {}) };
 }
 
