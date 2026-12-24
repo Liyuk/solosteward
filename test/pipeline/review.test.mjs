@@ -439,7 +439,7 @@ test('a non-terminal reviewer result journals review_fail and blocks at the atte
 test('issueBranchName validates positive safe integer issue numbers', () => {
   assert.equal(issueBranchName(42), 'ss/42');
   for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
-    assert.throws(() => issueBranchName(bad), RangeError);
+    assert.throws(() => issueBranchName(bad), TypeError);
   }
 });
 
