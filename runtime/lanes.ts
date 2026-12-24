@@ -56,8 +56,17 @@ export {
   type PullCard,
 } from './lanes/types.ts';
 
+const MAX_DATE_MS = 8.64e15;
+
+/** Non-finite or out-of-range clocks throw RangeError from Date#toISOString. */
+function cycleNowMs(now: (() => number) | undefined): number {
+  const raw = now?.();
+  if (typeof raw === 'number' && Number.isFinite(raw) && Math.abs(raw) <= MAX_DATE_MS) return raw;
+  return Date.now();
+}
+
 export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: boolean }> {
-  const nowMs = () => deps.now?.() ?? Date.now();
+  const nowMs = () => cycleNowMs(deps.now);
   const log = (line: string) => deps.log?.(oneLine(line));
   const { config, forge, git, state } = deps;
   const inbox = await resolveCycleInbox(deps);
@@ -173,9 +182,10 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
   const issues = await forge.listIssues();
   const open = issues.filter((issue) => issue.state === 'open').sort(byAge);
   await adoptOrphans(forge, state, open, new Date(nowMs()).toISOString(), inbox, deps.slug);
-  if (!pause && config.checkCommand) await claimFree(forge, state, open, new Date(nowMs()).toISOString(), log, inbox, deps.slug, deps.home);
+  const checkCommand = config.checkCommand.trim();
+  if (!pause && checkCommand) await claimFree(forge, state, open, new Date(nowMs()).toISOString(), log, inbox, deps.slug, deps.home);
   else if (pause) log(state.pauseReason ?? 'quota pause');
-  else if (!config.checkCommand) log('skipping claims: check command is empty');
+  else if (!checkCommand) log('skipping claims: check command is empty');
   await save();
   await maybePruneStaleWorktrees(git, state.lanes, nowMs, log);
 
@@ -229,14 +239,16 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
     }
   }));
 
-  if (config.pinAfterMerge && state.pendingPin && state.lanes.every((lane) => !lane.alive) && deps.installPin) {
-    const sha = state.pendingPin;
+  const pendingPin = state.pendingPin?.trim() ?? '';
+  if (config.pinAfterMerge && pendingPin && state.lanes.every((lane) => !lane.alive) && deps.installPin) {
+    const sha = pendingPin;
     const issue = state.pendingPinIssue;
     if (deps.home && deps.slug && issue != null) {
       await writePendingPin(deps.home, { sha, slug: deps.slug, issue });
     }
     await deps.installPin(sha);
     state.pendingPin = null;
+    state.pendingPinIssue = null;
     await save();
     log(`installed pin ${sha}`);
     return { restart: true };
@@ -303,8 +315,9 @@ export async function runLaneCycle(deps: LaneCycleDeps): Promise<{ restart: bool
 export async function runProjectCycle(deps: LaneCycleDeps & { checkout: string }): Promise<{ restart: boolean }> {
   const prior = deps.beforeClaim;
   const inbox = await resolveCycleInbox(deps);
-  const splitter = createHarness({
-    role: deps.config.roles.splitter.harness ? deps.config.roles.splitter : deps.config.roles.implementer,
+  const makeHarness = deps.createHarness ?? createHarness;
+  const splitter = makeHarness({
+    role: deps.config.roles.splitter.harness.trim() ? deps.config.roles.splitter : deps.config.roles.implementer,
     spawn: deps.spawn,
     sensitivePaths: deps.config.sensitivePaths,
     env: deps.env,
@@ -327,7 +340,7 @@ export async function runProjectCycle(deps: LaneCycleDeps & { checkout: string }
           makeHarness: deps.createHarness,
         }),
       });
-      await settleAsks(deps.forge, deps.now?.() ?? Date.now());
+      await settleAsks(deps.forge, cycleNowMs(deps.now));
       if (prior) await prior();
     },
   });
