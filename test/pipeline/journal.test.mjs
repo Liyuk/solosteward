@@ -15,8 +15,10 @@ import {
   INBOX_MODULE,
   STATE_DIR,
   defaultStateDir,
+  hasActiveClaim,
   inboxPath,
   openInbox,
+  readJsonlJournal,
 } from '../../runtime/inbox.ts';
 
 test('exports the D1 module marker', () => {
@@ -236,4 +238,155 @@ test('openInbox preserves first row on reload when duplicate row ids appear in t
     { id: 'dup:1', kind: 'poll', body: { seq: 1 } },
     { id: 'mid:1', kind: 'timer', body: { seq: 'mid' } },
   ]);
+});
+
+class InboxOptions {
+  constructor(stateDir) {
+    this.stateDir = stateDir;
+  }
+}
+
+class BodyRecord {
+  constructor() {
+    this.issue = 1;
+  }
+}
+
+test('defaultStateDir, inboxPath, and readJsonlJournal reject bad paths and trim padded paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const state = defaultStateDir(root);
+  mkdirSync(state, { recursive: true });
+  const file = join(state, 'pad.jsonl');
+  writeFileSync(file, '{"ok":true}\n');
+  const badPaths = [null, undefined, 1, true, {}, [], '', '   ', '\t\n', 'foo\0bar', '\0', '  \0  '];
+  for (const bad of badPaths) {
+    assert.throws(() => defaultStateDir(bad), TypeError, `defaultStateDir ${String(bad)}`);
+    assert.throws(() => inboxPath(bad, state), TypeError, `inboxPath root ${String(bad)}`);
+    assert.throws(() => inboxPath(root, bad), TypeError, `inboxPath stateDir ${String(bad)}`);
+    assert.throws(() => readJsonlJournal(bad, () => null), TypeError, `readJsonlJournal ${String(bad)}`);
+  }
+
+  assert.equal(defaultStateDir(`  ${root}  `), join(root, STATE_DIR));
+  assert.equal(inboxPath(`  ${root}  `, `  ${state}  `), join(state, INBOX_FILE));
+  assert.deepEqual(readJsonlJournal(`  ${file}  `, (slice) => JSON.parse(slice.toString('utf8'))), [
+    { ok: true },
+  ]);
+
+  const padded = openInbox(`  ${root}  `);
+  assert.equal(padded.path, join(root, STATE_DIR, INBOX_FILE));
+});
+
+test('readJsonlJournal eagerly rejects a non-function parseLine on missing or empty files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const missing = join(root, 'missing.jsonl');
+  const empty = join(root, 'empty.jsonl');
+  writeFileSync(empty, '');
+  for (const bad of [null, undefined, 1, 'fn', {}, []]) {
+    assert.throws(() => readJsonlJournal(missing, bad), TypeError);
+    assert.throws(() => readJsonlJournal(empty, bad), TypeError);
+    assert.throws(() => readJsonlJournal(`  ${empty}  `, bad), TypeError);
+  }
+  assert.equal(existsSync(missing), false);
+  assert.equal(readFileSync(empty, 'utf8'), '');
+});
+
+test('openInbox rejects null and non-plain-object options', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const state = defaultStateDir(root);
+  for (const bad of [null, 1, 'opts', true, [], new Date(), /re/, new Map(), new Set(), new InboxOptions(state)]) {
+    assert.throws(() => openInbox(root, bad), TypeError);
+  }
+  assert.equal(existsSync(inboxPath(root)), false);
+  const inbox = openInbox(root, Object.create(null));
+  assert.equal(inbox.path, inboxPath(root));
+  assert.equal(openInbox(root, undefined).path, inbox.path);
+  assert.throws(() => openInbox(root, { stateDir: '   ' }), TypeError);
+  assert.throws(() => openInbox(root, { stateDir: 'bad\0dir' }), TypeError);
+});
+
+test('append rejects Date, RegExp, Map, Set, and class instances for row and body', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const inbox = openInbox(root);
+  for (const bad of [new Date(), /re/, new Map(), new Set(), new BodyRecord()]) {
+    assert.throws(() => inbox.append(bad), TypeError);
+    assert.throws(() => inbox.append({ id: 'bad:1', kind: 'poll', body: bad }), TypeError);
+  }
+  assert.equal(existsSync(inbox.path), false);
+  assert.equal(inbox.append({ id: 'ok:1', kind: 'poll', body: Object.create(null) }), true);
+});
+
+test('replay eagerly rejects a non-function effect when nothing is pending', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const inbox = openInbox(root);
+  for (const bad of [null, undefined, 1, 'effect', {}, []]) {
+    assert.throws(() => inbox.replay(bad), TypeError);
+  }
+  assert.equal(existsSync(inbox.path), false);
+  assert.equal(inbox.rows().length, 0);
+});
+
+test('hasActiveClaim returns false for malformed inbox or rows and skips non-plain entries', () => {
+  assert.equal(hasActiveClaim(null), false);
+  assert.equal(hasActiveClaim(undefined), false);
+  assert.equal(hasActiveClaim(1), false);
+  assert.equal(hasActiveClaim('inbox'), false);
+  assert.equal(hasActiveClaim(true), false);
+  assert.equal(hasActiveClaim({}), false);
+  assert.equal(hasActiveClaim([]), false);
+  assert.equal(hasActiveClaim({ rows() { return []; } }), false);
+  assert.equal(hasActiveClaim({ applied() { return false; } }), false);
+  assert.equal(hasActiveClaim({ rows: 'nope', applied() { return false; } }), false);
+  assert.equal(hasActiveClaim({ rows() { return []; }, applied: 'nope' }), false);
+  for (const rows of [null, undefined, {}, 'rows', 1]) {
+    assert.equal(hasActiveClaim({ rows() { return rows; }, applied() { return false; } }), false);
+  }
+
+  class ClaimRow {
+    constructor() {
+      this.kind = 'claim';
+      this.id = 'class-claim';
+    }
+  }
+  const skipped = [null, undefined, 1, 'row', [], new Date(), /re/, new Map(), new Set(), new ClaimRow()];
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        return skipped;
+      },
+      applied() {
+        return false;
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        return [...skipped, { kind: 'timer', id: 't1' }, { kind: 'claim', id: 'c1' }];
+      },
+      applied(id) {
+        return id === 'c1';
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        return [...skipped, { kind: 'claim', id: 'c2' }];
+      },
+      applied() {
+        return false;
+      },
+    }),
+    true,
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const inbox = openInbox(root);
+  assert.equal(hasActiveClaim(inbox), false);
+  assert.equal(inbox.append({ id: 'claim:1', kind: 'claim', body: {} }), true);
+  assert.equal(hasActiveClaim(inbox), true);
+  inbox.markApplied('claim:1');
+  assert.equal(hasActiveClaim(inbox), false);
 });

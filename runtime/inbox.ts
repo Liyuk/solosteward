@@ -23,18 +23,27 @@ export type InboxRow = {
 
 type StoredRow = InboxRow & { at: number };
 
-export function inboxPath(root: string, stateDir = defaultStateDir(root)): string {
-  return join(stateDir, INBOX_FILE);
+export function inboxPath(root: string, stateDir?: string): string {
+  requirePath(root, 'root');
+  const dir = arguments.length < 2 ? defaultStateDir(root) : requirePath(stateDir, 'stateDir');
+  return join(dir, INBOX_FILE);
 }
 
 export function defaultStateDir(root: string): string {
-  return join(root, STATE_DIR);
+  return join(requirePath(root, 'root'), STATE_DIR);
 }
 
-export function hasActiveClaim(
-  inbox: Pick<ReturnType<typeof openInbox>, 'rows' | 'applied'>,
-): boolean {
-  return inbox.rows().some((row) => row.kind === 'claim' && !inbox.applied(row.id));
+export function hasActiveClaim(inbox: unknown): boolean {
+  if (typeof inbox !== 'object' || inbox === null) return false;
+  const candidate = inbox as { rows?: unknown; applied?: unknown };
+  if (typeof candidate.rows !== 'function' || typeof candidate.applied !== 'function') return false;
+  const listed = (candidate.rows as () => unknown)();
+  if (!Array.isArray(listed)) return false;
+  const applied = candidate.applied as (id: unknown) => unknown;
+  return listed.some((row) => {
+    if (!isPlainObject(row)) return false;
+    return row.kind === 'claim' && !applied(row.id);
+  });
 }
 
 type Line =
@@ -43,7 +52,11 @@ type Line =
 
 export type InboxHandle = ReturnType<typeof openInbox>;
 
-export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {}) {
+export function openInbox(root: string, options?: { stateDir?: string }) {
+  if (options !== undefined && !isPlainObject(options)) {
+    throw new TypeError('options must be a plain object');
+  }
+  const stateDir = options?.stateDir === undefined ? defaultStateDir(root) : options.stateDir;
   const file = inboxPath(root, stateDir);
   const rows = new Map<string, StoredRow>();
   const applied = new Set<string>();
@@ -103,7 +116,14 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
     applied.add(id);
   };
 
-  const replay = async (effect: (row: InboxRow) => void | Promise<void>) => {
+  const replay = (effect: (row: InboxRow) => void | Promise<void>): Promise<void> => {
+    if (typeof effect !== 'function') {
+      throw new TypeError('effect must be a function');
+    }
+    return replayPending(effect);
+  };
+
+  const replayPending = async (effect: (row: InboxRow) => void | Promise<void>) => {
     const pending = [...rows.values()]
       .filter((row) => !applied.has(row.id))
       .sort((a, b) => a.at - b.at);
@@ -132,8 +152,12 @@ export function openInbox(root: string, { stateDir = defaultStateDir(root) } = {
 
 /** Load a JSONL journal, truncating a torn final line; corrupt middle lines throw. */
 export function readJsonlJournal<T>(file: string, parseLine: (slice: Buffer) => T): T[] {
-  if (!existsSync(file)) return [];
-  const buf = readFileSync(file);
+  const path = requirePath(file, 'file');
+  if (typeof parseLine !== 'function') {
+    throw new TypeError('parseLine must be a function');
+  }
+  if (!existsSync(path)) return [];
+  const buf = readFileSync(path);
   if (buf.length === 0) return [];
 
   const out: T[] = [];
@@ -158,13 +182,22 @@ export function readJsonlJournal<T>(file: string, parseLine: (slice: Buffer) => 
   }
 
   if (validEnd < buf.length) {
-    truncateJsonlFile(file, validEnd);
+    truncateJsonlFile(path, validEnd);
   }
   return out;
 }
 
+function requirePath(value: unknown, name: string): string {
+  if (typeof value !== 'string' || value.includes('\0') || value.trim() === '') {
+    throw new TypeError(`${name} must be a non-empty string without NUL`);
+  }
+  return value.trim();
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function isNonEmptyString(value: unknown): value is string {
