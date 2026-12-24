@@ -13,6 +13,31 @@ export type GitRunner = (args: string[], cwd: string) => string;
 
 const defaultGit: GitRunner = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
+function notARepo(): Error {
+  return Object.assign(new Error('not a git work tree'), { code: 'NOT_A_REPO' });
+}
+
+/** Blank or whitespace home must not resolve against `process.cwd()`. */
+function resolvedHome(home: string): string {
+  const trimmed = typeof home === 'string' ? home.trim() : '';
+  return trimmed || homedir();
+}
+
+function gitPath(git: GitRunner, args: string[], cwd: string): string {
+  let output: string;
+  try {
+    output = git(args, cwd);
+  } catch {
+    throw notARepo();
+  }
+  if (typeof output !== 'string' || !output.trim()) throw notARepo();
+  return output.trim();
+}
+
+function hasOwnEnumerableKeys(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
+}
+
 export interface ProjectPaths {
   repoRoot: string;
   projectId: string;
@@ -40,7 +65,7 @@ export function configRoot(env: NodeJS.ProcessEnv = process.env, home: string = 
   if (rtw) return resolve(rtw);
   const xdg = env.XDG_CONFIG_HOME?.trim();
   if (xdg) return join(resolve(xdg), 'rtd');
-  return resolve(home, '.config', 'rtd');
+  return resolve(resolvedHome(home), '.config', 'rtd');
 }
 
 export function stateBase(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
@@ -48,7 +73,7 @@ export function stateBase(env: NodeJS.ProcessEnv = process.env, home: string = h
   if (rtw) return resolve(rtw);
   const xdg = env.XDG_STATE_HOME?.trim();
   if (xdg) return join(resolve(xdg), 'solosteward');
-  return resolve(home, '.local', 'state', 'solosteward');
+  return resolve(resolvedHome(home), '.local', 'state', 'solosteward');
 }
 
 /** Derived project id: slug of the main checkout name plus a hash of the git common dir (see the issue). */
@@ -76,11 +101,10 @@ export async function resolveProjectPaths({
   home?: string;
   git?: GitRunner;
 }): Promise<ProjectPaths> {
-  let repoRoot: string;
-  try { repoRoot = git(['rev-parse', '--show-toplevel'], workspace); } catch {
-    throw Object.assign(new Error('not a git work tree'), { code: 'NOT_A_REPO' });
-  }
-  const commonDir = realpathSync(resolve(repoRoot, git(['rev-parse', '--git-common-dir'], repoRoot)));
+  const trimmedWorkspace = typeof workspace === 'string' ? workspace.trim() : '';
+  if (!trimmedWorkspace) throw notARepo();
+  const repoRoot = gitPath(git, ['rev-parse', '--show-toplevel'], trimmedWorkspace);
+  const commonDir = realpathSync(resolve(repoRoot, gitPath(git, ['rev-parse', '--git-common-dir'], repoRoot)));
   const pin = await readProjectId(repoRoot);
   const pinned = typeof pin === 'string' && PROJECT_ID.test(pin);
   const projectId = pinned ? pin : deriveProjectId({ commonDir });
@@ -140,7 +164,7 @@ export async function ensureProjectRoots(
   }
   if (inRepo) {
     await write(join(paths.inRepoDir, 'project.json'), JSON.stringify({ projectId: paths.projectId }));
-    if (limits && Object.keys(limits).length) await write(join(paths.inRepoDir, 'limits.json'), JSON.stringify(limits, null, 2));
+    if (hasOwnEnumerableKeys(limits)) await write(join(paths.inRepoDir, 'limits.json'), JSON.stringify(limits, null, 2));
   }
   return { written };
 }
@@ -155,7 +179,7 @@ export async function readProjectId(repoRoot: string): Promise<unknown> {
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error('Invalid project file'); }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid project file');
-  return (value as Record<string, unknown>).projectId;
+  return Object.hasOwn(value, 'projectId') ? (value as Record<string, unknown>).projectId : undefined;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
