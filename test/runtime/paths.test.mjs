@@ -25,8 +25,13 @@ test('createConfinement rejects non-directory workRoot with TypeError', async (t
   await assert.rejects(() => createConfinement(filePath), TypeError);
   await assert.rejects(() => createConfinement(linkToFile), TypeError);
   await assert.rejects(() => createConfinement(''), TypeError);
+  await assert.rejects(() => createConfinement('   '), TypeError);
+  await assert.rejects(() => createConfinement('\t\n'), TypeError);
   await assert.rejects(() => createConfinement('bad\0root'), TypeError);
   await assert.rejects(() => createConfinement(parse(base).root), TypeError);
+  for (const value of [null, undefined, 1, true, {}, [], ['work']]) {
+    await assert.rejects(() => createConfinement(value), TypeError);
+  }
 });
 
 test('confinement.resolve resolves valid paths and rejects escapes and invalid segments', async (t) => {
@@ -83,6 +88,18 @@ test('confinement.withParent rejects paths resolving to workRoot itself', async 
   }
 });
 
+test('confinement.withParent tolerates null options', async (t) => {
+  const { workRoot } = await setup(t);
+  const confinement = await createConfinement(workRoot);
+  await writeFile(join(workRoot, 'leaf.txt'), 'x');
+
+  const seen = await confinement.withParent('leaf.txt', async (dir, base) => {
+    assert.equal(base, 'leaf.txt');
+    return await realpath(join(dir, base));
+  }, null);
+  assert.equal(seen, await realpath(join(workRoot, 'leaf.txt')));
+});
+
 test('confinement.withParent creates nested parents with create: true and rejects symlinks and files', async (t) => {
   const { workRoot, outside } = await setup(t);
   const confinement = await createConfinement(workRoot);
@@ -135,6 +152,8 @@ test('assertSafeId throws PathEscapeError for non-strings, invalid numbers, and 
     false,
     {},
     [],
+    ['foo'],
+    { toString() { return 'abc'; } },
     Object.create(null),
     Symbol('x'),
     1n,
