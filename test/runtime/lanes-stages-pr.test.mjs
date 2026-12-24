@@ -438,3 +438,489 @@ test('merge normalizes fixRound on conflict and guards pendingPin against blank 
   assert.equal(stateBlank.pendingPinIssue, undefined);
   assert.ok(logsBlank.some((line) => /empty SHA/i.test(line)));
 });
+
+function throwingToString() {
+  return {
+    [Symbol.toPrimitive]() {
+      throw new TypeError('primitive');
+    },
+  };
+}
+
+const BAD_VALUES = [null, undefined, 0, '', 'rt', true, Symbol('rt'), Object.create(null), [], throwingToString()];
+
+async function assertNoPayloadThrow(run) {
+  try {
+    return await run();
+  } catch (err) {
+    assert.equal(err instanceof TypeError || err instanceof RangeError, false);
+    throw err;
+  }
+}
+
+test('openPr, ciWait, review, and merge accept valid flows', async () => {
+  const opened = [];
+  const { rt: rtOpen } = makeRuntime({
+    forge: {
+      findPull: async () => null,
+      openPull: async (input) => {
+        opened.push(input);
+        return { number: 9 };
+      },
+    },
+    git: { head: async () => 'sha-open' },
+  });
+  const laneOpen = makeLane({ stage: 'pr', pr: null, head: null });
+  assert.equal(await openPr(rtOpen, laneOpen), 'continue');
+  assert.equal(laneOpen.stage, 'ci-wait');
+  assert.equal(laneOpen.pr, 9);
+  assert.equal(laneOpen.head, 'sha-open');
+  assert.equal(opened[0].branch, 'ss/42');
+  assert.equal(opened[0].title, 'Fix edge cases');
+  assert.match(laneOpen.lastLog, /opened pull request for #42/);
+
+  const { rt: rtGreen } = makeRuntime({
+    forge: {
+      checks: async () => [{ name: 'ci', status: 'completed', conclusion: 'success' }],
+    },
+  });
+  const laneReview = makeLane({ stage: 'ci-wait', reviewedHead: null, head: 'abc1234' });
+  assert.equal(await ciWait(rtGreen, laneReview), 'continue');
+  assert.equal(laneReview.stage, 'review');
+  assert.equal(laneReview.lastLog, 'CI green');
+
+  const laneMerge = makeLane({ stage: 'ci-wait', reviewedHead: 'abc1234', head: 'abc1234', lastFailure: { kind: 'old' } });
+  assert.equal(await ciWait(rtGreen, laneMerge), 'continue');
+  assert.equal(laneMerge.stage, 'merge');
+  assert.equal('lastFailure' in laneMerge, false);
+
+  const { rt: rtPass, prompts } = makeRuntime({
+    rt: {
+      harnessFor: () => ({
+        run: async (req) => {
+          prompts.push(req.prompt);
+          return {
+            result: {
+              runId: 'rev-pass',
+              status: 'ok',
+              verdict: 'pass',
+              head: 'abc1234',
+              artifacts: [],
+              evidence: ['test/runtime/lanes-stages-pr.test.mjs covers the edge'],
+              usage: null,
+            },
+            tokens: null,
+            raw: '',
+          };
+        },
+      }),
+    },
+  });
+  const lanePassed = makeLane({ stage: 'review', lastFailure: { kind: 'old' } });
+  assert.equal(await review(rtPass, lanePassed), 'continue');
+  assert.equal(lanePassed.stage, 'merge');
+  assert.equal(lanePassed.reviewedHead, 'abc1234');
+  assert.equal(lanePassed.lastLog, 'review passed');
+  assert.equal('lastFailure' in lanePassed, false);
+  assert.match(prompts[0], /Facts:/);
+
+  const merged = [];
+  const { rt: rtMerged } = makeRuntime({
+    forge: { merge: async (num) => { merged.push(num); } },
+  });
+  const laneMerged = makeLane({ stage: 'merge' });
+  assert.equal(await merge(rtMerged, laneMerged), 'stop');
+  assert.deepEqual(merged, [7]);
+  assert.equal(laneMerged.lastLog, 'merged #42');
+  assert.equal(laneMerged.issue, null);
+  assert.equal(laneMerged.stage, 'idle');
+});
+
+test('openPr, ciWait, review, and merge guard malformed runtime and lane values', async () => {
+  for (const bad of BAD_VALUES) {
+    assert.equal(await assertNoPayloadThrow(() => openPr(bad, bad)), 'stop');
+    const waited = await assertNoPayloadThrow(() => ciWait(bad, bad));
+    assert.ok(waited === 'stop' || waited === 'continue');
+    assert.equal(await assertNoPayloadThrow(() => review(bad, bad)), 'stop');
+    assert.equal(await assertNoPayloadThrow(() => merge(bad, bad)), 'stop');
+  }
+
+  const { rt } = makeRuntime();
+  for (const badLane of [null, undefined, Symbol('lane'), [], 'lane', 1]) {
+    assert.equal(await openPr(rt, badLane), 'stop');
+    assert.equal(await ciWait(rt, badLane), 'stop');
+    assert.equal(await review(rt, badLane), 'stop');
+    assert.equal(await merge(rt, badLane), 'stop');
+  }
+
+  const nullProto = Object.create(null);
+  assert.equal(await ciWait(rt, nullProto), 'continue');
+  assert.equal(nullProto.stage, 'pr');
+  assert.equal(await openPr(Object.create(null), makeLane()), 'stop');
+  assert.equal(await review(Object.create(null), makeLane()), 'stop');
+  assert.equal(await merge(Object.create(null), makeLane()), 'stop');
+});
+
+test('openPr guards missing callbacks and malformed pull, diff, branch, and counter payloads', async () => {
+  const badIssues = [Number.NaN, -4, 0, 1.5, Infinity, '42', Symbol('issue'), Object.create(null), null];
+  for (const issue of badIssues) {
+    const { rt } = makeRuntime();
+    assert.equal(await openPr(rt, makeLane({ issue, stage: 'pr' })), 'stop');
+  }
+
+  {
+    const { rt } = makeRuntime();
+    rt.forge = Object.create(null);
+    rt.git = Symbol('git');
+    rt.config = null;
+    assert.equal(await openPr(rt, makeLane({ stage: 'pr' })), 'stop');
+  }
+
+  {
+    const { rt } = makeRuntime({ git: { diff: async () => SECRET_DIFF } });
+    rt.git.pushLane = Symbol('push');
+    const lane = makeLane({ stage: 'pr', fixRound: Symbol('round') });
+    assert.equal(await openPr(rt, lane), 'continue');
+    assert.equal(lane.fixRound, 1);
+    assert.equal(lane.failedRounds, 0);
+    assert.equal(lane.stage, 'fix');
+  }
+
+  {
+    const { rt, blocked } = makeRuntime({
+      git: { diff: async () => SECRET_DIFF },
+      config: { maxFixRounds: Symbol('max') },
+    });
+    const lane = makeLane({ stage: 'pr', fixRound: '2', failedRounds: -8 });
+    assert.equal(await openPr(rt, lane), 'stop');
+    assert.equal(lane.fixRound, 0);
+    assert.equal(blocked.length, 1);
+  }
+
+  for (const pull of [null, 1, 'pr', Symbol('pr'), [], Object.create(null), { number: Symbol('n'), branch: Symbol('branch'), headSha: Object.create(null) }]) {
+    const opened = [];
+    const { rt } = makeRuntime({
+      forge: {
+        findPull: async () => pull,
+        openPull: async () => {
+          opened.push(true);
+          return { number: -3 };
+        },
+      },
+      git: { head: async () => Symbol('head') },
+    });
+    const lane = makeLane({ stage: 'pr', pr: null, head: Symbol('old') });
+    const step = await openPr(rt, lane);
+    assert.equal(step, 'stop');
+    assert.notEqual(lane.pr, -3);
+    assert.equal(Number.isNaN(lane.pr), false);
+    if (pull === null || !pull || typeof pull !== 'object' || Array.isArray(pull)) {
+      assert.equal(opened.length, 1);
+    }
+  }
+
+  {
+    const { rt } = makeRuntime({
+      forge: {
+        findPull: async () => ({ number: 11, branch: '  ss/42  ', headSha: '  sha-fallback  ' }),
+        defaultBranch: async () => Symbol('main'),
+      },
+      git: {
+        diff: async () => Object.create(null),
+        head: async () => '',
+      },
+    });
+    const lane = makeLane({ stage: 'pr', head: null, pr: null });
+    assert.equal(await openPr(rt, lane), 'continue');
+    assert.equal(lane.pr, 11);
+    assert.equal(lane.head, 'sha-fallback');
+    assert.equal(lane.stage, 'ci-wait');
+  }
+
+  {
+    const { rt } = makeRuntime({
+      forge: { defaultBranch: async () => 'ss/42' },
+    });
+    await assert.rejects(() => openPr(rt, makeLane({ stage: 'pr' })), /refusing to push the default branch/);
+  }
+});
+
+test('ciWait guards malformed checks, requiredChecks, rerun ids, and counters', async () => {
+  const badHeads = [null, undefined, '', '   ', 'bad\0sha', Symbol('head'), Object.create(null), 1];
+  for (const head of badHeads) {
+    const { rt } = makeRuntime();
+    const lane = makeLane({ stage: 'ci-wait', head });
+    assert.equal(await ciWait(rt, lane), 'continue');
+    assert.equal(lane.stage, 'pr');
+  }
+
+  {
+    const { rt } = makeRuntime();
+    rt.forge.checks = Object.create(null);
+    assert.equal(await ciWait(rt, makeLane({ stage: 'ci-wait' })), 'stop');
+  }
+
+  for (const checks of [null, undefined, {}, 'checks', 1, Symbol('checks'), Object.create(null)]) {
+    const { rt } = makeRuntime({ forge: { checks: async () => checks } });
+    const lane = makeLane({ stage: 'ci-wait', head: 'abc1234' });
+    assert.equal(await ciWait(rt, lane), 'pause');
+    assert.equal(lane.lastLog, 'waiting for CI');
+  }
+
+  {
+    const { rt, rerunCalls } = makeRuntime({
+      config: { requiredChecks: Symbol('required') },
+      forge: {
+        checks: async () => [
+          null,
+          Symbol('check'),
+          Object.create(null),
+          { name: Symbol('n'), status: 'completed', conclusion: 'cancelled', workflowRunId: Symbol('id'), runId: 4 },
+          {
+            name: 'ci',
+            status: 'completed',
+            conclusion: 'cancelled',
+            runnerName: '',
+            stepsCount: 0,
+            workflowRunId: 'wf\0',
+            runId: '  run-ok  ',
+          },
+        ],
+      },
+    });
+    const lane = makeLane({ stage: 'ci-wait', ciReruns: Symbol('n'), ciRerunHead: Object.create(null) });
+    assert.equal(await ciWait(rt, lane), 'pause');
+    assert.deepEqual(rerunCalls, []);
+    assert.equal(lane.lastLog, 'waiting for CI');
+  }
+
+  {
+    const { rt, rerunCalls } = makeRuntime({
+      forge: {
+        checks: async () => [{
+          name: 'ci',
+          status: 'completed',
+          conclusion: 'cancelled',
+          runnerName: '',
+          stepsCount: 0,
+          workflowRunId: 'wf\0',
+          runId: '  run-ok  ',
+        }],
+      },
+    });
+    const lane = makeLane({ stage: 'ci-wait', ciReruns: Symbol('n'), ciRerunHead: Object.create(null) });
+    assert.equal(await ciWait(rt, lane), 'pause');
+    assert.deepEqual(rerunCalls, ['run-ok']);
+    assert.equal(lane.ciReruns, 1);
+  }
+
+  {
+    const { rt } = makeRuntime({
+      forge: {
+        checks: async () => {
+          throw Object.create(null);
+        },
+        rerunWorkflowRun: Symbol('rerun'),
+      },
+    });
+    const lane = makeLane({ stage: 'ci-wait', ciReruns: Number.POSITIVE_INFINITY });
+    assert.equal(await ciWait(rt, lane), 'pause');
+    assert.equal(lane.lastLog, 'waiting for CI');
+  }
+
+  {
+    const { rt } = makeRuntime({
+      config: { maxFixRounds: Number.NaN },
+      forge: {
+        checks: async () => [{ name: 'ci', status: 'completed', conclusion: 'failure' }],
+        failedLog: async () => Symbol('log'),
+      },
+    });
+    rt.recordCheckFailure = () => ({ sig: Symbol('sig'), repeated: 'yes' });
+    const lane = makeLane({ stage: 'ci-wait', fixRound: Object.create(null), failedRounds: Symbol('f') });
+    assert.equal(await ciWait(rt, lane), 'stop');
+    assert.equal(lane.fixRound, 0);
+    assert.equal(Number.isNaN(lane.failedRounds), false);
+  }
+});
+
+test('review guards malformed diffs, checks, local checks, timeouts, and harness outcomes', async () => {
+  for (const pr of [null, undefined, 0, -2, 1.2, Number.NaN, Infinity, '7', Symbol('pr'), Object.create(null)]) {
+    const { rt } = makeRuntime();
+    assert.equal(await review(rt, makeLane({ pr })), 'stop');
+  }
+
+  {
+    const { rt, prompts, receipts } = makeRuntime({
+      config: {
+        requiredChecks: [Symbol('req'), '  ci  ', 'bad\0', Object.create(null), ''],
+        sensitivePaths: [Symbol('path'), 'secrets/', Object.create(null), 'a\0b', '   '],
+        reviewTimeoutSec: Symbol('timeout'),
+        checkTimeoutSec: Number.NaN,
+      },
+      forge: {
+        diff: async () => Symbol('diff'),
+        checks: async () => [null, { name: Symbol('n'), conclusion: Object.create(null), status: 'success' }, { name: 'ci', conclusion: 'success', status: 'completed' }],
+        changedFiles: async () => Symbol('files'),
+      },
+      git: {
+        changedFiles: async () => [Symbol('file'), 'runtime/registry.ts', 'test/runtime/lanes-stages-pr.test.mjs'],
+      },
+    });
+    const lane = makeLane({
+      lastLocalCheck: { command: Symbol('cmd'), exit: Object.create(null) },
+      head: 'abc1234',
+      tokens: Symbol('tokens'),
+    });
+    assert.equal(await review(rt, lane), 'continue');
+    assert.equal(receipts[0].durationMs, 0);
+    assert.match(prompts[0], /exit unknown/);
+    assert.match(prompts[0], /ci: success/);
+    assert.equal(Number.isNaN(lane.fixRound), false);
+  }
+
+  {
+    const { rt } = makeRuntime();
+    rt.config.roles = Object.create(null);
+    assert.equal(await review(rt, makeLane()), 'stop');
+  }
+
+  {
+    const { rt, prompts } = makeRuntime({
+      forge: {
+        listIssues: async () => [makeIssue({ body: 'Files: runtime/a.ts\n' })],
+      },
+      git: { changedFiles: async () => { throw Symbol('changed'); } },
+    });
+    assert.equal(await review(rt, makeLane({ lastLocalCheck: Symbol('local') })), 'continue');
+    assert.match(prompts[0], /not recorded/);
+    assert.doesNotMatch(prompts[0], /Unlisted non-test files/);
+  }
+
+  const badOutcomes = [
+    null,
+    undefined,
+    Symbol('outcome'),
+    Object.create(null),
+    { result: null },
+    { result: Symbol('result') },
+    { result: { status: 'ok', verdict: 'reject', evidence: Symbol('evidence') } },
+    { result: { status: 'ok', verdict: 'pass', evidence: [Symbol('line'), Object.create(null), '   ', 'bad\0line'] } },
+    { result: { status: Symbol('status'), verdict: Object.create(null), evidence: 'not-array', runId: Symbol('run') } },
+    { result: { status: 'ok', verdict: 'reject', evidence: ['real evidence'], runId: 'writer-1' }, tokens: Symbol('tokens') },
+  ];
+  for (const outcome of badOutcomes) {
+    const { rt, blocked } = makeRuntime({
+      rt: {
+        harnessFor: () => ({ run: async () => outcome }),
+      },
+    });
+    const lane = makeLane({ writerRunId: 'writer-1', fixRound: Number.NaN });
+    const step = await review(rt, lane);
+    assert.ok(step === 'stop' || step === 'continue');
+    assert.equal(Number.isNaN(lane.fixRound), false);
+    if (step === 'stop') assert.ok(blocked.length >= 1);
+  }
+
+  {
+    let statusCalls = 0;
+    const { rt, logs, blocked } = makeRuntime({
+      git: {
+        porcelainStatus: async () => {
+          statusCalls += 1;
+          return statusCalls === 1 ? [] : [' M a.ts'];
+        },
+        restoreClean: async () => { throw Object.create(null); },
+      },
+    });
+    const lane = makeLane();
+    assert.equal(await review(rt, lane), 'stop');
+    assert.ok(logs.some((line) => /cleanup failed/.test(line) && /object Object/.test(line)));
+    assert.equal(blocked.length, 1);
+    assert.equal(lane.stage, 'blocked');
+  }
+
+  {
+    let symbolStatusCalls = 0;
+    const { rt, logs } = makeRuntime({
+      git: {
+        porcelainStatus: async () => {
+          symbolStatusCalls += 1;
+          return symbolStatusCalls === 1 ? [] : [' M a.ts'];
+        },
+        restoreClean: async () => { throw Symbol('cleanup'); },
+      },
+    });
+    assert.equal(await review(rt, makeLane()), 'stop');
+    assert.ok(logs.some((line) => /Symbol\(cleanup\)/.test(line)));
+  }
+});
+
+test('merge guards malformed issue, pr, update, and defaultHead payloads', async () => {
+  for (const issue of [null, undefined, 0, -1, 1.5, Number.NaN, '42', Symbol('issue'), Object.create(null)]) {
+    const { rt } = makeRuntime();
+    const merged = [];
+    rt.forge.merge = async (num) => { merged.push(num); };
+    assert.equal(await merge(rt, makeLane({ stage: 'merge', issue })), 'stop');
+    assert.deepEqual(merged, []);
+  }
+  for (const pr of [null, undefined, -7, Number.NaN, Infinity, '7', Symbol('pr'), Object.create(null)]) {
+    const { rt } = makeRuntime();
+    assert.equal(await merge(rt, makeLane({ stage: 'merge', pr })), 'stop');
+  }
+
+  {
+    const { rt } = makeRuntime();
+    rt.git.updateFromDefault = Symbol('update');
+    rt.forge.merge = async () => { throw new Error('should not merge'); };
+    assert.equal(await merge(rt, makeLane({ stage: 'merge' })), 'stop');
+  }
+
+  for (const updated of [null, undefined, Symbol('updated'), [], Object.create(null), { status: Symbol('conflict'), head: Symbol('head') }, { status: 'clean' }]) {
+    const merged = [];
+    const { rt } = makeRuntime({
+      git: { updateFromDefault: async () => updated },
+      forge: { merge: async (num) => { merged.push(num); } },
+    });
+    assert.equal(await merge(rt, makeLane({ stage: 'merge' })), 'stop');
+    assert.deepEqual(merged, []);
+  }
+
+  {
+    const { rt } = makeRuntime({
+      git: { updateFromDefault: async () => { throw throwingToString(); } },
+    });
+    assert.equal(await merge(rt, makeLane({ stage: 'merge' })), 'stop');
+  }
+
+  {
+    const { rt, logs } = makeRuntime({
+      config: { pinAfterMerge: true },
+      forge: { defaultHead: async () => { throw Object.create(null); } },
+    });
+    const lane = makeLane({ stage: 'merge' });
+    assert.equal(await merge(rt, lane), 'stop');
+    assert.ok(logs.some((line) => /defaultHead\(\) failed after merge #42/.test(line) && /object Object/.test(line)));
+    assert.equal(lane.issue, null);
+    assert.equal(lane.stage, 'idle');
+  }
+
+  {
+    const { rt, logs, state } = makeRuntime({
+      config: { pinAfterMerge: true },
+      forge: { defaultHead: async () => Symbol('sha') },
+    });
+    assert.equal(await merge(rt, makeLane({ stage: 'merge' })), 'stop');
+    assert.equal(state.pendingPin, undefined);
+    assert.ok(logs.some((line) => /empty SHA/i.test(line)));
+  }
+
+  {
+    const { rt, state } = makeRuntime({
+      config: { pinAfterMerge: true },
+      forge: { defaultHead: async () => 'dead\0beef' },
+    });
+    assert.equal(await merge(rt, makeLane({ stage: 'merge' })), 'stop');
+    assert.equal(state.pendingPin, undefined);
+  }
+});
