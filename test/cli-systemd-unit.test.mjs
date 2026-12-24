@@ -522,10 +522,18 @@ test('launchd-plist and systemd-unit reject blank/whitespace --log-dir, --releas
     assert.equal(launchdWsRel.code, 2);
     assert.match(launchdWsRel.err, /--releases must not be empty/);
 
-    // blank/whitespace --workspace for non-global launchd-plist
+    // blank/whitespace --workspace for non-global launchd-plist and systemd-unit
     const launchdWs = await run(['launchd-plist', '--workspace', blank]);
     assert.equal(launchdWs.code, 2);
     assert.match(launchdWs.err, /--workspace is required/);
+
+    const launchdGlobalWs = await run(['launchd-plist', '--global', '--log-dir', 'logs', '--workspace', blank]);
+    assert.equal(launchdGlobalWs.code, 2);
+    assert.match(launchdGlobalWs.err, /--workspace is required/);
+
+    const sysWs = await run(['systemd-unit', '--global', '--log-dir', 'logs', '--workspace', blank]);
+    assert.equal(sysWs.code, 2);
+    assert.match(sysWs.err, /--workspace is required/);
   }
 });
 
@@ -578,13 +586,16 @@ test('buildUpgradeHooks rejects cleanly on child spawn errors in runDoctor and r
   try {
     await assert.rejects(
       () => hooks.runDoctor('/nonexistent/releases/current/bin/solosteward.ts', '/tmp/unused-ws'),
-      /ENOENT/,
-    );
-    await assert.rejects(
-      () => hooks.runSmoke('/nonexistent/releases/current/bin/solosteward.ts'),
-      /ENOENT/,
+      (err) => err && err.code === 'ENOENT',
     );
   } finally {
     process.execPath = originalExecPath;
   }
+
+  // installRoot is dirname(dirname(entryPath)); a missing cwd must reject, not hang.
+  const missingEntry = join(tmpdir(), `ss-missing-install-root-${Date.now()}`, 'current', 'bin', 'solosteward.ts');
+  await assert.rejects(
+    () => hooks.runSmoke(missingEntry),
+    (err) => err && err.code === 'ENOENT',
+  );
 });
