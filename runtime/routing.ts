@@ -10,27 +10,91 @@ export function selectLaneProfile(input: {
   labels?: readonly string[];
   failedRounds?: number;
   currentProfile?: LaneProfile;
-}): LaneProfile {
-  if (input.labels?.some((label) => label === COMPLEX_LABEL || label === 'rt:complex')) {
+} | null | undefined): LaneProfile {
+  if (!input || typeof input !== 'object') return 'standard';
+  const record = input as { labels?: unknown; failedRounds?: unknown; currentProfile?: unknown };
+  if (Array.isArray(record.labels) && record.labels.some((label) => label === COMPLEX_LABEL || label === 'rt:complex')) {
     return 'deep';
   }
   if (
-    typeof input.failedRounds === 'number'
-    && Number.isFinite(input.failedRounds)
-    && input.failedRounds >= ESCALATION_FAILED_ROUNDS
+    typeof record.failedRounds === 'number'
+    && Number.isFinite(record.failedRounds)
+    && record.failedRounds >= ESCALATION_FAILED_ROUNDS
   ) {
     return 'deep';
   }
-  if (input.currentProfile === 'deep') {
+  if (record.currentProfile === 'deep') {
     return 'deep';
   }
   return 'standard';
 }
 
-function trimmedNonEmpty(value: string | undefined): string | undefined {
+function trimmedNonEmpty(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function safeString(value: unknown): string {
+  try {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint' || typeof value === 'undefined') {
+      return String(value);
+    }
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value === null) return 'null';
+    if (value instanceof Date) {
+      const text = value.toString();
+      return typeof text === 'string' ? text : 'Invalid Date';
+    }
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+function thrownMessage(err: unknown): string {
+  try {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'symbol') return Symbol.prototype.toString.call(err);
+    if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint' || typeof err === 'undefined') {
+      return String(err);
+    }
+    if (err === null) return 'null';
+    let isErr = false;
+    try {
+      isErr = err instanceof Error;
+    } catch {
+      isErr = false;
+    }
+    if (isErr) {
+      const message = (err as Error).message;
+      return typeof message === 'string' && message.length > 0 ? message : 'Error';
+    }
+    return Object.prototype.toString.call(err);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+function readOwnEnv(env: unknown, key: string): unknown {
+  if (env === null || typeof env !== 'object') return undefined;
+  try {
+    if (!Object.hasOwn(env, key)) return undefined;
+    return (env as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function ownObject(record: unknown, key: unknown): Record<string, unknown> | undefined {
+  if (!isObject(record) || typeof key !== 'string' || !Object.hasOwn(record, key)) return undefined;
+  const value = record[key];
+  return isObject(value) ? value : undefined;
 }
 
 export function resolveProfileRole(
@@ -38,8 +102,12 @@ export function resolveProfileRole(
   role: LaneRoleName,
   profile: LaneProfile = 'standard',
 ): RoleConfig {
-  const base = config.roles[role];
-  const profileCfg = config.profiles?.[profile];
+  if (!isObject(config)) throw new TypeError('config must be an object');
+  if (!isObject(config.roles)) throw new TypeError('config.roles must be an object');
+  const baseRaw = ownObject(config.roles, role);
+  if (!baseRaw) throw new TypeError(`config.roles is missing role "${safeString(role)}"`);
+  const base = baseRaw as unknown as RoleConfig;
+  const profileCfg = ownObject(config.profiles, profile);
   if (!profileCfg) return { ...base };
 
   const topHarness = trimmedNonEmpty(profileCfg.harness);
@@ -54,11 +122,11 @@ export function resolveProfileRole(
           ...(topModel ? { model: topModel } : {}),
           ...(topEffort ? { effort: topEffort } : {}),
           ...(topCommand ? { command: topCommand } : {}),
-          ...(profileCfg.jsonSchema !== undefined ? { jsonSchema: profileCfg.jsonSchema } : {}),
+          ...(profileCfg.jsonSchema !== undefined ? { jsonSchema: profileCfg.jsonSchema as boolean } : {}),
         }
       : undefined;
 
-  const roleOverride = profileCfg.roles?.[role];
+  const roleOverride = ownObject(profileCfg.roles, role) as Partial<RoleConfig> | undefined;
   const merged: RoleConfig = {
     harness: trimmedNonEmpty(roleOverride?.harness) ?? topOverride?.harness ?? base.harness,
     model: trimmedNonEmpty(roleOverride?.model) ?? topOverride?.model ?? base.model,
@@ -124,12 +192,15 @@ export class RoutingError extends Error {
 }
 
 export function resolveRole(name: string): CanonicalRole {
-  if (!Object.hasOwn(ROLE_ALIASES, name)) fail(`unknown role "${name}"`);
+  if (typeof name !== 'string' || !Object.hasOwn(ROLE_ALIASES, name)) fail(`unknown role "${safeString(name)}"`);
   return ROLE_ALIASES[name];
 }
 
 /** Rename legacy role keys to canonical names in `roles`, in place. Two keys for one role are an error. */
 export function canonicalizeRoles<T>(roles: Record<string, T>, where: string): Record<CanonicalRole, T> {
+  if (roles == null || typeof roles !== 'object' || Array.isArray(roles)) {
+    fail(`${safeString(where)} roles must be an object`);
+  }
   const canonical: Record<string, T> = {};
   for (const [name, entry] of Object.entries(roles)) {
     const role = resolveRole(name);
@@ -189,19 +260,39 @@ export function validateRouting(config: unknown): RoutingConfig {
 }
 
 export async function loadRouting(file: string): Promise<RoutingConfig> {
+  if (typeof file !== 'string' || file.includes('\0') || file.trim() === '') {
+    fail('path must be a non-empty string without NUL');
+  }
   let text: string;
-  try { text = await readFile(file, 'utf8'); } catch (error: unknown) { fail(`cannot read ${file}: ${(error as Error).message}`); }
+  try { text = await readFile(file, 'utf8'); } catch (error: unknown) { fail(`cannot read ${file}: ${thrownMessage(error)}`); }
   let config: unknown;
-  try { config = JSON.parse(text!); } catch (error: unknown) { fail(`invalid JSON in ${file}: ${(error as Error).message}`); }
+  try { config = JSON.parse(text); } catch (error: unknown) { fail(`invalid JSON in ${file}: ${thrownMessage(error)}`); }
   return validateRouting(config);
 }
 
+function parseTimestamp(now: unknown): number {
+  let time = Number.NaN;
+  try {
+    time = new Date(now as number | string | Date).getTime();
+  } catch {
+    fail(`invalid timestamp: ${safeString(now)}`);
+  }
+  if (!Number.isFinite(time)) fail(`invalid timestamp: ${safeString(now)}`);
+  return time;
+}
+
 export function activeWindow(config: RoutingConfig, now: number | string | Date): RoutingWindow {
-  const time = new Date(now).getTime();
-  if (!Number.isFinite(time)) fail(`invalid timestamp: ${String(now)}`);
-  const window = config.windows.find((item) => Date.parse(item.from) <= time && time < Date.parse(item.to));
+  if (!isObject(config)) fail('configuration must be an object');
+  if (!Array.isArray(config.windows)) fail('windows must be an array');
+  const time = parseTimestamp(now);
+  const window = config.windows.find((item) => {
+    if (!isObject(item) || typeof item.from !== 'string' || typeof item.to !== 'string') return false;
+    const from = Date.parse(item.from);
+    const to = Date.parse(item.to);
+    return from <= time && time < to;
+  });
   if (!window) fail(`no routing window covers ${new Date(time).toISOString()}`);
-  return window!;
+  return window as RoutingWindow;
 }
 
 export function routingFacts(config: RoutingConfig, now: number | string | Date): RoutingFacts {
@@ -209,12 +300,28 @@ export function routingFacts(config: RoutingConfig, now: number | string | Date)
   return { window: window.id, roles: window.roles };
 }
 
+function assertRoutingFacts(facts: unknown): RoutingFacts {
+  if (!isObject(facts)) fail('routing facts must be an object');
+  if (!Object.hasOwn(facts, 'roles') || !isObject(facts.roles)) fail('routing facts require roles');
+  const roles = facts.roles as Record<string, unknown>;
+  for (const role of ROLES) {
+    if (!Object.hasOwn(roles, role)) fail(`routing facts missing role "${role}"`);
+    const entry = roles[role];
+    if (!isObject(entry)) fail(`routing facts role "${role}" must be an object`);
+    if (typeof entry.harness !== 'string' || typeof entry.model !== 'string' || typeof entry.tier !== 'string') {
+      fail(`routing facts role "${role}" requires harness, model, and tier`);
+    }
+  }
+  return facts as unknown as RoutingFacts;
+}
+
 export function formatRoutingFacts(facts: RoutingFacts): string {
+  const valid = assertRoutingFacts(facts);
   return [
     '## Routing for this run',
     '',
     ...ROLES.map((role) => {
-      const entry = facts.roles[role];
+      const entry = valid.roles[role];
       return `- ${role}: harness=${entry.harness} model=${entry.model} tier=${entry.tier}`;
     }),
     '',
@@ -223,6 +330,7 @@ export function formatRoutingFacts(facts: RoutingFacts): string {
 }
 
 export function renderRolePrompt(promptText: string, facts: RoutingFacts): string {
+  if (typeof promptText !== 'string') throw new TypeError('promptText must be a string');
   return `${promptText.trimEnd()}\n\n${formatRoutingFacts(facts)}\n`;
 }
 
@@ -237,20 +345,27 @@ const ROUTE_ENV = Object.freeze({
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 
 export function escalationAttemptBudget(env: NodeJS.ProcessEnv = process.env): number {
-  const budget = env.RT_DECIDE_MAX === undefined ? 2 : Number(env.RT_DECIDE_MAX);
+  const raw = readOwnEnv(env, 'RT_DECIDE_MAX');
+  if (raw === undefined) return 2;
+  if (typeof raw !== 'string') throw new TypeError('RT_DECIDE_MAX must be a positive integer');
+  const budget = Number(raw);
   if (!Number.isSafeInteger(budget) || budget < 1) throw new TypeError('RT_DECIDE_MAX must be a positive integer');
   return budget;
 }
 
 export function createModelRouter(env: NodeJS.ProcessEnv = process.env): (workType: string) => string {
   // The deployment must name its approved model IDs explicitly; there are no built-in defaults.
-  const allowed = (env.RT_ALLOWED_MODELS ?? '').split(',').map((model) => model.trim());
+  const rawAllowed = readOwnEnv(env, 'RT_ALLOWED_MODELS');
+  if (rawAllowed !== undefined && typeof rawAllowed !== 'string') {
+    throw new TypeError('RT_ALLOWED_MODELS must contain valid model identifiers');
+  }
+  const allowed = (typeof rawAllowed === 'string' ? rawAllowed : '').split(',').map((model) => model.trim());
   if (!allowed.length || allowed.some((model) => !MODEL_ID.test(model) || model.toLowerCase().includes(['hai', 'ku'].join('')))) {
     throw new TypeError('RT_ALLOWED_MODELS must contain valid model identifiers');
   }
   const routes = Object.fromEntries(Object.entries(ROUTE_ENV).map(([type, keys]) => {
-    const key = keys.find((name) => env[name] !== undefined);
-    const raw = key && env[key];
+    const key = keys.find((name) => readOwnEnv(env, name) !== undefined);
+    const raw = key ? readOwnEnv(env, key) : undefined;
     const model = typeof raw === 'string' ? raw.trim() : '';
     if (!model || !allowed.includes(model)) {
       throw new TypeError(`A valid model must be configured for ${type} via ${keys.join(' or ')}`);
@@ -258,7 +373,9 @@ export function createModelRouter(env: NodeJS.ProcessEnv = process.env): (workTy
     return [type, model];
   }));
   return (workType: string): string => {
-    if (!Object.hasOwn(routes, workType)) throw new TypeError(`Unknown work type: ${workType}`);
+    if (typeof workType !== 'string' || !Object.hasOwn(routes, workType)) {
+      throw new TypeError(`Unknown work type: ${safeString(workType)}`);
+    }
     return routes[workType];
   };
 }
