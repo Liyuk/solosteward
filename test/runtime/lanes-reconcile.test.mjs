@@ -667,7 +667,7 @@ test('reconcile() guards malformed checks, config, maxFixRounds, and failure pay
     });
     await reconcile(rt, lane);
     assert.equal(calls.recordCheckFailure.length, 1);
-    assert.equal(calls.recordCheckFailure[0].rawExcerpt, 'required CI failed');
+    assert.equal(calls.recordCheckFailure[0].rawExcerpt, 'Check test (failed)');
     assert.equal(lane.stage, 'fix');
   }
 
