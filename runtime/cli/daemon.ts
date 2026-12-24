@@ -188,8 +188,19 @@ function resolveReleasesRootOption(
   return resolve(cwd, trimmed);
 }
 
+function rejectBlankWorkspace(
+  command: string,
+  workspaceFlag: string | undefined,
+  stderr: CliContext['stderr'],
+): boolean {
+  if (typeof workspaceFlag !== 'string' || workspaceFlag.trim()) return false;
+  stderr.write(`solosteward ${command}: --workspace is required\n`);
+  return true;
+}
+
 export async function handleLaunchdPlist(ctx: CliContext): Promise<number> {
   const { parsed, workspaceFlag, cwd, home, env, stdout, stderr } = ctx;
+  if (rejectBlankWorkspace('launchd-plist', workspaceFlag, stderr)) return 2;
   if (parsed.values.global) {
     const logDir = parsed.values['log-dir']?.trim();
     if (!logDir) {
@@ -222,7 +233,8 @@ export async function handleLaunchdPlist(ctx: CliContext): Promise<number> {
 }
 
 export async function handleSystemdUnit(ctx: CliContext): Promise<number> {
-  const { parsed, cwd, home, env, stdout, stderr } = ctx;
+  const { parsed, workspaceFlag, cwd, home, env, stdout, stderr } = ctx;
+  if (rejectBlankWorkspace('systemd-unit', workspaceFlag, stderr)) return 2;
   if (!parsed.values.global) {
     stderr.write('solosteward systemd-unit: --global is required\n');
     return 2;
