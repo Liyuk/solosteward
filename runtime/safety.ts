@@ -208,9 +208,9 @@ export function checkBudgetLimits(input: {
   config: Partial<Pick<ProjectConfig, keyof BudgetLimits>>;
   nowMs: number;
 }): BudgetCheckResult {
-  const record = isRecord(input) ? input : {};
+  const record: Record<string, unknown> = isRecord(input) ? input : {};
   const limits = resolveBudgetLimits(record.config as Partial<Pick<ProjectConfig, keyof BudgetLimits>>);
-  const lane = isRecord(record.lane) ? record.lane : {};
+  const lane: Record<string, unknown> = isRecord(record.lane) ? record.lane : {};
   const tokens = Array.isArray(lane.tokens) ? lane.tokens : [];
   const laneInvocations = tokens.length;
   if (laneInvocations >= limits.maxLaneInvocations) {
@@ -310,8 +310,8 @@ function normalizeHead(head: unknown): string | null {
 }
 
 export function detectWorktreeMutation(before: WorktreeSnapshot, after: WorktreeSnapshot): WorktreeMutation {
-  const beforeSnap = isRecord(before) ? before : {};
-  const afterSnap = isRecord(after) ? after : {};
+  const beforeSnap: Record<string, unknown> = isRecord(before) ? before : {};
+  const afterSnap: Record<string, unknown> = isRecord(after) ? after : {};
   const beforeHead = normalizeHead(beforeSnap.head);
   const afterHead = normalizeHead(afterSnap.head);
   const headChanged = beforeHead !== afterHead;
