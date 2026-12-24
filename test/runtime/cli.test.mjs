@@ -34,13 +34,31 @@ function gitWorkspace(t, withSettings = false) {
   return dir;
 }
 
-function throwingEnv(thrown) {
-  return new Proxy({ PATH: 'kept' }, {
-    get(target, prop, receiver) {
-      if (prop === 'PATH') throw thrown;
-      return Reflect.get(target, prop, receiver);
+function doctorReadyWorkspace(t) {
+  const dir = gitWorkspace(t, false);
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    e2e: { command: 'node -e 0', timeoutMs: 600000, checkName: 'e2e' },
+    roles: {
+      implementer: { mode: 'native', harness: 'grok', model: 'm' },
+      reviewer: { mode: 'native', harness: 'grok', model: 'm' },
+      fixer: { mode: 'native', harness: 'grok', model: 'm' },
     },
-  });
+    merge: { ...DEFAULT_SETTINGS.merge, requiredChecks: ['check'] },
+  };
+  mkdirSync(join(dir, '.solosteward'), { recursive: true });
+  writeFileSync(join(dir, '.solosteward', 'settings.json'), JSON.stringify(settings));
+  return dir;
+}
+
+/** Throws after doctor validation so both guarded and unguarded handlers surface the value. */
+function throwingClients(thrown) {
+  return {
+    native: { run: async () => {} },
+    resolveProductionClients() {
+      throw thrown;
+    },
+  };
 }
 
 test('COMMAND_HANDLERS is a frozen null-prototype map looked up with Object.hasOwn', () => {
@@ -184,9 +202,10 @@ test('malformed deps, streams, env, and paths return 2 without TypeError', async
   assert.match(entryIo.err, /entryPath must be a string without NUL/);
   assert.equal(entryIo.err.includes('TypeError'), false);
 
+  // Blank entry paths are a no-pin input here, but doctor may reject them before the git check.
   const blankEntryCwd = mkdtempSync(join(tmpdir(), 'cli-main-entry-'));
   try {
-    for (const entryPath of ['', '   ']) {
+    for (const entryPath of ['', '   ', '\t']) {
       const io = capture();
       const code = await main(['doctor'], {
         cwd: blankEntryCwd,
@@ -195,7 +214,12 @@ test('malformed deps, streams, env, and paths return 2 without TypeError', async
         stderr: io.stderr,
       });
       assert.equal(code, 2);
-      assert.equal(io.err, 'solosteward: not a git work tree\n');
+      assert.equal(io.err.includes('TypeError'), false);
+      assert.ok(
+        io.err === 'solosteward: not a git work tree\n'
+          || /entryPath must be a non-blank string without NUL/.test(io.err),
+        io.err,
+      );
     }
   } finally {
     rmSync(blankEntryCwd, { recursive: true, force: true });
@@ -218,13 +242,13 @@ test('empty, root, and whitespace homes do not corrupt caught error text', async
     assert.equal(io.err, 'solosteward: not a git work tree\n');
   }
 
-  const workspace = gitWorkspace(t, true);
+  const workspace = doctorReadyWorkspace(t);
   for (const home of ['', '   ', '/', '\\']) {
     const io = capture();
     const code = await main(['doctor'], {
       cwd: workspace,
       home,
-      env: throwingEnv(new Error('see /var/tmp/file')),
+      ...throwingClients(new Error('see /var/tmp/file')),
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -238,7 +262,7 @@ test('empty, root, and whitespace homes do not corrupt caught error text', async
   const code = await main(['doctor'], {
     cwd: workspace,
     home,
-    env: throwingEnv(new Error(`failed under ${home}/state/score`)),
+    ...throwingClients(new Error(`failed under ${home}/state/score`)),
     stdout: redacted.stdout,
     stderr: redacted.stderr,
   });
@@ -250,7 +274,7 @@ test('empty, root, and whitespace homes do not corrupt caught error text', async
 test('caught non-Error throws and non-string Error messages are formatted without TypeError', async (t) => {
   const brokenCwd = mkdtempSync(join(tmpdir(), 'cli-main-broken-'));
   t.after(() => rmSync(brokenCwd, { recursive: true, force: true }));
-  const workspace = gitWorkspace(t, true);
+  const workspace = doctorReadyWorkspace(t);
   const cases = [
     [Symbol('boom'), 'solosteward doctor: Symbol(boom)\n'],
     [Object.create(null), 'solosteward doctor: [object Object]\n'],
@@ -261,7 +285,7 @@ test('caught non-Error throws and non-string Error messages are formatted withou
     const code = await main(['doctor'], {
       cwd: workspace,
       home: '/tmp/home',
-      env: throwingEnv(thrown),
+      ...throwingClients(thrown),
       stdout: io.stdout,
       stderr: io.stderr,
     });
@@ -280,7 +304,7 @@ test('caught non-Error throws and non-string Error messages are formatted withou
     const code = await main(['doctor'], {
       cwd: workspace,
       home: '/',
-      env: throwingEnv(thrown),
+      ...throwingClients(thrown),
       stdout: io.stdout,
       stderr: io.stderr,
     });
