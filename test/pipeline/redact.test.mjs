@@ -351,6 +351,46 @@ test('redactSecrets does not match auth scheme or key/value patterns across newl
   assert.equal(redactSecrets(apiKeySameLine), '[redacted]\nkeep_me');
 });
 
+test('redaction and signature helpers guard non-string inputs and malformed sensitivePaths', () => {
+  const unknown = failureSignature('');
+  assert.match(unknown, /^[0-9a-f]{8}: unknown failure$/);
+  assert.equal(failureSignatureLine(unknown), 'unknown failure');
+
+  for (const bad of [null, undefined, 0, 1, false, true, {}, [], /** @type {any} */ (Symbol('x'))]) {
+    assert.equal(redactSecrets(bad), '');
+    assert.equal(clipRedacted(bad), '');
+    assert.equal(clipRedacted(bad, 20), '');
+    assert.equal(oneLine(bad), '');
+    assert.equal(oneLine(bad, 20), '');
+    assert.equal(diffHasSecret(bad), false);
+    assert.equal(redactDiff(bad, ['secrets']), '');
+    assert.equal(failureSignature(bad), unknown);
+    assert.equal(failureSignatureLine(bad), '');
+  }
+
+  const diff = [
+    'diff --git a/src/app.ts b/src/app.ts',
+    '@@ -1 +1 @@',
+    '+export const ok = true;',
+  ].join('\n');
+  assert.equal(redactDiff(diff, null), diff);
+  assert.equal(redactDiff(diff, undefined), diff);
+  assert.equal(redactDiff(diff, 'secrets'), diff);
+  assert.equal(redactDiff(diff, { length: 1, 0: 'secrets' }), diff);
+  assert.equal(redactDiff(diff, [null, undefined, 1, false, {}, 'secrets']), diff);
+
+  const sensitive = [
+    'diff --git a/secrets/prod.env b/secrets/prod.env',
+    '@@ -1 +1 @@',
+    '+SECRET_PROD_VALUE',
+    diff,
+  ].join('\n');
+  const mixed = redactDiff(sensitive, [null, 'secrets', 1, undefined]);
+  assert.match(mixed, /^diff --git a\/secrets\/prod\.env b\/secrets\/prod\.env\n\[redacted sensitive path\]\n/);
+  assert.doesNotMatch(mixed, /SECRET_PROD_VALUE/);
+  assert.match(mixed, /\+export const ok = true;/);
+});
+
 test('diffHasSecret does not match auth scheme or key/value patterns across newlines', () => {
   const diff = [
     'diff --git a/doc.md b/doc.md',
