@@ -4,9 +4,9 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { configRoot, deriveProjectId, ensureProjectRoots, resolveProjectPaths, stateBase } from '../runtime/project-paths.ts';
+import { configRoot, deriveProjectId, ensureProjectRoots, readProjectId, resolveProjectPaths, stateBase } from '../runtime/project-paths.ts';
 
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -138,6 +138,113 @@ test('ensureProjectRoots creates external roots and writes nothing else into the
   assert.deepEqual(meta, { version: 1, projectId: paths.projectId, inRepo: false });
   assert.ok(written.includes(join(paths.projectConfigDir, 'project.json')));
   assert.equal(existsSync(join(dir, '.roundtable')), false);
+});
+
+test('configRoot and stateBase tolerate malformed env and home', () => {
+  const home = resolve('/h');
+  const fallbackConfig = resolve(homedir(), '.config', 'rtd');
+  const fallbackState = resolve(homedir(), '.local', 'state', 'solosteward');
+  for (const env of [null, [], 1, 'env', () => {}]) {
+    assert.equal(configRoot(env, home), resolve(home, '.config', 'rtd'));
+    assert.equal(stateBase(env, home), resolve(home, '.local', 'state', 'solosteward'));
+  }
+  assert.equal(configRoot({ RTW_CONFIG_DIR: 1, XDG_CONFIG_HOME: '/x' }, home), resolve('/x/rtd'));
+  assert.equal(configRoot({ RTW_CONFIG_DIR: ' \t ', XDG_CONFIG_HOME: '/x' }, home), resolve('/x/rtd'));
+  assert.equal(configRoot({ RTW_CONFIG_DIR: '/r\0', XDG_CONFIG_HOME: '/x' }, home), resolve('/x/rtd'));
+  assert.equal(configRoot({ RTW_CONFIG_DIR: '/r\0', XDG_CONFIG_HOME: ' \0 ' }, home), resolve(home, '.config', 'rtd'));
+  assert.equal(stateBase({ RTW_STATE_DIR: null, XDG_STATE_HOME: '/x' }, home), resolve('/x/solosteward'));
+  assert.equal(stateBase({ RTW_STATE_DIR: '  ', XDG_STATE_HOME: '/s\0' }, home), resolve(home, '.local', 'state', 'solosteward'));
+  assert.equal(stateBase({ XDG_STATE_HOME: '   /x  ' }, home), resolve('/x/solosteward'));
+  for (const badHome of [null, undefined, 1, '', '   ', 'ho\0me', '\0']) {
+    assert.equal(configRoot({}, badHome), fallbackConfig);
+    assert.equal(stateBase({}, badHome), fallbackState);
+  }
+});
+
+test('deriveProjectId rejects malformed input and commonDir', () => {
+  for (const bad of [null, undefined, [], 1, 'x', new Date(), () => {}]) {
+    assert.throws(() => deriveProjectId(bad), TypeError);
+  }
+  for (const commonDir of [undefined, null, 1, '', '   ', '\0', 'a\0b', ' \t\n ']) {
+    assert.throws(() => deriveProjectId({ commonDir }), TypeError);
+  }
+  const bag = Object.create(null);
+  bag.commonDir = '/x/My Repo/.git';
+  assert.equal(deriveProjectId(bag), deriveProjectId({ commonDir: '/x/My Repo/.git' }));
+});
+
+test('resolveProjectPaths rejects malformed options and NUL paths, and tolerates malformed env', async (t) => {
+  const { base, home, env } = await setup(t);
+  const dir = await repo(base, 'guard');
+  for (const bad of [null, undefined, [], 1, 'no', new Date()]) {
+    await assert.rejects(() => resolveProjectPaths(bad), TypeError);
+  }
+  let called = false;
+  await assert.rejects(
+    () => resolveProjectPaths({ workspace: `${dir}\0`, env, home, git: () => { called = true; return dir; } }),
+    (err) => err?.code === 'NOT_A_REPO',
+  );
+  assert.equal(called, false);
+  await assert.rejects(
+    () => resolveProjectPaths({ workspace: dir, env, home, git: () => '/ok\0' }),
+    (err) => err?.code === 'NOT_A_REPO',
+  );
+  await assert.rejects(
+    () => resolveProjectPaths({
+      workspace: dir,
+      env,
+      home,
+      git: (args) => (args.includes('--show-toplevel') ? dir : `${dir}/.git\0`),
+    }),
+    (err) => err?.code === 'NOT_A_REPO',
+  );
+
+  const safe = await resolveProjectPaths({ workspace: dir, env: null, home });
+  assert.equal(safe.stateBase, resolve(home, '.local', 'state', 'solosteward'));
+  assert.equal(safe.configRoot, resolve(home, '.config', 'rtd'));
+
+  await mkdir(join(dir, '.roundtable', 'state'), { recursive: true });
+  await writeFile(join(dir, '.roundtable', 'project.json'), JSON.stringify({ projectId: 'pin-ok' }));
+  for (const badEnv of [null, [], 1, 'env', { RTW_STATE_DIR: 'bad\0' }, { RTW_STATE_DIR: 7 }, { RTW_STATE_DIR: '   ' }]) {
+    const paths = await resolveProjectPaths({ workspace: dir, env: badEnv, home });
+    assert.equal(paths.projectId, 'pin-ok');
+    assert.equal(paths.layout, 'legacy-in-repo');
+    assert.equal(paths.anchorRoot, join(resolve(home, '.local', 'state', 'solosteward'), 'projects', 'pin-ok'));
+  }
+  const withState = await resolveProjectPaths({
+    workspace: dir,
+    env: { RTW_STATE_DIR: join(base, 'state') },
+    home,
+  });
+  assert.equal(withState.anchorRoot, resolve(join(base, 'state')));
+});
+
+test('ensureProjectRoots rejects malformed paths and options but tolerates nullish options', async (t) => {
+  const { base, home, env } = await setup(t);
+  const dir = await repo(base, 'roots');
+  const paths = await resolveProjectPaths({ workspace: dir, env, home });
+  for (const bad of [null, undefined, [], 1, 'paths', new Date()]) {
+    await assert.rejects(() => ensureProjectRoots(bad), TypeError);
+  }
+  for (const bad of [[], 1, 'opts', new Date(), false]) {
+    await assert.rejects(() => ensureProjectRoots(paths, bad), TypeError);
+  }
+  const { written } = await ensureProjectRoots(paths, null);
+  assert.equal(existsSync(join(dir, '.roundtable')), false);
+  assert.ok(written.includes(join(paths.projectConfigDir, 'project.json')));
+  await ensureProjectRoots(paths, undefined);
+});
+
+test('readProjectId rejects blank or NUL repo roots and trims padded paths', async (t) => {
+  const { base } = await setup(t);
+  const dir = await repo(base, 'id');
+  await mkdir(join(dir, '.roundtable'));
+  await writeFile(join(dir, '.roundtable', 'project.json'), JSON.stringify({ projectId: 'from-pad' }));
+  assert.equal(await readProjectId(`  ${dir}  `), 'from-pad');
+  assert.equal(await readProjectId(dir), 'from-pad');
+  for (const bad of [null, undefined, 1, '', '   ', '\0', 'a\0b', ' \0 ', [], {}]) {
+    await assert.rejects(() => readProjectId(bad), TypeError);
+  }
 });
 
 test('ensureProjectRoots with inRepo writes only the pin, and limits only when given', async (t) => {
