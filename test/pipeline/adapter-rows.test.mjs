@@ -87,11 +87,227 @@ function defaultRequest(worktree, overrides = {}) {
   };
 }
 
+const HARNESS_IDS = ['grok', 'codex', 'claude-code', 'pi'];
+
+function validBuildInput(overrides = {}) {
+  return {
+    prompt: 'Issue prompt body',
+    promptFile: '/tmp/prompt.txt',
+    systemPromptFile: '/tmp/system-prompt.txt',
+    cwd: '/tmp/worktree',
+    model: 'test-model',
+    maxTurns: 4,
+    role: 'implementer',
+    safetyPaths: ['docs/design/v2.md'],
+    rolePrompt: 'ROLE',
+    ...overrides,
+  };
+}
+
+function assertBuildError(fn, pattern) {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof Error);
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, pattern);
+    return true;
+  });
+}
+
 test('HARNESS_ROWS defines grok, codex, claude-code, and pi', () => {
-  for (const id of ['grok', 'codex', 'claude-code', 'pi']) {
+  assert.equal(Object.getPrototypeOf(HARNESS_ROWS), null);
+  assert.equal(Object.isFrozen(HARNESS_ROWS), true);
+  assert.equal(HARNESS_ROWS.toString, undefined);
+  assert.equal(HARNESS_ROWS.constructor, undefined);
+  assert.equal(Object.hasOwn(HARNESS_ROWS, 'toString'), false);
+  assert.throws(() => {
+    HARNESS_ROWS.extra = { command: 'nope', buildArgs: () => [] };
+  }, TypeError);
+
+  for (const id of HARNESS_IDS) {
     assert.ok(Object.hasOwn(HARNESS_ROWS, id), `missing harness row: ${id}`);
+    assert.equal(Object.isFrozen(HARNESS_ROWS[id]), true);
     assert.equal(typeof HARNESS_ROWS[id].command, 'string');
     assert.equal(typeof HARNESS_ROWS[id].buildArgs, 'function');
+    assert.throws(() => {
+      HARNESS_ROWS[id].command = 'mutated';
+    }, TypeError);
+    assert.throws(() => {
+      HARNESS_ROWS[id].buildArgs = () => [];
+    }, TypeError);
+  }
+});
+
+test('harness rows preserve valid argv for writer, fixer, and reviewer', () => {
+  const input = validBuildInput();
+  assert.deepEqual(HARNESS_ROWS.grok.buildArgs(input), [
+    '--prompt-file', '/tmp/prompt.txt',
+    '--system-prompt-file', '/tmp/system-prompt.txt',
+    '--cwd', '/tmp/worktree',
+    '--output-format', 'json',
+    '-m', 'test-model',
+    '--max-turns', '4',
+    '--no-memory',
+    '--permission-mode', 'bypassPermissions',
+    '--deny', 'docs/design/v2.md',
+  ]);
+  assert.deepEqual(HARNESS_ROWS.grok.buildArgs(validBuildInput({ role: 'fixer', safetyPaths: [] })), [
+    '--prompt-file', '/tmp/prompt.txt',
+    '--system-prompt-file', '/tmp/system-prompt.txt',
+    '--cwd', '/tmp/worktree',
+    '--output-format', 'json',
+    '-m', 'test-model',
+    '--max-turns', '4',
+    '--no-memory',
+    '--permission-mode', 'bypassPermissions',
+  ]);
+  assert.deepEqual(HARNESS_ROWS.grok.buildArgs(validBuildInput({
+    role: 'reviewer',
+    safetyPaths: null,
+  })), [
+    '--prompt-file', '/tmp/prompt.txt',
+    '--system-prompt-file', '/tmp/system-prompt.txt',
+    '--cwd', '/tmp/worktree',
+    '--output-format', 'json',
+    '-m', 'test-model',
+    '--max-turns', '4',
+    '--no-memory',
+    '--permission-mode', 'auto',
+    '--sandbox', 'enabled',
+  ]);
+
+  assert.deepEqual(HARNESS_ROWS.codex.buildArgs(input), [
+    'exec', '--json', '-m', 'test-model', '-C', '/tmp/worktree', '-s', 'workspace-write',
+    '--', 'ROLE\n\nIssue prompt body',
+  ]);
+  assert.deepEqual(HARNESS_ROWS.codex.buildArgs(validBuildInput({ role: 'reviewer', rolePrompt: '' })), [
+    'exec', '--json', '-m', 'test-model', '-C', '/tmp/worktree', '-s', 'read-only',
+    '--', '\n\nIssue prompt body',
+  ]);
+
+  assert.deepEqual(HARNESS_ROWS['claude-code'].buildArgs(input), [
+    '-p', 'Issue prompt body',
+    '--append-system-prompt', 'ROLE',
+    '--output-format', 'json',
+    '--model', 'test-model',
+    '--max-turns', '4',
+    '--permission-mode', 'bypassPermissions',
+  ]);
+  assert.deepEqual(HARNESS_ROWS['claude-code'].buildArgs(validBuildInput({ role: 'fixer' })), [
+    '-p', 'Issue prompt body',
+    '--append-system-prompt', 'ROLE',
+    '--output-format', 'json',
+    '--model', 'test-model',
+    '--max-turns', '4',
+    '--permission-mode', 'bypassPermissions',
+  ]);
+  assert.deepEqual(HARNESS_ROWS['claude-code'].buildArgs(validBuildInput({ role: 'reviewer' })), [
+    '-p', 'Issue prompt body',
+    '--append-system-prompt', 'ROLE',
+    '--output-format', 'json',
+    '--model', 'test-model',
+    '--max-turns', '4',
+    '--permission-mode', 'plan',
+  ]);
+
+  assert.deepEqual(HARNESS_ROWS.pi.buildArgs(input), [
+    '--no-session', '--model', 'test-model', '-p', 'ROLE\n\nIssue prompt body',
+  ]);
+});
+
+test('buildArgs rejects non-object inputs without TypeError', () => {
+  for (const id of HARNESS_IDS) {
+    for (const input of [null, undefined, 'bad', 1, true, Symbol('role'), ['implementer']]) {
+      assertBuildError(() => HARNESS_ROWS[id].buildArgs(input), /buildArgs requires an object input/);
+    }
+  }
+});
+
+test('permission-bearing rows reject invalid roles instead of escalating', () => {
+  const inherited = Object.create({ role: 'implementer' });
+  Object.assign(inherited, validBuildInput());
+  delete inherited.role;
+
+  for (const id of ['grok', 'codex', 'claude-code']) {
+    for (const role of ['', '   ', 'admin', 'Implementer', 'reviewer ', null, undefined, 1, Symbol('reviewer'), true]) {
+      assertBuildError(
+        () => HARNESS_ROWS[id].buildArgs(validBuildInput({ role })),
+        /buildArgs requires role to be implementer, reviewer, or fixer/,
+      );
+    }
+    assertBuildError(
+      () => HARNESS_ROWS[id].buildArgs(inherited),
+      /buildArgs requires role to be implementer, reviewer, or fixer/,
+    );
+  }
+});
+
+test('buildArgs rejects malformed model, paths, prompts, maxTurns, and safetyPaths', () => {
+  const badModels = ['', '   ', 'gpt\0', 'gpt\r', 'gpt\n', null, undefined, 1, Symbol('model'), Object.create(null)];
+  for (const id of HARNESS_IDS) {
+    for (const model of badModels) {
+      assertBuildError(
+        () => HARNESS_ROWS[id].buildArgs(validBuildInput({ model })),
+        /buildArgs requires a non-empty model without NUL or line breaks/,
+      );
+    }
+  }
+
+  for (const id of ['grok', 'codex']) {
+    for (const cwd of ['', '  ', '/tmp\0', null, undefined, 1, Symbol('cwd')]) {
+      assertBuildError(
+        () => HARNESS_ROWS[id].buildArgs(validBuildInput({ cwd })),
+        /buildArgs requires a non-empty cwd without NUL bytes/,
+      );
+    }
+  }
+
+  for (const field of ['promptFile', 'systemPromptFile']) {
+    for (const value of ['', ' \t ', '/tmp/prompt\0.txt', null, undefined, 2, Symbol(field)]) {
+      assertBuildError(
+        () => HARNESS_ROWS.grok.buildArgs(validBuildInput({ [field]: value })),
+        new RegExp(`buildArgs requires a non-empty ${field} without NUL bytes`),
+      );
+    }
+  }
+
+  for (const id of ['codex', 'claude-code', 'pi']) {
+    for (const prompt of ['', '  ', 'bad\0prompt', null, undefined, Symbol('prompt'), Object.create(null)]) {
+      assertBuildError(
+        () => HARNESS_ROWS[id].buildArgs(validBuildInput({ prompt })),
+        /buildArgs requires a non-empty prompt without NUL bytes/,
+      );
+    }
+    for (const rolePrompt of [null, undefined, 1, Symbol('role'), Object.create(null), 'role\0']) {
+      assertBuildError(
+        () => HARNESS_ROWS[id].buildArgs(validBuildInput({ rolePrompt })),
+        /buildArgs requires rolePrompt to be a string without NUL bytes/,
+      );
+    }
+    const kept = HARNESS_ROWS[id].buildArgs(validBuildInput({ prompt: '  keep  ', rolePrompt: 'line\nrole' }));
+    assert.ok(kept.some((arg) => arg.includes('  keep  ')));
+    assert.ok(kept.some((arg) => arg.includes('line\nrole')));
+  }
+
+  for (const id of ['grok', 'claude-code']) {
+    for (const maxTurns of [0, -1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, '4', null, undefined, Symbol('turns'), true]) {
+      assertBuildError(
+        () => HARNESS_ROWS[id].buildArgs(validBuildInput({ maxTurns })),
+        /buildArgs requires a positive safe integer maxTurns/,
+      );
+    }
+  }
+  assert.equal(HARNESS_ROWS.grok.buildArgs(validBuildInput({ maxTurns: 1 })).includes('1'), true);
+  assert.equal(HARNESS_ROWS['claude-code'].buildArgs(validBuildInput({ maxTurns: Number.MAX_SAFE_INTEGER })).includes(String(Number.MAX_SAFE_INTEGER)), true);
+
+  for (const safetyPaths of [null, undefined, 'docs/design/v2.md', { 0: 'docs/design/v2.md' }, 1, Symbol('paths'), [''], ['   '], ['docs\0'], [1], ['docs/design/v2.md', null]]) {
+    assertBuildError(
+      () => HARNESS_ROWS.grok.buildArgs(validBuildInput({ role: 'implementer', safetyPaths })),
+      /buildArgs requires safetyPaths to be an array of non-empty strings without NUL bytes/,
+    );
+    assertBuildError(
+      () => HARNESS_ROWS.grok.buildArgs(validBuildInput({ role: 'fixer', safetyPaths })),
+      /buildArgs requires safetyPaths to be an array of non-empty strings without NUL bytes/,
+    );
   }
 });
 
