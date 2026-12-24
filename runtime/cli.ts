@@ -118,7 +118,9 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
   try {
     return await COMMAND_HANDLERS[cmd](ctx);
   } catch (err) {
-    const message = String(err instanceof Error ? err.message : err).replaceAll(home, '~');
+    const raw = String(err instanceof Error ? err.message : err);
+    // '' would insert '~' between every character; '/' would replace every slash.
+    const message = home === '' || home === '/' ? raw : raw.replaceAll(home, '~');
     if (message.includes('not a git work tree')) {
       stderr.write('solosteward: not a git work tree\n');
       return 2;
