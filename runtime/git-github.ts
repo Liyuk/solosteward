@@ -21,6 +21,45 @@ export function assertLanePush(branch: string, base: string): void {
   if (!/^(?:ss|rt)\/\d+$/.test(branch)) throw new Error('refusing to force-push a branch that is not ss/<issue> or rt/<issue>');
 }
 
+const FORTY_HEX = /^[0-9a-f]{40}$/i;
+/** Ends option parsing. A bare `--` is git's pathspec separator and is not a revision. */
+const END_OF_OPTIONS = '--end-of-options';
+const UNSAFE_REF_CHARS = /[\s\u0000-\u001f\u007f-\u009f]/;
+
+function assertFortyHex(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !FORTY_HEX.test(value)) {
+    throw new TypeError(`${label} must be a 40-hex SHA`);
+  }
+  return value;
+}
+
+function restoreRevision(head: string | null | undefined): string {
+  if (head == null) return 'HEAD';
+  if (typeof head !== 'string') throw new TypeError('head must be a 40-hex SHA');
+  if (head.trim() === '') return 'HEAD';
+  return assertFortyHex(head, 'head');
+}
+
+function assertBaseRef(baseRef: unknown): string {
+  if (
+    typeof baseRef !== 'string'
+    || baseRef.trim() === ''
+    || baseRef.startsWith('-')
+    || UNSAFE_REF_CHARS.test(baseRef)
+  ) {
+    throw new TypeError('baseRef must be a non-blank revision without a leading dash or whitespace/control characters');
+  }
+  return baseRef;
+}
+
+function parseRevListCount(stdout: string): number {
+  const count = stdout.trim();
+  if (!/^\d+$/.test(count)) {
+    throw new Error(`rev-list count is not a non-negative integer: ${JSON.stringify(count)}`);
+  }
+  return Number(count);
+}
+
 async function git(args: string[], opts: GitGitHubOptions, cwd?: string): Promise<string> {
   const { stdout } = await execFile('git', args, {
     cwd: cwd ?? opts.workspace,
@@ -139,14 +178,17 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async pushBranch(branch: string, worktree: string) {
-      if (typeof branch !== 'string' || !branch.trim()) {
+      if (typeof branch !== 'string') {
         throw new Error('refusing to push an empty branch name');
       }
-      const base = await defaultBranch(opts);
-      if (branch === base || branch.trim() === base) {
-        throw new Error('refusing to push the default branch');
+      const name = branch.trim();
+      if (!name) throw new Error('refusing to push an empty branch name');
+      if (name.startsWith('-') || UNSAFE_REF_CHARS.test(name)) {
+        throw new Error('refusing to push a branch name with a leading dash or whitespace/control characters');
       }
-      await execFile('git', ['-C', worktree, 'push', 'origin', `HEAD:refs/heads/${branch}`], {
+      const base = await defaultBranch(opts);
+      if (name === base) throw new Error('refusing to push the default branch');
+      await execFile('git', ['-C', worktree, 'push', 'origin', `HEAD:refs/heads/${name}`], {
         cwd: opts.workspace,
         env: opts.env ?? process.env,
         maxBuffer: BUF,
@@ -154,7 +196,8 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async checkoutHead(worktree: string, head: string) {
-      await git(['-C', worktree, 'checkout', '--detach', head], opts);
+      const sha = assertFortyHex(head, 'head');
+      await git(['-C', worktree, 'checkout', '--detach', END_OF_OPTIONS, sha], opts);
     },
 
     async resetToDefaultHead(issue: number, branch: string) {
@@ -222,12 +265,14 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async ahead(worktree: string, baseRef: string) {
-      const out = await git(['-C', worktree, 'rev-list', '--count', `${baseRef}..HEAD`], opts);
-      return Number(out.trim()) > 0;
+      const ref = assertBaseRef(baseRef);
+      const out = await git(['-C', worktree, 'rev-list', '--count', END_OF_OPTIONS, `${ref}..HEAD`], opts);
+      return parseRevListCount(out) > 0;
     },
 
     async changedFiles(worktree: string, baseRef: string) {
-      const out = await git(['-C', worktree, 'diff', '--name-only', `${baseRef}...HEAD`], opts);
+      const ref = assertBaseRef(baseRef);
+      const out = await git(['-C', worktree, 'diff', '--name-only', END_OF_OPTIONS, `${ref}...HEAD`], opts);
       return out.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     },
 
@@ -244,7 +289,8 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async diffRange(worktree: string, baseRef: string) {
-      return git(['-C', worktree, 'diff', `${baseRef}...HEAD`], opts);
+      const ref = assertBaseRef(baseRef);
+      return git(['-C', worktree, 'diff', END_OF_OPTIONS, `${ref}...HEAD`], opts);
     },
 
     async status(worktree: string): Promise<{ dirty: string[]; stat: string }> {
@@ -260,7 +306,8 @@ export async function createGitClient(opts: GitGitHubOptions) {
     },
 
     async restoreClean(worktree: string, head?: string | null): Promise<void> {
-      await git(['-C', worktree, 'reset', '--hard', head || 'HEAD'], opts);
+      const rev = restoreRevision(head);
+      await git(['-C', worktree, 'reset', '--hard', END_OF_OPTIONS, rev], opts);
       await git(['-C', worktree, 'clean', '-fd'], opts);
     },
 
