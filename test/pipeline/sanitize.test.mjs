@@ -1,14 +1,34 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
   bodyHasField,
   buildPrompt,
+  claimIdForIssue,
+  defaultBranchPhase,
+  failureSignature,
+  implementerFailsSinceReset,
+  implementerGeneration,
   intakeSnapshot,
+  isAdmittedChild,
+  issueHasLabel,
+  issueLabels,
   mergeTier,
+  normalizeFailureMessage,
+  noteOwnerImplementerReset,
   parseRequirementNumber,
+  parseTestField,
   pathMatches,
+  poll,
+  pollMergeRequiredCheckNames,
+  releaseClaimsForIssue,
+  roleUsageTokens,
   stripHtmlComments,
+  usageCapSpent,
+  usageTokensSpent,
 } from "../../runtime/intake.ts";
 
 const settings = {
@@ -149,4 +169,268 @@ test("parseRequirementNumber requires a positive safe integer", () => {
   assert.equal(parseRequirementNumber("Requirement: #99999999999999999999999"), null);
   assert.equal(parseRequirementNumber("Requirement: #-1"), null);
   assert.equal(parseRequirementNumber("No requirement here"), null);
+});
+
+const nonStrings = [null, undefined, 0, 1, false, true, Symbol("bad"), Object.create(null), [], {}];
+
+test("pollMergeRequiredCheckNames keeps only non-empty string check names", () => {
+  assert.deepEqual(pollMergeRequiredCheckNames(null), []);
+  assert.deepEqual(pollMergeRequiredCheckNames(undefined), []);
+  assert.deepEqual(pollMergeRequiredCheckNames(Symbol("settings")), []);
+  assert.deepEqual(pollMergeRequiredCheckNames(Object.create(null)), []);
+  assert.deepEqual(pollMergeRequiredCheckNames({ merge: null, e2e: null }), []);
+  assert.deepEqual(pollMergeRequiredCheckNames({ merge: { requiredChecks: "ci" }, e2e: { checkName: 1 } }), []);
+  assert.deepEqual(
+    pollMergeRequiredCheckNames({
+      merge: { requiredChecks: ["ci", "", "   ", null, 1, Symbol("c"), Object.create(null), "ci"] },
+      e2e: { checkName: "e2e" },
+    }),
+    ["ci", "ci", "e2e"],
+  );
+  assert.deepEqual(
+    pollMergeRequiredCheckNames({ merge: { requiredChecks: ["e2e"] }, e2e: { checkName: "   " } }),
+    ["e2e"],
+  );
+
+  const settingsObj = Object.create(null);
+  const merge = Object.create(null);
+  const e2e = Object.create(null);
+  merge.requiredChecks = ["ci"];
+  e2e.checkName = "e2e";
+  settingsObj.merge = merge;
+  settingsObj.e2e = e2e;
+  assert.deepEqual(pollMergeRequiredCheckNames(settingsObj), ["ci", "e2e"]);
+});
+
+test("defaultBranchPhase skips malformed check entries and fails closed on non-array inputs", () => {
+  const green = Object.create(null);
+  green.name = "ci";
+  green.status = "completed";
+  green.conclusion = "success";
+  assert.equal(defaultBranchPhase([green, null, Symbol("c"), { name: Symbol("n"), status: "completed", conclusion: "failure" }], ["ci"]), "green");
+  assert.equal(defaultBranchPhase([
+    green,
+    { name: "lint", status: "completed", conclusion: "timed_out" },
+  ], ["ci"]), "red");
+  assert.equal(defaultBranchPhase([green], [null]), "pending");
+  assert.equal(defaultBranchPhase([green], ["ci", Symbol("req")]), "pending");
+  assert.equal(defaultBranchPhase([], []), "green");
+  for (const bad of [null, undefined, Symbol("c"), "checks", { length: 1 }, 1, Object.create(null)]) {
+    assert.equal(defaultBranchPhase(bad, ["ci"]), "pending");
+    assert.equal(defaultBranchPhase([green], bad), "pending");
+  }
+});
+
+test("issue, comment, and field helpers do not throw on malformed inputs", () => {
+  assert.deepEqual(issueLabels(null), []);
+  assert.deepEqual(issueLabels(Symbol("issue")), []);
+  assert.deepEqual(issueLabels(Object.create(null)), []);
+  assert.deepEqual(issueLabels({ labels: "ss:go" }), []);
+  assert.deepEqual(issueLabels({ labels: [Symbol("l"), Object.create(null), "ss:go", 1] }), ["ss:go"]);
+  assert.equal(issueHasLabel(null, "ss:go"), false);
+  assert.equal(issueHasLabel({ labels: ["ss:go"] }, Symbol("name")), false);
+  assert.equal(issueHasLabel({ labels: ["ss:go"] }, Object.create(null)), false);
+  assert.equal(issueHasLabel({ labels: [Symbol("l"), Object.create(null), "ss:go"] }, "ss:go"), true);
+
+  for (const bad of nonStrings) {
+    assert.equal(stripHtmlComments(bad), "");
+    assert.equal(parseRequirementNumber(bad), null);
+    assert.equal(parseTestField(bad), null);
+    assert.equal(bodyHasField(bad, "Requirement:"), false);
+    assert.equal(bodyHasField("Requirement: #1", bad), false);
+    assert.equal(buildPrompt(bad), "");
+  }
+  assert.equal(parseTestField("<!-- hide -->\nTest: test/a.mjs"), "test/a.mjs");
+
+  const parent = { number: 30, body: "Requirement root", labels: ["ss:requirement"] };
+  const child = {
+    number: 31,
+    body: "Requirement: #30\nExpected: ok\nTest: test/pipeline/sanitize.test.mjs",
+    labels: ["ss:go"],
+  };
+  assert.equal(isAdmittedChild(child, parent), true);
+  assert.equal(isAdmittedChild(null, parent), false);
+  assert.equal(isAdmittedChild(Symbol("issue"), Symbol("parent")), false);
+  assert.equal(isAdmittedChild(Object.create(null), Object.create(null)), false);
+  assert.equal(isAdmittedChild({ body: Symbol("body"), labels: [Symbol("l"), Object.create(null)] }, null), false);
+
+  const kept = Object.create(null);
+  kept.body = "kept";
+  assert.equal(buildPrompt({
+    body: Symbol("body"),
+    comments: [null, Symbol("c"), Object.create(null), { body: Symbol("x") }, kept, { body: "public" }],
+  }), "kept\n\npublic");
+});
+
+test("inbox helpers and poll tolerate malformed rows, generations, and contexts", async () => {
+  const rows = [
+    null,
+    Symbol("row"),
+    Object.create(null),
+    { kind: "implementer_reset", body: null },
+    { kind: "implementer_reset", body: { issue: 9, generation: 1.5 } },
+    { kind: "implementer_reset", body: { issue: 9, generation: Infinity } },
+    { kind: "implementer_reset", body: { issue: 9, generation: Number.NaN } },
+    { kind: "implementer_reset", body: { issue: 9, generation: 3 } },
+    { kind: "implementer_fail", body: { issue: 9 } },
+    { kind: "claim", id: Symbol("id"), body: { issue: 9 } },
+    { kind: "claim", id: "claim:issue:9", body: { issue: 9 } },
+  ];
+  const inbox = { rows: () => rows };
+  assert.equal(implementerGeneration(inbox, 9), 3);
+  assert.equal(implementerFailsSinceReset(inbox, 9), 1);
+  assert.equal(claimIdForIssue(inbox, 9), "claim:issue:9:3");
+  assert.equal(implementerGeneration(null, 9), 0);
+  assert.equal(implementerGeneration({ rows: () => null }, 9), 0);
+  assert.equal(implementerGeneration({ rows: "nope" }, Symbol("n")), 0);
+  assert.equal(implementerFailsSinceReset(Symbol("inbox"), Object.create(null)), 0);
+  assert.equal(claimIdForIssue(null, Symbol("n")), "claim:issue:invalid");
+  assert.equal(claimIdForIssue({ rows: () => [] }, Object.create(null)), "claim:issue:invalid");
+
+  const applied = new Set();
+  releaseClaimsForIssue({
+    rows: () => rows,
+    applied: (id) => applied.has(id),
+    markApplied: (id) => applied.add(id),
+  }, 9);
+  assert.deepEqual([...applied], ["claim:issue:9"]);
+  releaseClaimsForIssue(null, 9);
+  releaseClaimsForIssue({ rows: () => [] }, Symbol("n"));
+  releaseClaimsForIssue({ rows: () => null, applied() { return false; }, markApplied() {} }, 9);
+
+  const appended = [];
+  noteOwnerImplementerReset({
+    rows: () => [
+      null,
+      { kind: "implementer_blocked", body: { issue: 4 } },
+      { kind: "implementer_reset", body: Symbol("body") },
+    ],
+    append(row) {
+      appended.push(row);
+      return true;
+    },
+  }, 4);
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].id, "implementer_reset:4:1");
+  noteOwnerImplementerReset(null, 4);
+  noteOwnerImplementerReset({ rows: () => [] }, 4);
+  noteOwnerImplementerReset({ rows: () => null, append() { throw new Error("append"); } }, Symbol("n"));
+  noteOwnerImplementerReset({ rows: () => [], append() { throw new Error("append"); } }, Object.create(null));
+
+  assert.deepEqual(await poll(null), { eligibleCount: 0, claimedIssue: null });
+  assert.deepEqual(await poll(undefined), { eligibleCount: 0, claimedIssue: null });
+  assert.deepEqual(await poll(Symbol("ctx")), { eligibleCount: 0, claimedIssue: null });
+  assert.deepEqual(await poll(Object.create(null)), { eligibleCount: 0, claimedIssue: null });
+  const polled = { value: false };
+  assert.deepEqual(await poll({ polled, workspace: "bad\0path", forge: { listOpenIssues: async () => [] } }), {
+    eligibleCount: 0,
+    claimedIssue: null,
+  });
+  assert.equal(polled.value, true);
+
+  const workspace = mkdtempSync(join(tmpdir(), "rt-intake-sanitize-"));
+  try {
+    assert.deepEqual(await poll({
+      workspace,
+      usagePaused: Symbol("pause"),
+      claimIssue: Symbol("claim"),
+      forge: { listOpenIssues: async () => null },
+    }), { eligibleCount: 0, claimedIssue: null });
+
+    const claimIssue = { value: null };
+    const stats = await poll({
+      workspace,
+      claimIssue,
+      forge: {
+        async listOpenIssues() {
+          return [
+            null,
+            Symbol("issue"),
+            Object.create(null),
+            { number: 1.5, body: "x", labels: [] },
+            { number: Number.MAX_SAFE_INTEGER + 2, body: "x", labels: ["ss:go"] },
+            { number: "4", body: "x", labels: ["ss:go"] },
+            { number: 2, body: "root", labels: ["ss:requirement", Symbol("l"), Object.create(null)] },
+            {
+              number: 3,
+              body: "Requirement: #2\nExpected: ok\nTest: test/pipeline/sanitize.test.mjs",
+              labels: ["ss:go", Symbol("l"), Object.create(null)],
+            },
+          ];
+        },
+        async getIssue(number) {
+          return number === 2
+            ? { number: 2, body: "root", labels: ["ss:requirement"] }
+            : null;
+        },
+        async addComment() {},
+      },
+    });
+    assert.equal(stats.claimedIssue, 3);
+    assert.equal(claimIssue.value, 3);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("prompt, snapshot, and path helpers reject NUL and malformed issue or opts", () => {
+  assert.equal(pathMatches("docs/**", "docs/a\0.md"), false);
+  assert.equal(pathMatches("docs/**\0", "docs/a.md"), false);
+  assert.equal(pathMatches(Symbol("pattern"), Object.create(null)), false);
+  assert.equal(mergeTier(["docs/a.md", "docs/\0b.md"], settings), "approve-first");
+  assert.equal(mergeTier(["docs/a.md"], Symbol("settings")), "approve-first");
+  assert.equal(mergeTier(Symbol("paths"), settings), "approve-first");
+  assert.equal(mergeTier(Object.create(null), Object.create(null)), "approve-first");
+
+  assert.deepEqual(intakeSnapshot(null, null), { prompt: "", labels: [], tier: "approve-first" });
+  assert.deepEqual(intakeSnapshot(Symbol("issue"), Symbol("opts")), { prompt: "", labels: [], tier: "approve-first" });
+  const snapshot = intakeSnapshot({
+    body: "Visible",
+    labels: ["rt:go", Symbol("l"), Object.create(null)],
+    comments: [null, { body: "<!-- secret -->\nNote" }, Symbol("c")],
+  }, { changedPaths: ["docs/a.md\0"], settings });
+  assert.equal(snapshot.prompt, "Visible\n\nNote");
+  assert.deepEqual(snapshot.labels, ["rt:go"]);
+  assert.equal(snapshot.tier, "approve-first");
+});
+
+test("failure and usage helpers ignore non-string, non-array, and malformed rows", () => {
+  for (const bad of nonStrings) {
+    assert.equal(normalizeFailureMessage(bad), "");
+    assert.equal(roleUsageTokens(bad), 0);
+    assert.equal(usageTokensSpent(bad), 0);
+    assert.equal(usageCapSpent(bad, 1), false);
+    assert.equal(usageCapSpent({ rows: () => [] }, bad), false);
+  }
+  const emptySig = failureSignature(null);
+  assert.match(emptySig, /^[0-9a-f]{16}$/);
+  assert.equal(emptySig, failureSignature(Symbol("failures")));
+  assert.equal(emptySig, failureSignature([
+    null,
+    Symbol("f"),
+    Object.create(null),
+    { name: Symbol("n"), message: "x" },
+    { name: "ok", message: Symbol("m") },
+    { message: "missing name" },
+  ]));
+  assert.equal(
+    failureSignature([{ name: "t", message: "x in 12ms" }]),
+    failureSignature([{ name: "t", message: "x in 99ms" }]),
+  );
+  assert.equal(roleUsageTokens({ usage: Symbol("u") }), 0);
+  assert.equal(roleUsageTokens({ usage: Object.create(null) }), 0);
+  assert.equal(usageTokensSpent([
+    null,
+    Symbol("row"),
+    Object.create(null),
+    { kind: "implementer_run", body: null },
+    { kind: Symbol("k"), body: {} },
+    { kind: "implementer_run", body: { usage: { parseOk: true, input: 3, output: 4 } } },
+  ]), 7);
+  assert.equal(usageCapSpent({ rows: () => [] }, "10"), false);
+  assert.equal(usageCapSpent({ rows: () => null }, 1), false);
+  assert.equal(usageCapSpent({ rows: "no" }, 1), false);
+  assert.equal(usageCapSpent({
+    rows: () => [{ kind: "implementer_run", body: { usage: { parseOk: true, input: 3, output: 4 } } }],
+  }, 7), true);
 });
