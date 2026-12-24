@@ -21,13 +21,19 @@ export function redactSecrets(text: string): string {
 const DEFAULT_CLIP_MAX = 2000;
 const DEFAULT_ONE_LINE_MAX = 240;
 
-export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
-  if (typeof max !== 'number' || Number.isNaN(max) || max <= 0) return '';
-  const clean = redactSecrets(text).replace(/\r/g, '').trim();
-  if (max === Number.POSITIVE_INFINITY) return clean;
+/** Positive clip bound, +Infinity for the full cleaned string, or null to return ''. */
+function resolveClipMax(max: unknown, fallback: number): number | null {
+  if (typeof max !== 'number' || Number.isNaN(max)) return fallback;
+  if (max === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
+  if (max <= 0) return null;
   const limit = Math.floor(max);
-  if (limit <= 0) return '';
-  if (clean.length <= limit) return clean;
+  if (limit <= 0) return null;
+  return limit;
+}
+
+function clipClean(text: string, limit: number): string {
+  const clean = redactSecrets(text).replace(/\r/g, '').trim();
+  if (limit === Number.POSITIVE_INFINITY || clean.length <= limit) return clean;
   const sliced = clean.slice(-limit);
   const firstCode = sliced.charCodeAt(0);
   if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
@@ -36,8 +42,18 @@ export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
   return sliced;
 }
 
+export function clipRedacted(text: string, max = DEFAULT_CLIP_MAX): string {
+  if (typeof text !== 'string') return '';
+  const limit = resolveClipMax(max, DEFAULT_CLIP_MAX);
+  if (limit === null) return '';
+  return clipClean(text, limit);
+}
+
 export function oneLine(text: string, max = DEFAULT_ONE_LINE_MAX): string {
-  return clipRedacted(text, max).replace(/\s+/g, ' ').trim();
+  if (typeof text !== 'string') return '';
+  const limit = resolveClipMax(max, DEFAULT_ONE_LINE_MAX);
+  if (limit === null) return '';
+  return clipClean(text, limit).replace(/\s+/g, ' ').trim();
 }
 
 export function diffHasSecret(diff: string): boolean {
