@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,7 +17,17 @@ import {
   parseSupervisorDirectives,
 } from '../../runtime/supervisor-control.ts';
 import { createSupervisorSessionRunner } from '../../runtime/supervisor-session.ts';
-import { formatRegistryStatus, loadInboundWebhookConfig, supervise, UPGRADE_RESTART_EXIT } from '../../runtime/supervisor.ts';
+import {
+  DEFAULT_CI_POLL_MS,
+  DEFAULT_CYCLE_MS,
+  DEFAULT_RETRY_BASE_MS,
+  DEFAULT_RETRY_MAX_MS,
+  formatRegistryStatus,
+  loadInboundWebhookConfig,
+  rollbackPending,
+  supervise,
+  UPGRADE_RESTART_EXIT,
+} from '../../runtime/supervisor.ts';
 import { readActiveSha, recordSupervisedStart, writeActiveSha, writePreviousSha } from '../../runtime/upgrade.ts';
 
 test('supervise wakes session with pending inbox and tick events and marks inbox applied', async () => {
@@ -1266,5 +1276,359 @@ test('supervise clears pending-pin.json after a healthy tick but preserves it on
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  }
+});
+
+function stubForge() {
+  return {
+    async listIssues() { return []; },
+    async addLabels() {},
+    async removeLabels() {},
+    async comment() {},
+    async listComments() { return []; },
+    async findPull() { return null; },
+    async defaultBranch() { return 'main'; },
+    async defaultHead() { return 'abc'; },
+    async checks() { return []; },
+    async failedLog() { return ''; },
+    async merge() {},
+    async openPull() { return { number: 1 }; },
+    async createIssue() { return { number: 1 }; },
+    async diff() { return ''; },
+  };
+}
+
+test('parsePort rejects non-decimal port strings and still accepts trimmed decimal ports', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-parse-port-'));
+  try {
+    for (const bad of ['0x50', '1e2', '+80', '80.0', ' 0x50 ', '80.5', '-1', '65536', 'abc', '  ', '']) {
+      assert.equal(
+        await loadInboundWebhookConfig(home, { SOLOSTEWARD_INBOX_PORT: bad }),
+        null,
+        `expected ${JSON.stringify(bad)} to be rejected`,
+      );
+    }
+
+    assert.deepEqual(
+      await loadInboundWebhookConfig(home, { SOLOSTEWARD_INBOX_PORT: ' 80 ' }),
+      { host: '127.0.0.1', port: 80, ['secret']: undefined },
+    );
+    assert.deepEqual(
+      await loadInboundWebhookConfig(home, { SOLOSTEWARD_INBOX_PORT: '0' }),
+      { host: '127.0.0.1', port: 0, ['secret']: undefined },
+    );
+
+    const configPath = join(dataRoot(home), 'supervisor.json');
+    mkdirSync(dataRoot(home), { recursive: true });
+    for (const inboxPort of ['0x50', '1e2', '+80', '80.0']) {
+      writeFileSync(configPath, `${JSON.stringify({ inboxPort })}\n`);
+      assert.equal(await loadInboundWebhookConfig(home, {}), null, inboxPort);
+    }
+    writeFileSync(configPath, `${JSON.stringify({ inboxPort: 9090 })}\n`);
+    assert.equal((await loadInboundWebhookConfig(home, {})).port, 9090);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('getSession uses Object.hasOwn so prototype keys are not supervisor sessions', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-own-session-'));
+  try {
+    await addProject(home, { slug: 'acme__proto', owner: 'acme', repo: 'proto', checkout: home, supervisor: 'toString' });
+    await addProject(home, { slug: 'acme__ctor', owner: 'acme', repo: 'ctor', checkout: home, supervisor: 'constructor' });
+    await addProject(home, { slug: 'acme__alpha', owner: 'acme', repo: 'alpha', checkout: home, supervisor: 'alpha' });
+
+    let protoHits = 0;
+    const protoSession = {
+      async ensureAlive() { protoHits += 1; },
+      async deliver() { protoHits += 1; },
+    };
+    const ownHits = [];
+    const sessions = Object.create({
+      toString: protoSession,
+      constructor: protoSession,
+    });
+    sessions.alpha = {
+      async ensureAlive() { ownHits.push('ensure'); },
+      async deliver() { ownHits.push('deliver'); },
+    };
+    const created = [];
+
+    const code = await supervise({
+      home,
+      once: true,
+      now: () => 1_700_000_000_000,
+      openForge: async () => stubForge(),
+      sessions,
+      createSession(name) {
+        created.push(name);
+        return {
+          async ensureAlive() {},
+          async deliver() {},
+        };
+      },
+    });
+
+    assert.equal(code, 0);
+    assert.equal(protoHits, 0);
+    assert.equal(Object.hasOwn(sessions, 'toString'), false);
+    assert.equal(Object.hasOwn(sessions, 'constructor'), false);
+    assert.deepEqual(ownHits, ['ensure', 'deliver']);
+    assert.equal(created.includes('alpha'), false);
+    assert.equal(created.includes('toString'), true);
+    assert.equal(created.includes('constructor'), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('supervise falls back when timing options are non-finite or non-positive and clamps retryMaxMs', async () => {
+  const SIX_HOURS = 6 * 60 * 60 * 1000;
+
+  async function sleepOnce(options) {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-timing-'));
+    try {
+      const inbox = openInbox(home);
+      const sleeps = [];
+      let ticks = 0;
+      const code = await supervise({
+        home,
+        inbox,
+        now: () => 1_700_000_000_000,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          inbox.append({ id: `wake-${sleeps.length}`, kind: 'webhook', body: {} });
+        },
+        onError: () => {},
+        session: {
+          async ensureAlive() {},
+          async deliver(events) {
+            ticks += 1;
+            if (options.failFirst && ticks === 1) throw new Error('boom');
+            if (events.some((event) => String(event.id).startsWith('wake-'))) return { restart: true };
+          },
+        },
+        ...options.deps,
+      });
+      assert.equal(code, UPGRADE_RESTART_EXIT);
+      return sleeps;
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  for (const cycleMs of [Number.NaN, Number.POSITIVE_INFINITY, 0, -5]) {
+    const sleeps = await sleepOnce({ deps: { cycleMs } });
+    assert.deepEqual(sleeps, [DEFAULT_CYCLE_MS], `cycleMs ${String(cycleMs)}`);
+  }
+
+  for (const retryBaseMs of [Number.NaN, 0, -1]) {
+    assert.deepEqual(
+      await sleepOnce({
+        failFirst: true,
+        deps: { cycleMs: 10_000_000, retryBaseMs, retryMaxMs: 10_000_000 },
+      }),
+      [DEFAULT_RETRY_BASE_MS],
+      `retryBaseMs ${String(retryBaseMs)}`,
+    );
+  }
+  assert.deepEqual(
+    await sleepOnce({
+      failFirst: true,
+      deps: { cycleMs: 10_000_000, retryBaseMs: 4_000, retryMaxMs: 1_000 },
+    }),
+    [4_000],
+  );
+
+  {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-retry-max-'));
+    try {
+      const sleeps = [];
+      let ticks = 0;
+      const code = await supervise({
+        home,
+        cycleMs: 10_000_000,
+        retryBaseMs: 1_000_000,
+        retryMaxMs: 0,
+        now: () => 1_700_000_000_000,
+        sleep: async (ms) => { sleeps.push(ms); },
+        onError: () => {},
+        session: {
+          async ensureAlive() {},
+          async deliver() {
+            ticks += 1;
+            if (ticks < 3) throw new Error('boom');
+            return { restart: true };
+          },
+        },
+      });
+      assert.equal(code, UPGRADE_RESTART_EXIT);
+      assert.deepEqual(sleeps, [1_000_000, DEFAULT_RETRY_MAX_MS]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-heartbeat-'));
+    try {
+      const t0 = 1_700_000_000_000;
+      for (const heartbeatMs of [Number.NaN, 0, -1]) {
+        const times = [t0, t0 + 1_000, t0 + SIX_HOURS];
+        let idx = 0;
+        const delivered = [];
+        const code = await supervise({
+          home,
+          cycleMs: 1_000,
+          heartbeatMs,
+          now: () => times[Math.min(idx, times.length - 1)],
+          sleep: async () => { idx += 1; },
+          session: {
+            async ensureAlive() {},
+            async deliver(events) {
+              delivered.push(events.map((event) => event.id));
+              if (idx >= 2) return { restart: true };
+            },
+          },
+        });
+        assert.equal(code, UPGRADE_RESTART_EXIT);
+        assert.deepEqual(delivered, [[`tick:${t0}`], [`tick:${t0 + SIX_HOURS}`]], `heartbeatMs ${String(heartbeatMs)}`);
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const home = mkdtempSync(join(tmpdir(), 'rt-sup-cipoll-'));
+    try {
+      const project = await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+      const state = emptyState(1);
+      state.lanes[0].issue = 10;
+      state.lanes[0].stage = 'ci-wait';
+      await saveState(home, project.slug, state);
+
+      let wakeSeq = 0;
+      async function ciSleep(ciPollMs) {
+        const inbox = openInbox(home);
+        const wakeId = `wake-${++wakeSeq}`;
+        const sleeps = [];
+        const code = await supervise({
+          home,
+          inbox,
+          cycleMs: 120_000,
+          ciPollMs,
+          openForge: async () => stubForge(),
+          now: () => 1_700_000_000_000,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            inbox.append({ id: wakeId, kind: 'webhook', body: {} });
+          },
+          session: {
+            async ensureAlive() {},
+            async deliver(events) {
+              if (events.some((event) => event.id === wakeId)) return { restart: true };
+            },
+          },
+        });
+        assert.equal(code, UPGRADE_RESTART_EXIT);
+        return sleeps;
+      }
+
+      assert.deepEqual(await ciSleep(0), [120_000]);
+      assert.deepEqual(await ciSleep(-1), [DEFAULT_CI_POLL_MS]);
+      assert.deepEqual(await ciSleep(Number.NaN), [DEFAULT_CI_POLL_MS]);
+      assert.deepEqual(await ciSleep(Number.POSITIVE_INFINITY), [DEFAULT_CI_POLL_MS]);
+      assert.deepEqual(await ciSleep(15_000), [15_000]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
+test('supervise falls back to Date.now when deps.now() is non-finite', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-now-'));
+  try {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const before = Date.now();
+      const delivered = [];
+      const code = await supervise({
+        home,
+        once: true,
+        now: () => bad,
+        session: {
+          async ensureAlive() {},
+          async deliver(events) { delivered.push(events); },
+        },
+      });
+      const after = Date.now();
+      assert.equal(code, 0);
+      const tick = delivered[0].find((event) => event.kind === 'tick');
+      const ts = Number(tick.id.slice('tick:'.length));
+      assert.equal(Number.isFinite(ts), true);
+      assert.equal(ts >= before && ts <= after, true);
+      assert.equal(Number.isNaN(Date.parse(tick.body.at)), false);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('appendSupervisorLog strips CR and LF so log lines cannot be forged', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-crlf-'));
+  try {
+    const code = await supervise({
+      home,
+      once: true,
+      env: { SOLOSTEWARD_INBOX_PORT: '9' },
+      now: () => 1_700_000_000_000,
+      startWebhookServer: async () => ({
+        host: '127.0.0.1\r\nforged\rline',
+        port: 9,
+        async close() {},
+      }),
+      session: {
+        async ensureAlive() {},
+        async deliver() {},
+      },
+    });
+    assert.equal(code, 0);
+    const logText = readFileSync(join(dataRoot(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.equal(logText.includes('\r'), false);
+    assert.equal(logText.includes('\nforged'), false);
+    assert.equal(logText, 'inbound webhook listening on 127.0.0.1 forged line:9\n');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('rollbackPending forwards deps.env to labelBlocked', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-rollback-env-'));
+  const bin = mkdtempSync(join(tmpdir(), 'rt-sup-gh-'));
+  try {
+    const ghLog = join(home, 'gh.log');
+    const gh = join(bin, 'gh');
+    writeFileSync(gh, "#!/bin/sh\nprintf '%s\\n' \"$SS_ENV_MARKER\" >> \"$SS_GH_LOG\"\nprintf '%s\\n' \"$*\" >> \"$SS_GH_LOG\"\nexit 0\n");
+    chmodSync(gh, 0o755);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    await writePendingPin(home, { sha: 'newsha', slug: 'acme__widget', issue: 77 });
+
+    const marker = 'forwarded-env';
+    const code = await rollbackPending({
+      env: {
+        PATH: bin,
+        SS_ENV_MARKER: marker,
+        SS_GH_LOG: ghLog,
+      },
+    }, home, join(home, 'starts'));
+
+    assert.equal(code, UPGRADE_RESTART_EXIT);
+    const recorded = readFileSync(ghLog, 'utf8');
+    assert.match(recorded, new RegExp(marker));
+    assert.match(recorded, /--add-label ss:blocked/);
+    assert.equal(await readPendingPin(home), null);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
   }
 });
