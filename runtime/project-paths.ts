@@ -17,10 +17,30 @@ function notARepo(): Error {
   return Object.assign(new Error('not a git work tree'), { code: 'NOT_A_REPO' });
 }
 
-/** Blank or whitespace home must not resolve against `process.cwd()`. */
-function resolvedHome(home: string): string {
-  const trimmed = typeof home === 'string' ? home.trim() : '';
+/** Blank, non-string, or NUL home must not resolve against `process.cwd()`. */
+function resolvedHome(home: unknown): string {
+  if (typeof home !== 'string' || home.includes('\0')) return homedir();
+  const trimmed = home.trim();
   return trimmed || homedir();
+}
+
+function isPlainObject(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function envRecord(env: unknown): Record<string, unknown> {
+  if (env === null || typeof env !== 'object' || Array.isArray(env)) return {};
+  return env as Record<string, unknown>;
+}
+
+/** Ignore non-string, blank, or NUL overrides instead of resolving them. */
+function envOverride(env: unknown, key: string): string | undefined {
+  const value = envRecord(env)[key];
+  if (typeof value !== 'string' || value.includes('\0')) return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
 }
 
 function gitPath(git: GitRunner, args: string[], cwd: string): string {
@@ -30,12 +50,12 @@ function gitPath(git: GitRunner, args: string[], cwd: string): string {
   } catch {
     throw notARepo();
   }
-  if (typeof output !== 'string' || !output.trim()) throw notARepo();
+  if (typeof output !== 'string' || output.includes('\0') || !output.trim()) throw notARepo();
   return output.trim();
 }
 
 function hasOwnEnumerableKeys(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0;
+  return isPlainObject(value) && Object.keys(value as Record<string, unknown>).length > 0;
 }
 
 export interface ProjectPaths {
@@ -60,24 +80,29 @@ export interface ProjectPaths {
   policyFile: string;
 }
 
-export function configRoot(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
-  const rtw = env.RTW_CONFIG_DIR?.trim();
+export function configRoot(env: unknown = process.env, home: unknown = homedir()): string {
+  const rtw = envOverride(env, 'RTW_CONFIG_DIR');
   if (rtw) return resolve(rtw);
-  const xdg = env.XDG_CONFIG_HOME?.trim();
+  const xdg = envOverride(env, 'XDG_CONFIG_HOME');
   if (xdg) return join(resolve(xdg), 'rtd');
   return resolve(resolvedHome(home), '.config', 'rtd');
 }
 
-export function stateBase(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
-  const rtw = env.RTW_STATE_DIR?.trim();
+export function stateBase(env: unknown = process.env, home: unknown = homedir()): string {
+  const rtw = envOverride(env, 'RTW_STATE_DIR');
   if (rtw) return resolve(rtw);
-  const xdg = env.XDG_STATE_HOME?.trim();
+  const xdg = envOverride(env, 'XDG_STATE_HOME');
   if (xdg) return join(resolve(xdg), 'solosteward');
   return resolve(resolvedHome(home), '.local', 'state', 'solosteward');
 }
 
 /** Derived project id: slug of the main checkout name plus a hash of the git common dir (see the issue). */
-export function deriveProjectId({ commonDir }: { commonDir: string }): string {
+export function deriveProjectId(input: { commonDir: string }): string {
+  if (!isPlainObject(input)) throw new TypeError('input must be a plain object');
+  const commonDir = input.commonDir;
+  if (typeof commonDir !== 'string' || commonDir.includes('\0') || commonDir.trim() === '') {
+    throw new TypeError('commonDir must be a non-empty string without NUL');
+  }
   const normalized = commonDir.replace(/[\\/]+$/, '');
   const mainRoot = basename(normalized) === '.git' ? dirname(normalized) : normalized.replace(/\.git$/, '');
   const slug = basename(mainRoot)
@@ -90,18 +115,19 @@ export function deriveProjectId({ commonDir }: { commonDir: string }): string {
   return `${slug}-${hash}`;
 }
 
-export async function resolveProjectPaths({
-  workspace,
-  env = process.env,
-  home = homedir(),
-  git = defaultGit,
-}: {
+export async function resolveProjectPaths(options: {
   workspace: string;
-  env?: NodeJS.ProcessEnv;
-  home?: string;
+  env?: NodeJS.ProcessEnv | null;
+  home?: string | null;
   git?: GitRunner;
-}): Promise<ProjectPaths> {
-  const trimmedWorkspace = typeof workspace === 'string' ? workspace.trim() : '';
+} | null): Promise<ProjectPaths> {
+  if (options == null || !isPlainObject(options)) throw new TypeError('options must be a plain object');
+  const workspace = options.workspace;
+  const env = options.env === undefined ? process.env : options.env;
+  const home = options.home === undefined ? homedir() : options.home;
+  const git = options.git === undefined ? defaultGit : options.git;
+  if (typeof workspace !== 'string' || workspace.includes('\0')) throw notARepo();
+  const trimmedWorkspace = workspace.trim();
   if (!trimmedWorkspace) throw notARepo();
   const repoRoot = gitPath(git, ['rev-parse', '--show-toplevel'], trimmedWorkspace);
   const commonDir = realpathSync(resolve(repoRoot, gitPath(git, ['rev-parse', '--git-common-dir'], repoRoot)));
@@ -116,7 +142,7 @@ export async function resolveProjectPaths({
   const external = join(base, 'projects', projectId);
   const legacy = existsSync(join(inRepoDir, 'state')) && !existsSync(join(projectConfigDir, 'project.json'));
   // Legacy keeps the previous anchor: the base, or base/projects/<id> once an in-repo pin exists.
-  const anchorRoot = legacy ? (pinned && !env.RTW_STATE_DIR?.trim() ? external : base) : external;
+  const anchorRoot = legacy ? (pinned && !envOverride(env, 'RTW_STATE_DIR') ? external : base) : external;
   const root = legacy ? inRepoDir : anchorRoot;
   const stateDir = join(root, 'state');
   const overlayOr = (name: string): string => (existsSync(join(projectConfigDir, name)) ? join(projectConfigDir, name) : join(inRepoDir, name));
@@ -147,8 +173,12 @@ export async function resolveProjectPaths({
 /** Creates the external roots and, with `inRepo`, the only repo files `--in-repo` may write. */
 export async function ensureProjectRoots(
   paths: ProjectPaths,
-  { inRepo = false, limits }: { inRepo?: boolean; limits?: Record<string, unknown> } = {},
+  options: { inRepo?: boolean; limits?: Record<string, unknown> } | null = {},
 ): Promise<{ written: string[] }> {
+  if (!isPlainObject(paths)) throw new TypeError('paths must be a plain object');
+  if (options != null && !isPlainObject(options)) throw new TypeError('options must be a plain object');
+  const inRepo = options?.inRepo ?? false;
+  const limits = options?.limits;
   const written: string[] = [];
   const write = async (file: string, text: string): Promise<void> => {
     await mkdir(dirname(file), { recursive: true });
@@ -171,8 +201,12 @@ export async function ensureProjectRoots(
 
 /** The `projectId` of `<repoRoot>/<IN_REPO_DIR>/project.json`; `undefined` when the file or the key is absent. */
 export async function readProjectId(repoRoot: string): Promise<unknown> {
+  if (typeof repoRoot !== 'string' || repoRoot.includes('\0') || repoRoot.trim() === '') {
+    throw new TypeError('repoRoot must be a non-empty string without NUL');
+  }
+  const root = repoRoot.trim();
   let text: string;
-  try { text = await readFile(join(repoRoot, IN_REPO_DIR, 'project.json'), 'utf8'); } catch (err: unknown) {
+  try { text = await readFile(join(root, IN_REPO_DIR, 'project.json'), 'utf8'); } catch (err: unknown) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
   }
