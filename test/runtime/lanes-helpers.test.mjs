@@ -56,7 +56,7 @@ test('isPullMergeable normalizes mergeable and mergeStateStatus with trim and up
 test('recordLaneFallbackSwitch falls back to Date.now() for non-finite or out-of-range timestamps', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ss-lanes-helpers-'));
   try {
-    const slug = 'owner/repo';
+    const slug = 'owner__repo';
     const invalidValues = [NaN, Infinity, -Infinity, 8.64e15 + 1, -(8.64e15 + 1)];
     const logs = [];
     const sw = {
