@@ -20,7 +20,7 @@ export interface Confinement {
   withParent<T>(
     path: string,
     fn: (dir: string, base: string) => Promise<T> | T,
-    options?: { create?: boolean; fs?: { mkdir: typeof mkdir } },
+    options?: { create?: boolean; fs?: { mkdir: typeof mkdir } } | null,
   ): Promise<T>;
 }
 
@@ -33,7 +33,7 @@ const within = (root: string, path: string): boolean => path === root || path.st
  * The work root itself must already exist.
  */
 export async function createConfinement(workRoot: string): Promise<Confinement> {
-  if (typeof workRoot !== 'string' || workRoot === '' || workRoot.includes('\0')) throw new TypeError('workRoot must be a non-empty string');
+  if (typeof workRoot !== 'string' || workRoot.trim() === '' || workRoot.includes('\0')) throw new TypeError('workRoot must be a non-empty string');
   const lexicalRoot = resolve(workRoot);
   const realRoot = await realpath(lexicalRoot);
   const rootStat = await lstat(realRoot);
@@ -95,8 +95,9 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
     this: Confinement,
     path: string,
     fn: (dir: string, base: string) => Promise<T> | T,
-    { create = false, fs = { mkdir } }: { create?: boolean; fs?: { mkdir: typeof mkdir } } = {},
+    options?: { create?: boolean; fs?: { mkdir: typeof mkdir } } | null,
   ): Promise<T> {
+    const { create = false, fs = { mkdir } } = options ?? {};
     const lexical = await this.resolve(path);
     if (lexical === lexicalRoot) throw new PathEscapeError(`Cannot access parent of work root: ${path}`);
     const components = relative(lexicalRoot, dirname(lexical)).split(sep).filter(Boolean);
