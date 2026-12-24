@@ -29,7 +29,146 @@ export interface HeartbeatCycleInput {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function thrownMessage(err: unknown): string {
+  try {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'symbol') return Symbol.prototype.toString.call(err);
+    if (
+      typeof err === 'number'
+      || typeof err === 'boolean'
+      || typeof err === 'bigint'
+      || typeof err === 'undefined'
+    ) {
+      return String(err);
+    }
+    if (err === null) return 'null';
+    let isErr = false;
+    try {
+      isErr = err instanceof Error;
+    } catch {
+      isErr = false;
+    }
+    if (isErr) {
+      const message = (err as Error).message;
+      return typeof message === 'string' ? message : 'Error';
+    }
+    return Object.prototype.toString.call(err);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+function resolveStderr(ctx: object): { write: (chunk: string) => unknown } {
+  try {
+    const stderr = (ctx as { stderr?: { write?: unknown } }).stderr;
+    if (typeof stderr?.write === 'function') {
+      return stderr as { write: (chunk: string) => unknown };
+    }
+  } catch {
+    // A throwing stderr getter must not escape heartbeat logging.
+  }
+  return process.stderr;
+}
+
+function writeHeartbeatFailure(ctx: object, detail: string): void {
+  const line = `solosteward: heartbeat edit failed: ${oneLine(detail)}\n`;
+  const target = resolveStderr(ctx);
+  try {
+    target.write(line);
+  } catch {
+    if (target === process.stderr) return;
+    try {
+      process.stderr.write(line);
+    } catch {
+      // Logging must not surface a TypeError to the caller.
+    }
+  }
+}
+
+function readIssueNumber(ctx: object): number | null {
+  try {
+    const settings = (ctx as { settings?: unknown }).settings;
+    if (settings == null || typeof settings !== 'object') return null;
+    const heartbeat = (settings as { heartbeat?: unknown }).heartbeat;
+    if (heartbeat == null || typeof heartbeat !== 'object') return null;
+    const issue = (heartbeat as { issue?: unknown }).issue;
+    if (typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue <= 0) return null;
+    return issue;
+  } catch {
+    return null;
+  }
+}
+
+function readWorkspace(ctx: object): string | null {
+  try {
+    const workspace = (ctx as { workspace?: unknown }).workspace;
+    if (typeof workspace !== 'string' || invalidWorkspace(workspace)) return null;
+    return workspace.trim();
+  } catch {
+    return null;
+  }
+}
+
+function readUpdateIssueBody(
+  ctx: object,
+): ((issue: number, body: string) => Promise<unknown>) | null {
+  try {
+    const updateIssueBody = (ctx as { forge?: { updateIssueBody?: unknown } }).forge?.updateIssueBody;
+    return typeof updateIssueBody === 'function'
+      ? updateIssueBody as (issue: number, body: string) => Promise<unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function readEntryPath(ctx: object): string | null {
+  try {
+    const entryPath = (ctx as { entryPath?: unknown }).entryPath;
+    if (typeof entryPath !== 'string' || entryPath.includes('\0')) return null;
+    const trimmed = entryPath.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPausePercent(ctx: object): number {
+  try {
+    const settings = (ctx as { settings?: unknown }).settings;
+    if (settings == null || typeof settings !== 'object') return 90;
+    const limits = (settings as { limits?: unknown }).limits;
+    if (limits == null || typeof limits !== 'object') return 90;
+    const configured = (limits as { usagePausePercent?: unknown }).usagePausePercent;
+    return typeof configured === 'number' && Number.isFinite(configured) ? configured : 90;
+  } catch {
+    return 90;
+  }
+}
+
+function readCycleAt(cycle: object): Date | null {
+  try {
+    const at = (cycle as { at?: unknown }).at;
+    if (!(at instanceof Date) || !Number.isFinite(at.getTime())) return null;
+    return at;
+  } catch {
+    return null;
+  }
+}
+
+function readUsagePercent(usage: unknown): number | null {
+  if (usage == null || typeof usage !== 'object') return null;
+  try {
+    const percent = (usage as { percent?: number | null }).percent;
+    return percent ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function invalidWorkspace(workspace: unknown): boolean {
@@ -129,10 +268,7 @@ export function formatHeartbeatBody(input: {
     && input.claimedIssue > 0
     ? String(input.claimedIssue)
     : 'idle';
-  const rawUsage = input.usage;
-  const usagePercent = rawUsage != null && typeof rawUsage === 'object'
-    ? (rawUsage as { percent?: number | null }).percent ?? null
-    : null;
+  const usagePercent = readUsagePercent(input.usage);
   const usage = weeklyUsagePauseReason(usagePercent, input.usagePausePercent, input.paused);
   return [
     `pin: ${pin}`,
@@ -148,61 +284,58 @@ export async function maybeWriteHeartbeat(
   ctx: RunContext,
   cycle: HeartbeatCycleInput,
 ): Promise<void> {
-  if (ctx == null || typeof ctx !== 'object') return;
-  const issueNumber = ctx.settings?.heartbeat?.issue;
-  if (
-    typeof issueNumber !== 'number'
-    || !Number.isSafeInteger(issueNumber)
-    || issueNumber <= 0
-    || invalidWorkspace(ctx.workspace)
-    || !ctx.forge?.updateIssueBody
-  ) return;
-
-  const workspace = ctx.workspace.trim();
-  const workspaceKey = resolve(workspace);
-  const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(workspaceKey);
-
-  if (cycle == null || typeof cycle !== 'object') return;
-  const nowMs = cycle.at instanceof Date ? cycle.at.getTime() : Number.NaN;
-  if (!Number.isFinite(nowMs)) {
-    (ctx.stderr ?? process.stderr).write('solosteward: heartbeat edit failed: invalid cycle timestamp\n');
-    return;
-  }
-  if (!firstCycle) {
-    const lastMs = await readHeartbeatTimestamp(workspace);
-    if (lastMs !== null && lastMs <= nowMs && nowMs - lastMs < HEARTBEAT_THROTTLE_MS) return;
-  }
-
-  let pin = 'none';
-  if (typeof ctx.entryPath === 'string' && ctx.entryPath.trim().length > 0) {
-    try {
-      pin = (await readActiveSha(releasesRootForEntry(ctx.entryPath.trim()))) ?? 'none';
-    } catch {
-      pin = 'none';
-    }
-  }
-  const startsLastHour = await countStartsLastHour(workspace, nowMs);
-  const configuredPause = ctx.settings.limits?.usagePausePercent;
-  const usagePausePercent = typeof configuredPause === 'number' && Number.isFinite(configuredPause)
-    ? configuredPause
-    : 90;
-  const body = formatHeartbeatBody({
-    pin,
-    at: cycle.at,
-    eligibleCount: cycle.eligibleCount,
-    claimedIssue: cycle.claimedIssue,
-    usage: cycle.usage,
-    paused: cycle.paused,
-    usagePausePercent,
-    startsLastHour,
-  });
-
+  const failureCtx = ctx != null && typeof ctx === 'object' ? ctx : {};
   try {
-    await ctx.forge.updateIssueBody(issueNumber, body);
-    seenWorkspaces.add(workspaceKey);
-    await writeHeartbeatTimestamp(workspace, cycle.at);
+    if (ctx == null || typeof ctx !== 'object') return;
+    const issueNumber = readIssueNumber(ctx);
+    const workspace = readWorkspace(ctx);
+    const updateIssueBody = readUpdateIssueBody(ctx);
+    if (issueNumber === null || workspace === null || updateIssueBody === null) return;
+
+    const workspaceKey = resolve(workspace);
+    const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(workspaceKey);
+
+    if (cycle == null || typeof cycle !== 'object') return;
+    const at = readCycleAt(cycle);
+    if (at === null) {
+      writeHeartbeatFailure(ctx, 'invalid cycle timestamp');
+      return;
+    }
+    const nowMs = at.getTime();
+    if (!firstCycle) {
+      const lastMs = await readHeartbeatTimestamp(workspace);
+      if (lastMs !== null && lastMs <= nowMs && nowMs - lastMs < HEARTBEAT_THROTTLE_MS) return;
+    }
+
+    let pin = 'none';
+    const entryPath = readEntryPath(ctx);
+    if (entryPath !== null) {
+      try {
+        pin = (await readActiveSha(releasesRootForEntry(entryPath))) ?? 'none';
+      } catch {
+        pin = 'none';
+      }
+    }
+    const startsLastHour = await countStartsLastHour(workspace, nowMs);
+    const body = formatHeartbeatBody({
+      pin,
+      at,
+      eligibleCount: cycle.eligibleCount,
+      claimedIssue: cycle.claimedIssue,
+      usage: cycle.usage,
+      paused: cycle.paused,
+      usagePausePercent: readPausePercent(ctx),
+      startsLastHour,
+    });
+
+    try {
+      await updateIssueBody(issueNumber, body);
+      seenWorkspaces.add(workspaceKey);
+      await writeHeartbeatTimestamp(workspace, at);
+    } catch (err) {
+      writeHeartbeatFailure(ctx, thrownMessage(err));
+    }
   } catch (err) {
-    const msg = oneLine(String(err instanceof Error ? err.message : err));
-    (ctx.stderr ?? process.stderr).write(`solosteward: heartbeat edit failed: ${msg}\n`);
+    writeHeartbeatFailure(failureCtx, thrownMessage(err));
   }
 }
