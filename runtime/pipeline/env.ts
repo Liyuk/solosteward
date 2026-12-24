@@ -19,6 +19,7 @@ const FORBIDDEN_ENV_EXACT = new Set([
 ]);
 
 export function spawnChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (env == null || typeof env !== 'object') return {};
   return Object.fromEntries(
     Object.entries(env).filter(([key]) => {
       const upper = key.toUpperCase();
@@ -74,8 +75,9 @@ export async function executableOnPath(name: string, dirs: string[]): Promise<bo
   if (!name.trim()) return false;
   if (name === '.' || name === '..') return false;
   if (name.includes('/') || name.includes('\\') || name.includes('\0')) return false;
+  if (!Array.isArray(dirs)) return false;
   for (const dir of dirs) {
-    if (typeof dir !== 'string' || !dir.trim()) continue;
+    if (typeof dir !== 'string' || dir.includes('\0') || !dir.trim()) continue;
     const file = join(dir, name);
     try {
       const st = await stat(file);
