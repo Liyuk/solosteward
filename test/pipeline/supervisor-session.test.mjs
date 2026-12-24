@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 
 import { main } from '../../runtime/cli.ts';
@@ -825,5 +825,201 @@ test('non-finite or negative turnCount and contextTokens normalize to 0', async 
     assert.equal(t2.session.contextTokens, 0);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function commandAdapter(onSession) {
+  return {
+    name: 'command',
+    async run() {
+      throw new Error('unused');
+    },
+    async runSession(opts) {
+      return onSession(opts);
+    },
+  };
+}
+
+test('out-of-range finite options.now() falls back without throwing RangeError', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-now-range-'));
+  try {
+    for (const badNow of [1e20, -1e20]) {
+      await resetSupervisorSession(home);
+      const throwingAdapter = commandAdapter(() => {
+        throw new Error('boom from runSession');
+      });
+      const runner = createSupervisorSessionRunner({
+        home,
+        adapter: throwingAdapter,
+        worktree: tmpdir(),
+        model: 'm1',
+        now: () => badNow,
+        newId: () => 'seed-range-err',
+      });
+
+      await assert.rejects(runner.sendTurn('Trigger error'), /boom from runSession/);
+      const saved = await runner.getSession();
+      assert.equal(saved?.status, 'error');
+      assert.equal(saved?.lastError, 'boom from runSession');
+      assert.equal(Number.isFinite(Date.parse(saved?.createdAt ?? '')), true);
+      assert.equal(Number.isFinite(Date.parse(saved?.lastTurnAt ?? '')), true);
+    }
+
+    await resetSupervisorSession(home);
+    const okRunner = createSupervisorSessionRunner({
+      home,
+      adapter: commandAdapter((opts) => ({ ok: true, sessionId: opts.sessionId, text: 'ok' })),
+      worktree: tmpdir(),
+      model: 'm1',
+      now: () => 1e20,
+      newId: () => 'seed-range-ok',
+    });
+    const res = await okRunner.sendTurn('Success with out-of-range now');
+    assert.equal(res.outcome.ok, true);
+    assert.equal(Number.isFinite(Date.parse(res.session.createdAt)), true);
+    assert.equal(Number.isFinite(Date.parse(res.session.lastTurnAt ?? '')), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('whitespace-only model and effort overrides fall back to trimmed options', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-blank-model-'));
+  const seen = [];
+  const adapter = commandAdapter((opts) => {
+    seen.push({ model: opts.model, effort: opts.effort });
+    return { ok: true, sessionId: opts.sessionId, text: 'ok' };
+  });
+
+  try {
+    const runner = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: '  opt-model  ',
+      effort: '  opt-effort  ',
+      newId: () => 'id-model-1',
+    });
+    const t1 = await runner.sendTurn('normal', { model: '   ', effort: '\t' });
+    assert.equal(t1.session.model, 'opt-model');
+    assert.equal(seen[0].model, 'opt-model');
+    assert.equal(seen[0].effort, 'opt-effort');
+
+    await resetSupervisorSession(home);
+    const blankEffort = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: '  opt-model  ',
+      effort: '   ',
+      newId: () => 'id-model-2',
+    });
+    const t2 = await blankEffort.sendTurn('blank effort', { model: '  override-model  ', effort: '  ' });
+    assert.equal(t2.session.model, 'override-model');
+    assert.equal(seen[1].model, 'override-model');
+    assert.equal(seen[1].effort, undefined);
+
+    await saveSupervisorSession(home, {
+      sessionId: 'old-rot',
+      lastTurnAt: '2026-12-08T10:00:00.000Z',
+      status: 'idle',
+      createdAt: '2026-12-08T09:55:00.000Z',
+      turnCount: 2,
+      harness: 'command',
+      model: 'old-model',
+      lastError: null,
+      contextTokens: 500,
+    });
+    const rotated = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: '  rotated-model  ',
+      effort: '  high  ',
+      contextThresholdTokens: 10,
+      newId: () => 'rotated-id',
+    });
+    const t3 = await rotated.sendTurn('rotate', { model: ' \n ', effort: '   ' });
+    assert.equal(t3.rotated, true);
+    assert.equal(t3.session.model, 'rotated-model');
+    assert.equal(seen[2].model, 'rotated-model');
+    assert.equal(seen[2].effort, 'high');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('blank failed outcome.error falls back to supervisor turn failed', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-blank-err-'));
+  let error = '   ';
+  const adapter = commandAdapter(() => ({ ok: false, sessionId: 'keep', text: '', error }));
+
+  try {
+    const runner = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: 'm1',
+      newId: () => 'err-id',
+    });
+
+    const blank = await runner.sendTurn('blank error');
+    assert.equal(blank.session.status, 'error');
+    assert.equal(blank.session.turnCount, 0);
+    assert.equal(blank.session.lastError, 'supervisor turn failed');
+
+    error = '';
+    const empty = await runner.sendTurn('empty error');
+    assert.equal(empty.session.lastError, 'supervisor turn failed');
+
+    error = undefined;
+    const missing = await runner.sendTurn('missing error');
+    assert.equal(missing.session.lastError, 'supervisor turn failed');
+
+    error = '  real failure  ';
+    const trimmed = await runner.sendTurn('trimmed error');
+    assert.equal(trimmed.session.lastError, 'real failure');
+    assert.equal(trimmed.session.turnCount, 0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('blank home falls back to homedir() in createSupervisorSessionRunner and resetSupervisorSession', async () => {
+  const supervisor = 'ss1684blankhome';
+  const sessionPath = supervisorSessionPath(homedir(), supervisor);
+  const relativeJunk = [
+    join('', '.solosteward'),
+    join('   ', '.solosteward'),
+    join('\t\n', '.solosteward'),
+  ];
+  try {
+    for (const blank of ['', '   ', '\t\n']) {
+      await resetSupervisorSession(blank, supervisor);
+      assert.equal(existsSync(sessionPath), false);
+
+      const runner = createSupervisorSessionRunner({
+        home: blank,
+        supervisor,
+        adapter: commandAdapter((opts) => ({ ok: true, sessionId: opts.sessionId, text: 'ok' })),
+        worktree: tmpdir(),
+        model: 'm1',
+        newId: () => 'blank-home-id',
+      });
+      const started = await runner.startOrResume();
+      assert.equal(started.session.sessionId, 'blank-home-id');
+      assert.equal(existsSync(sessionPath), true);
+      assert.equal((await runner.getSession())?.sessionId, 'blank-home-id');
+
+      await resetSupervisorSession(blank, supervisor);
+      assert.equal(existsSync(sessionPath), false);
+      assert.equal(await runner.getSession(), null);
+    }
+    for (const junk of relativeJunk) {
+      assert.equal(existsSync(junk), false);
+    }
+  } finally {
+    rmSync(dirname(sessionPath), { recursive: true, force: true });
+    for (const junk of relativeJunk) rmSync(junk, { recursive: true, force: true });
   }
 });

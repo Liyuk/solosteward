@@ -39,6 +39,17 @@ function nonNegativeFinite(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
+function trimmedNonEmpty(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function resolvedHome(home: string | undefined): string {
+  if (typeof home === 'string' && home.trim()) return home;
+  return homedir();
+}
+
 async function readContextThresholdFromConfig(path: string): Promise<number | undefined> {
   try {
     const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
@@ -171,13 +182,14 @@ export type SupervisorSessionRunner = {
 };
 
 export function createSupervisorSessionRunner(options: SupervisorSessionOptions): SupervisorSessionRunner {
-  const home = options.home ?? homedir();
+  const home = resolvedHome(options.home);
   const supervisor = options.supervisor === undefined ? undefined : assertSafeSupervisorName(options.supervisor);
   const now = options.now ?? Date.now;
   const newId = options.newId ?? randomUUID;
   const nowIso = () => {
     const ms = now();
-    return new Date(Number.isFinite(ms) ? ms : Date.now()).toISOString();
+    const d = new Date(Number.isFinite(ms) ? ms : Date.now());
+    return Number.isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString();
   };
   let inFlight = false;
 
@@ -240,6 +252,8 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
         } | null = null;
         const harnessChanged = session.turnCount > 0 && session.harness !== options.adapter.name;
         const contextExceeded = session.turnCount > 0 && contextTokens > threshold;
+        const model = trimmedNonEmpty(overrides?.model) ?? trimmedNonEmpty(options.model) ?? '';
+        const effort = trimmedNonEmpty(overrides?.effort) ?? trimmedNonEmpty(options.effort);
         if (harnessChanged || contextExceeded) {
           rotatedFrom = {
             sessionId: session.sessionId,
@@ -254,7 +268,7 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
             createdAt: nowIso(),
             turnCount: 0,
             harness: options.adapter.name,
-            model: overrides?.model ?? options.model,
+            model,
             lastError: null,
             contextTokens: 0,
           };
@@ -262,7 +276,6 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
         }
         current = session;
         const shouldResume = session.turnCount > 0;
-        const model = overrides?.model ?? options.model;
         session.status = 'running';
         session.harness = options.adapter.name;
         session.model = model;
@@ -275,7 +288,7 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
           worktree: options.worktree,
           write: overrides?.write ?? options.write ?? true,
           model,
-          effort: overrides?.effort ?? options.effort,
+          effort,
           timeoutSec: positiveTimeoutSec(overrides?.timeoutSec) ?? positiveTimeoutSec(options.timeoutSec) ?? 300,
           role: 'supervisor',
         });
@@ -290,7 +303,7 @@ export function createSupervisorSessionRunner(options: SupervisorSessionOptions)
           session.contextTokens = nonNegativeFinite(contextTokensFromUsage(outcome.tokens));
         } else {
           session.status = 'error';
-          session.lastError = outcome.error ?? 'supervisor turn failed';
+          session.lastError = trimmedNonEmpty(outcome.error) ?? 'supervisor turn failed';
         }
         await saveSupervisorSession(home, session, supervisor);
         if (rotatedFrom) {
@@ -341,5 +354,5 @@ export async function runSupervisorTurn(
 }
 
 export async function resetSupervisorSession(home = homedir(), supervisor?: string): Promise<void> {
-  await clearSupervisorSession(home, supervisor);
+  await clearSupervisorSession(resolvedHome(home), supervisor);
 }
