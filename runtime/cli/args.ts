@@ -108,8 +108,82 @@ export type CliDeps = {
   onInboxServerReady?: (server: InboundWebhookServer) => void | Promise<void>;
 };
 
-export function parseCliArgs(argv: string[], cmd: string, stderr: NodeJS.WriteStream) {
+function writeStderr(stderr: unknown, text: string): void {
   try {
+    if (stderr == null || (typeof stderr !== 'object' && typeof stderr !== 'function')) return;
+    const write = (stderr as { write?: unknown }).write;
+    if (typeof write !== 'function') return;
+    write.call(stderr, text);
+  } catch {
+    /* nullish or non-writable stderr must not become an unhandled TypeError */
+  }
+}
+
+function thrownMessage(err: unknown): string {
+  try {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'symbol') return Symbol.prototype.toString.call(err);
+    if (err == null || typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') {
+      return String(err);
+    }
+    if (typeof err === 'function') return '[function]';
+    let isError = false;
+    try {
+      isError = err instanceof Error;
+    } catch {
+      isError = false;
+    }
+    if (isError) {
+      let message: unknown;
+      try {
+        message = (err as Error).message;
+      } catch {
+        return 'Error';
+      }
+      return typeof message === 'string' && message.length > 0 ? message : 'Error';
+    }
+    return Object.prototype.toString.call(err);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+function commandLabel(cmd: unknown): string {
+  if (typeof cmd !== 'string' || cmd.includes('\0')) return '';
+  return cmd.trim();
+}
+
+function isStringArray(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  const length = (value as { length?: unknown }).length;
+  if (typeof length !== 'number' || !Number.isInteger(length) || length < 0) return false;
+  for (let i = 0; i < length; i += 1) {
+    if (typeof value[i] !== 'string') return false;
+  }
+  return true;
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && !value.includes('\0');
+}
+
+function readOwnTrimmedString(env: object, key: unknown): string {
+  if (typeof key !== 'string' || key.trim() === '') return '';
+  try {
+    if (!Object.hasOwn(env, key)) return '';
+    const value = (env as Record<string, unknown>)[key];
+    return typeof value === 'string' ? value.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+export function parseCliArgs(argv: unknown, cmd: unknown, stderr: unknown) {
+  try {
+    if (!isStringArray(argv)) {
+      writeStderr(stderr, `solosteward: argv must be an array of strings\n${USAGE}`);
+      return null;
+    }
     return parseArgs({
       args: argv,
       options: {
@@ -150,7 +224,7 @@ export function parseCliArgs(argv: string[], cmd: string, stderr: NodeJS.WriteSt
       strict: true,
     });
   } catch (err) {
-    stderr.write(`solosteward: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
+    writeStderr(stderr, `solosteward: ${thrownMessage(err)}\n${USAGE}`);
     return null;
   }
 }
@@ -173,27 +247,89 @@ export type CliContext = {
   deps: CliDeps;
 };
 
-export function readEnvString(env: NodeJS.ProcessEnv, primary: string, fallback: string): string {
-  const primaryVal = typeof env[primary] === 'string' ? env[primary].trim() : '';
+export function readEnvString(env: unknown, primary: unknown, fallback: unknown): string {
+  if (env == null || typeof env !== 'object') return '';
+  const primaryVal = readOwnTrimmedString(env, primary);
   if (primaryVal) return primaryVal;
-  return typeof env[fallback] === 'string' ? env[fallback].trim() : '';
+  return readOwnTrimmedString(env, fallback);
 }
 
-export function childSpawn(parent: ProcessSpawn | undefined, env: NodeJS.ProcessEnv): ProcessSpawn {
-  if (parent) return parent;
+function rejectSpawnArgs(command: unknown, args: unknown): { command: string; args: string[] } {
+  if (!isNonBlankString(command)) {
+    throw new TypeError('command must be a non-blank string without NUL bytes');
+  }
+  if (!Array.isArray(args)) {
+    throw new TypeError('args must be an array of strings without NUL bytes');
+  }
+  const copy: string[] = [];
+  try {
+    const length = (args as { length?: unknown }).length;
+    if (typeof length !== 'number' || !Number.isInteger(length) || length < 0) {
+      throw new TypeError('args must be an array of strings without NUL bytes');
+    }
+    for (let i = 0; i < length; i += 1) {
+      const entry = args[i];
+      if (typeof entry !== 'string' || entry.includes('\0')) {
+        throw new TypeError('args must be an array of strings without NUL bytes');
+      }
+      copy.push(entry);
+    }
+  } catch (err) {
+    if (err instanceof TypeError && err.message === 'args must be an array of strings without NUL bytes') throw err;
+    throw new TypeError('args must be an array of strings without NUL bytes');
+  }
+  return { command, args: copy };
+}
+
+function readSpawnOptions(options: unknown, fallbackEnv: unknown): { cwd?: string; env?: NodeJS.ProcessEnv; stdio: StdioOptions } {
+  const out: { cwd?: string; env?: NodeJS.ProcessEnv; stdio: StdioOptions } = { stdio: CAPTURE_STDIO };
+  if (fallbackEnv != null && typeof fallbackEnv === 'object') out.env = fallbackEnv as NodeJS.ProcessEnv;
+  if (options == null || typeof options !== 'object') return out;
+  try {
+    const rec = options as Record<string, unknown>;
+    const rawStdio = rec.stdio;
+    if (rawStdio) out.stdio = (Array.isArray(rawStdio) ? [...rawStdio] : rawStdio) as StdioOptions;
+    if (rec.env != null && typeof rec.env === 'object') out.env = rec.env as NodeJS.ProcessEnv;
+    if (typeof rec.cwd === 'string' && !rec.cwd.includes('\0') && rec.cwd.trim() !== '') out.cwd = rec.cwd;
+  } catch {
+    out.stdio = CAPTURE_STDIO;
+    delete out.cwd;
+    if (fallbackEnv != null && typeof fallbackEnv === 'object') out.env = fallbackEnv as NodeJS.ProcessEnv;
+    else delete out.env;
+  }
+  return out;
+}
+
+export function childSpawn(parent: unknown, env: unknown): ProcessSpawn {
+  if (parent !== undefined && typeof parent !== 'function') {
+    throw new TypeError('childSpawn parent must be a function');
+  }
+  if (typeof parent === 'function') return parent as ProcessSpawn;
   return (command, args, options) => {
-    const stdio = (options.stdio ? (Array.isArray(options.stdio) ? [...options.stdio] : options.stdio) : CAPTURE_STDIO) as StdioOptions;
-    return spawn(command, args, {
-      ...options,
-      env: options.env ?? env,
-      // Default pipes leave stdin open; CLIs such as `pi -p` then wait for EOF until the harness timeout.
-      stdio,
-    });
+    const validated = rejectSpawnArgs(command, args);
+    const spawnOptions = readSpawnOptions(options, env);
+    // Default pipes leave stdin open; CLIs such as `pi -p` then wait for EOF until the harness timeout.
+    return spawn(validated.command, validated.args, spawnOptions);
   };
 }
 
-export async function resolveWorkspace(cwd: string, flag: string | undefined): Promise<string> {
-  const workspace = resolve(cwd, flag ?? '.');
+export async function resolveWorkspace(cwd: unknown, flag: unknown): Promise<string> {
+  if (!isNonBlankString(cwd)) {
+    throw new Error('cwd must be a non-blank string without NUL bytes');
+  }
+  let relative = '.';
+  if (flag !== undefined) {
+    if (!isNonBlankString(flag)) {
+      throw new Error('workspace must be a non-blank string without NUL bytes');
+    }
+    relative = flag;
+  }
+  let workspace: string;
+  try {
+    workspace = resolve(cwd, relative);
+  } catch {
+    throw new Error('workspace must be a non-blank string without NUL bytes');
+  }
   try {
     await access(joinWorktreeGit(workspace), constants.F_OK);
   } catch {
@@ -206,22 +342,36 @@ function joinWorktreeGit(workspace: string): string {
   return resolve(workspace, '.git');
 }
 
+function supervisorPrefix(cmd: unknown): string {
+  const label = commandLabel(cmd);
+  return label ? `solosteward ${label}` : 'solosteward';
+}
+
 export async function resolveSupervisorFlag(
-  raw: string | undefined,
-  cmd: string,
-  stderr: NodeJS.WriteStream,
+  raw: unknown,
+  cmd: unknown,
+  stderr: unknown,
 ): Promise<{ ok: true; supervisor?: string } | { ok: false; code: number }> {
   if (raw === undefined) return { ok: true, supervisor: undefined };
+  const prefix = supervisorPrefix(cmd);
+  if (typeof raw !== 'string') {
+    writeStderr(stderr, `${prefix}: --supervisor must be a string\n`);
+    return { ok: false, code: 2 };
+  }
+  if (raw.includes('\0')) {
+    writeStderr(stderr, `${prefix}: --supervisor must not contain NUL bytes\n`);
+    return { ok: false, code: 2 };
+  }
   const trimmed = raw.trim();
   if (!trimmed) {
-    stderr.write(`solosteward ${cmd}: --supervisor must not be empty\n`);
+    writeStderr(stderr, `${prefix}: --supervisor must not be empty\n`);
     return { ok: false, code: 2 };
   }
   try {
     const { assertSafeSupervisorName } = await import('../registry.ts');
     return { ok: true, supervisor: assertSafeSupervisorName(trimmed) };
   } catch (err) {
-    stderr.write(`solosteward ${cmd}: ${err instanceof Error ? err.message : String(err)}\n`);
+    writeStderr(stderr, `${prefix}: ${thrownMessage(err)}\n`);
     return { ok: false, code: 2 };
   }
 }
