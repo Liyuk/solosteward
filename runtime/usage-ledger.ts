@@ -43,8 +43,11 @@ export const createLedger = (): UsageLedger => ({ rows: [] });
 
 /** Append one model call: { issue, role, model, inputTokens, outputTokens, wallMs, cost, at }. */
 export function recordUsage(ledger: UsageLedger, row: UsageRow): void {
-  // Non-plain rows spread into `{}` or indexed objects and would inflate call counts.
-  if (!isPlainObject(row)) return;
+  if (ledger == null || typeof ledger !== 'object' || !Array.isArray(ledger.rows)) {
+    throw new TypeError('usage ledger must be an object with a rows array');
+  }
+  // Non-plain rows must not be coerced into `{}` or indexed objects that inflate call counts.
+  if (!isPlainObject(row)) throw new TypeError('usage row must be a plain object');
   ledger.rows.push({ ...row });
 }
 
@@ -107,7 +110,7 @@ const GROUP_BY = new Set<string>(['issue', 'harness', 'model', 'role']);
 
 export function rollup(ledger: UsageLedger, by: 'issue' | 'harness' | 'model' | 'role'): Record<string, RollupTotals> {
   // Unsupported keys (`__proto__`, `constructor`, `toString`, …) must not become group lookups.
-  if (!GROUP_BY.has(by)) return {};
+  if (!GROUP_BY.has(by)) throw new TypeError('rollup key must be issue, harness, model, or role');
   const groups: Record<string, ReturnType<typeof withDefaults>[]> = Object.create(null);
   for (const raw of readCallRows(ledger)) {
     const r = withDefaults(raw);
@@ -126,7 +129,8 @@ export const roleTotals = (ledger: UsageLedger, issue: string | number, role: st
 
 /** Input plus output tokens spent on an issue by rows recorded strictly after `afterAt`. */
 export const tokensSince = (ledger: UsageLedger, options: { issue: string | number; afterAt: number }): number => {
-  if (options == null || typeof options !== 'object') return 0;
+  // Nullish and non-plain opts must not throw on destructuring.
+  if (!isPlainObject(options)) return 0;
   const { issue, afterAt } = options;
   // Require a real number so null and numeric strings are not coerced; keep ±Infinity.
   if (typeof afterAt !== 'number' || Number.isNaN(afterAt)) return 0;

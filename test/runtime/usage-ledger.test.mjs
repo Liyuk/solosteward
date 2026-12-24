@@ -156,7 +156,10 @@ test('rollup maps whitespace-only harness to unknown, trims valid values, and re
     unknown: { calls: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 15, cost: 0.30000000000000004 },
     pi: { calls: 1, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 1, cost: 0.1 },
   });
-  assert.deepEqual(rollup(ledger, 'mode'), {});
+  assert.throws(
+    () => rollup(ledger, 'mode'),
+    (err) => err instanceof TypeError && err.message === 'rollup key must be issue, harness, model, or role',
+  );
 });
 
 test('loadUsageLedger returns an empty ledger on malformed JSON and recordUsageRow recovers', async (t) => {
@@ -184,13 +187,27 @@ test('rollup, issueTotals, roleTotals, and tokensSince treat nullish ledgers and
   }
 });
 
-test('recordUsage ignores non-plain-object rows and recordUsageRow rejects them before loading', async () => {
+test('recordUsage rejects invalid ledgers and non-plain-object rows, and recordUsageRow rejects them before loading', async () => {
   const ledger = createLedger();
   const valid = { issue: 910, role: 'fixer', model: 'a', inputTokens: 4, outputTokens: 1, wallMs: 2, cost: 0.1, at: 1 };
-  for (const bad of [null, undefined, 1, 'abc', true, ['indexed'], false]) recordUsage(ledger, bad);
+  for (const bad of [null, undefined, 1, 'abc', true, ['indexed'], false]) {
+    assert.throws(
+      () => recordUsage(ledger, bad),
+      (err) => err instanceof TypeError && err.message === 'usage row must be a plain object',
+    );
+  }
+  assert.deepEqual(ledger.rows, []);
   recordUsage(ledger, valid);
   assert.deepEqual(ledger.rows, [valid]);
   assert.equal(issueTotals(ledger, 910).calls, 1);
+
+  for (const badLedger of [null, undefined, 0, 'bad', true, false, [], { rows: null }, { rows: {} }, { rows: 'no' }, { rows: { 0: valid } }]) {
+    assert.throws(
+      () => recordUsage(badLedger, valid),
+      (err) => err instanceof TypeError && err.message === 'usage ledger must be an object with a rows array',
+    );
+  }
+  assert.deepEqual(ledger.rows, [valid]);
 
   const missingRoot = join(tmpdir(), 'rt-ledger-missing-root-does-not-exist');
   for (const bad of [null, undefined, 1, 'abc', true, ['indexed']]) {
@@ -201,11 +218,18 @@ test('recordUsage ignores non-plain-object rows and recordUsageRow rejects them 
   }
 });
 
-test('rollup returns {} for unsupported group-by keys and ignores inherited prototype group values', () => {
+test('rollup rejects unsupported group-by keys and ignores inherited prototype group values', () => {
   const ledger = createLedger();
   recordUsage(ledger, { issue: 1, role: 'fixer', model: 'm', harness: 'pi', inputTokens: 2, outputTokens: 3, wallMs: 1, cost: 0, at: 1 });
-  for (const by of ['__proto__', 'constructor', 'toString', 'mode', 'valueOf', 'hasOwnProperty']) {
-    assert.deepEqual(rollup(ledger, by), {});
+  for (const by of ['__proto__', 'constructor', 'toString', 'mode', 'valueOf', 'hasOwnProperty', '', 1, null]) {
+    assert.throws(
+      () => rollup(ledger, by),
+      (err) => err instanceof TypeError && err.message === 'rollup key must be issue, harness, model, or role',
+    );
+    assert.throws(
+      () => rollup(null, by),
+      (err) => err instanceof TypeError && err.message === 'rollup key must be issue, harness, model, or role',
+    );
   }
 
   const inherited = Object.create({
@@ -240,8 +264,12 @@ test('rollup returns {} for unsupported group-by keys and ignores inherited prot
 test('tokensSince returns 0 for nullish options and non-numeric afterAt while preserving -Infinity', () => {
   const ledger = createLedger();
   recordUsage(ledger, { issue: 900, role: 'fixer', model: 'a', inputTokens: 10, outputTokens: 5, wallMs: 1, cost: 0, at: 1 });
+  recordUsage(ledger, { issue: 900, role: 'fixer', model: 'a', inputTokens: 99, outputTokens: 1, wallMs: 1, cost: 0, at: '2' });
+  recordUsage(ledger, { issue: 900, role: 'fixer', model: 'a', inputTokens: 99, outputTokens: 1, wallMs: 1, cost: 0, at: null });
   assert.equal(tokensSince(ledger, null), 0);
   assert.equal(tokensSince(ledger, undefined), 0);
+  assert.equal(tokensSince(ledger, ['900', 0]), 0);
+  assert.equal(tokensSince(ledger, 'opts'), 0);
   assert.equal(tokensSince(null, { issue: 900, afterAt: 0 }), 0);
   assert.equal(tokensSince({ rows: null }, { issue: 900, afterAt: -Infinity }), 0);
   for (const afterAt of [null, undefined, '0', '1', NaN, true, false, {}, []]) {
@@ -249,4 +277,6 @@ test('tokensSince returns 0 for nullish options and non-numeric afterAt while pr
   }
   assert.equal(tokensSince(ledger, { issue: 900, afterAt: Infinity }), 0);
   assert.equal(tokensSince(ledger, { issue: 900, afterAt: -Infinity }), 15);
+  assert.equal(tokensSince({ rows: 'no' }, { issue: 900, afterAt: -Infinity }), 0);
+  assert.equal(tokensSince(undefined, { issue: 900, afterAt: -Infinity }), 0);
 });
