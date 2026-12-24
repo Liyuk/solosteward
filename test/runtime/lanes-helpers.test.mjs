@@ -506,9 +506,38 @@ test('forge, git, fallback, and harness helpers guard malformed payloads and thr
     harnessFor() {
       return { name: 'bad', supportsJsonSchema: false, async run() { return { result: nil, tokens: sym }; } };
     },
-  }), makeLane(), 'fix', 'fixer', { worktree: '/tmp/wt\0', prompt: 'p\0', model: sym, timeoutSec: NaN });
+  }), makeLane(), 'fix', 'fixer', { worktree: '/tmp/wt', prompt: 'p\0', model: sym, timeoutSec: NaN });
   assert.equal(badOutcome.outcome.result.status, 'error');
   assert.equal(badOutcome.outcome.result.evidence.join('').includes('NaN'), false);
+
+  for (const worktree of ['/tmp/wt\0', '', '   ', '\t', sym, nil, 12, null, undefined]) {
+    let harnessCalls = 0;
+    const skipped = await runLaneHarness(harnessRuntime({
+      harnessFor() {
+        harnessCalls += 1;
+        return {
+          name: 'should-not-run',
+          supportsJsonSchema: false,
+          async run(request) {
+            harnessCalls += 1;
+            return { result: { status: 'ok', evidence: [request?.worktree ?? ''] } };
+          },
+        };
+      },
+    }), makeLane(), 'implement', 'implementer', {
+      role: 'implementer',
+      prompt: 'p',
+      worktree,
+      write: true,
+      model: 'm',
+      timeoutSec: 1,
+    });
+    assert.equal(harnessCalls, 0, `harness should be skipped for ${typeof worktree} worktree`);
+    assert.equal(skipped.outcome.result.status, 'error');
+    assert.equal(skipped.model, '');
+    assert.equal(JSON.stringify(skipped).includes('\0'), false);
+    assert.match(skipped.outcome.result.evidence.join(' '), /invalid worktree/);
+  }
   const thrownHarness = await runLaneHarness(harnessRuntime({
     harnessFor() { throw new TypeError('bad harness'); },
   }), makeLane(), 'review', 'reviewer', { role: 'reviewer', prompt: 'p', worktree: '/tmp', write: false, model: 'm', timeoutSec: 1 });

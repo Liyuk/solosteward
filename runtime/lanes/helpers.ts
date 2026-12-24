@@ -570,7 +570,10 @@ export async function runLaneHarness(
   const reqEffort = cleanString(requestRec.effort);
   const roleModel = cleanString(roleConfig.model);
   const roleEffort = cleanString(roleConfig.effort);
-  const worktree = cleanString(requestRec.worktree);
+  // Empty cwd is process.cwd(). Refuse blank, NUL, symbol, and other non-paths
+  // before harnessFor so a malformed worktree cannot run against the repo root.
+  const worktree = cleanPath(requestRec.worktree);
+  if (worktree == null || worktree.trim() === '') return failedHarness('invalid worktree');
   const effectiveRequest: HarnessRequest = {
     role: cleanString(requestRec.role) || cleanString(role),
     prompt: typeof requestRec.prompt === 'string' ? requestRec.prompt.replaceAll('\0', '') : '',
