@@ -406,3 +406,222 @@ test('splitOpenRequirements skips invalid issue numbers and preserves original g
   assert.equal(created.length, 1);
   assert.deepEqual(removedCalls, [{ issueNumber: 1650, labels: ['SS:GO', 'RT:GO'] }]);
 });
+
+test('parseSplitPayload deduplicates sanitized files before slicing to 5', () => {
+  const payload = parseSplitPayload(
+    roleResult([
+      JSON.stringify({
+        children: [
+          {
+            title: 'Deduped files',
+            body: 'Keep distinct paths',
+            files: [
+              '  a.ts  ',
+              'a.ts',
+              'a.ts\n',
+              '  a.ts',
+              'src/\tfoo.ts',
+              'src/ foo.ts',
+              'b.ts',
+              ' b.ts ',
+              'c.ts',
+              'd.ts',
+              'e.ts',
+              'f.ts',
+            ],
+          },
+        ],
+        ask: null,
+      }),
+    ]),
+  );
+
+  assert.deepEqual(payload.children[0].files, ['a.ts', 'src/ foo.ts', 'b.ts', 'c.ts', 'd.ts']);
+});
+
+test('childBody rejects non-plain-object child with TypeError', () => {
+  class ChildBag {}
+  for (const badChild of [
+    null,
+    undefined,
+    'child',
+    1,
+    0,
+    false,
+    true,
+    Symbol('child'),
+    1n,
+    [],
+    ['runtime/split.ts'],
+    () => {},
+    new Date(),
+    new ChildBag(),
+    new Map(),
+  ]) {
+    assert.throws(
+      () => childBody(1722, badChild),
+      (err) => err instanceof TypeError && err.message === 'child must be a plain object' && !/Cannot read properties/.test(err.message),
+    );
+  }
+
+  const rendered = childBody(1722, Object.assign(Object.create(null), {
+    body: 'Null proto child',
+    files: ['runtime/split.ts'],
+  }));
+  assert.equal(rendered, 'Parent: #1722\nFiles: runtime/split.ts\nNull proto child');
+});
+
+test('splitOpenRequirements rejects nullish and non-plain-object input with TypeError', async () => {
+  class InputBag {}
+  for (const badInput of [
+    null,
+    undefined,
+    0,
+    1,
+    '',
+    'input',
+    false,
+    true,
+    Symbol('input'),
+    1n,
+    [],
+    ['forge'],
+    () => {},
+    new Date(),
+    new InputBag(),
+    new Map(),
+  ]) {
+    await assert.rejects(
+      () => splitOpenRequirements(badInput),
+      (err) => err instanceof TypeError && err.message === 'split input must be a plain object',
+    );
+  }
+});
+
+test('splitOpenRequirements returns 0 when listIssues is not an array and ignores non-string labels and fields', async () => {
+  const config = defaultProjectConfig();
+  config.roles.splitter = { harness: 'command', model: 'any-model', command: 'fake' };
+  const harness = {
+    async run() {
+      throw new Error('harness should not run');
+    },
+  };
+  for (const listed of [null, undefined, {}, 'issues', 0, true, Symbol('issues'), { length: 1 }]) {
+    const filed = await splitOpenRequirements({
+      config,
+      forge: {
+        async listIssues() {
+          return listed;
+        },
+      },
+      harness,
+      worktree: tmpdir(),
+    });
+    assert.equal(filed, 0);
+  }
+
+  const prompts = [];
+  const enqueued = [];
+  const comments = [];
+  const hostileLabel = {
+    toString() {
+      throw new Error('label toString');
+    },
+  };
+  const forge = {
+    async listIssues() {
+      return [
+        null,
+        'open',
+        12,
+        [],
+        {
+          number: 1722,
+          state: 'open',
+          title: Symbol('title'),
+          body: Object.create(null),
+          labels: [
+            Symbol('ss:requirement'),
+            Object.create(null),
+            hostileLabel,
+            1,
+            { toString() { return 'ss:requirement'; } },
+            'ss:requirement',
+            'SS:GO',
+          ],
+        },
+        {
+          number: 1723,
+          state: 'open',
+          title: { toString() { return 'object title'; } },
+          body: 42,
+          labels: ['rt:requirement', 'rt:go'],
+        },
+      ];
+    },
+    async createIssue() {
+      throw new Error('createIssue should not run');
+    },
+    async removeLabels() {
+      throw new Error('removeLabels should not run');
+    },
+    async comment(issue, body) {
+      comments.push({ issue, body });
+    },
+    async addLabels() {},
+  };
+  const askEvidence = JSON.stringify({
+    children: [],
+    ask: { question: 'Proceed?', options: ['yes', 'no'], default: 'yes', timeout: '1h' },
+  });
+  const seen = [];
+  const safeHarness = {
+    async run(req) {
+      prompts.push(req.prompt);
+      seen.push(req.prompt);
+      return {
+        result: {
+          runId: 'split-hostile',
+          status: 'ok',
+          verdict: null,
+          head: null,
+          artifacts: [],
+          evidence: [askEvidence],
+          usage: null,
+        },
+        retryable: false,
+        tokens: { input: 1, output: 1, thinking: 0, cacheRead: 0, total: 2 },
+      };
+    },
+  };
+  const inbox = {
+    hasPending() {
+      return false;
+    },
+    enqueue(input) {
+      enqueued.push(input);
+      return input;
+    },
+  };
+
+  const filed = await splitOpenRequirements({
+    config,
+    forge,
+    harness: safeHarness,
+    worktree: tmpdir(),
+    inbox,
+    slug: 'split-hostile',
+  });
+  assert.equal(filed, 0);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /Issue #1722/);
+  assert.match(prompts[1], /Issue #1723/);
+  for (const prompt of prompts) {
+    assert.equal(prompt.endsWith('\n\n\n\n'), true);
+    assert.doesNotMatch(prompt, /object title|\[object Object\]|Symbol\(/);
+  }
+  assert.equal(enqueued.length, 2);
+  assert.deepEqual(enqueued.map((entry) => entry.title), ['', '']);
+  assert.equal(comments.length, 2);
+  assert.deepEqual(seen.map((prompt) => prompt.includes('Proceed?')), [false, false]);
+});

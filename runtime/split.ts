@@ -12,8 +12,36 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
+function assertPlainObject(value: unknown, message: string): void {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError(message);
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError(message);
+  }
+}
+
 function sanitizeSingleLine(value: unknown): string {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+}
+
+function asText(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function sanitizedFiles(value: unknown, limit?: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const files: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const file = sanitizeSingleLine(raw);
+    if (!file || seen.has(file)) continue;
+    seen.add(file);
+    files.push(file);
+    if (limit !== undefined && files.length >= limit) break;
+  }
+  return files;
 }
 
 export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; ask: Ask | null } {
@@ -42,14 +70,10 @@ export function parseSplitPayload(result: RoleResult): { children: ChildSpec[]; 
       const item = row as { title?: unknown; body?: unknown; files?: unknown; acceptance?: unknown };
       const title = sanitizeSingleLine(item.title);
       const body = typeof item.body === 'string' ? item.body.trim() : '';
-      const files = Array.isArray(item.files)
-        ? item.files
-            .map(sanitizeSingleLine)
-            .filter((file) => file.length > 0)
-        : [];
+      const files = sanitizedFiles(item.files, 5);
       const acceptance = sanitizeSingleLine(item.acceptance);
       if (!title) continue;
-      children.push(acceptance ? { title, body, files: files.slice(0, 5), acceptance } : { title, body, files: files.slice(0, 5) });
+      children.push(acceptance ? { title, body, files, acceptance } : { title, body, files });
     }
   }
   let ask: Ask | null = null;
@@ -73,6 +97,7 @@ export function childBody(parent: number, child: ChildSpec): string {
   if (!isPositiveSafeInteger(parent)) {
     throw new Error(`Invalid parent issue number: ${String(parent)}`);
   }
+  assertPlainObject(child, 'child must be a plain object');
   const body = typeof child.body === 'string' ? child.body : '';
   const rawFiles = Array.isArray(child.files) ? child.files : [];
   const cleanFiles = [...new Set(rawFiles.map(sanitizeSingleLine).filter((file) => file.length > 0))];
@@ -96,12 +121,15 @@ export async function splitOpenRequirements(input: {
   slug?: string;
   fallbackChain?: FallbackCandidate[];
 }): Promise<number> {
+  assertPlainObject(input, 'split input must be a plain object');
   let filed = 0;
   const issues = await input.forge.listIssues();
+  if (!Array.isArray(issues)) return 0;
   for (const issue of issues) {
-    if (!issue || issue.state !== 'open' || !isPositiveSafeInteger(issue.number)) continue;
+    if (!issue || typeof issue !== 'object' || Array.isArray(issue)) continue;
+    if (issue.state !== 'open' || !isPositiveSafeInteger(issue.number)) continue;
     const labels = Array.isArray(issue.labels)
-      ? issue.labels.map((label) => (typeof label === 'string' ? label : String(label)))
+      ? issue.labels.filter((label): label is string => typeof label === 'string')
       : [];
     const hasTag = (tag: string): boolean => {
       const ss = `ss:${tag}`.toLowerCase();
@@ -133,7 +161,7 @@ export async function splitOpenRequirements(input: {
       await postAsk(input.forge, issue.number, payload.ask, {
         inbox: input.inbox,
         slug: input.slug,
-        title: issue.title,
+        title: asText(issue.title),
       });
       continue;
     }
@@ -164,7 +192,7 @@ function splitterPrompt(issue: IssueCard): string {
     'Each child names the target files and is small enough for one lane.',
     'Reply with a RoleResult whose evidence[0] is JSON: {"children":[{"title":"","body":"","files":["path"]}],"ask":null}.',
     'Set ask only for an irreversible choice. ask is {"question","options","default","timeout"}.',
-    issue.title,
-    issue.body,
+    asText(issue.title),
+    asText(issue.body),
   ].join('\n\n');
 }
