@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   configRoot,
   deriveProjectId,
+  ensureProjectRoots,
   readProjectId,
   resolveProjectPaths,
   stateBase,
@@ -88,6 +92,122 @@ test('resolveProjectPaths ignores whitespace-only RTW_STATE_DIR for legacy pinne
   assert.equal(setPaths.layout, 'legacy-in-repo');
   assert.equal(setPaths.stateBase, explicitState);
   assert.equal(setPaths.anchorRoot, explicitState);
+});
+
+const isNotARepo = (err) => err instanceof Error && err.message === 'not a git work tree' && err.code === 'NOT_A_REPO';
+
+test('configRoot and stateBase fall back to homedir on blank home and trim padded home', () => {
+  const expectedConfig = resolve(homedir(), '.config', 'rtd');
+  const expectedState = resolve(homedir(), '.local', 'state', 'solosteward');
+  for (const home of ['', '   ', '\t\n ']) {
+    assert.equal(configRoot({}, home), expectedConfig);
+    assert.equal(stateBase({}, home), expectedState);
+    assert.equal(configRoot({ RTW_CONFIG_DIR: '  /custom/cfg  ' }, home), resolve('/custom/cfg'));
+    assert.equal(stateBase({ XDG_STATE_HOME: '  /xdg/state  ' }, home), join(resolve('/xdg/state'), 'solosteward'));
+  }
+  assert.equal(configRoot({}, '  /padded/home  '), resolve('/padded/home', '.config', 'rtd'));
+  assert.equal(stateBase({}, '  /padded/home  '), resolve('/padded/home', '.local', 'state', 'solosteward'));
+});
+
+test('resolveProjectPaths rejects blank workspace and blank or throwing git outputs', async (t) => {
+  const { base } = await setup(t);
+  const repo = join(base, 'repo');
+  const gitDir = join(repo, '.git');
+  await mkdir(gitDir, { recursive: true });
+  let calls = 0;
+  const countingGit = () => {
+    calls += 1;
+    return repo;
+  };
+  for (const workspace of ['', '   ', '\t\n']) {
+    calls = 0;
+    await assert.rejects(() => resolveProjectPaths({ workspace, env: {}, home: base, git: countingGit }), isNotARepo);
+    assert.equal(calls, 0);
+  }
+
+  const throwGit = () => {
+    throw new Error('git failed');
+  };
+  await assert.rejects(() => resolveProjectPaths({ workspace: repo, env: {}, home: base, git: throwGit }), isNotARepo);
+  await assert.rejects(
+    () => resolveProjectPaths({
+      workspace: repo,
+      env: {},
+      home: base,
+      git: (args) => (args[1] === '--show-toplevel' ? '   ' : gitDir),
+    }),
+    isNotARepo,
+  );
+  await assert.rejects(
+    () => resolveProjectPaths({
+      workspace: repo,
+      env: {},
+      home: base,
+      git: (args) => {
+        if (args[1] === '--show-toplevel') return repo;
+        throw new Error('common dir failed');
+      },
+    }),
+    isNotARepo,
+  );
+  await assert.rejects(
+    () => resolveProjectPaths({
+      workspace: repo,
+      env: {},
+      home: base,
+      git: (args) => (args[1] === '--show-toplevel' ? repo : '  '),
+    }),
+    isNotARepo,
+  );
+
+  const seen = [];
+  const paths = await resolveProjectPaths({
+    workspace: `  ${repo}  `,
+    env: {},
+    home: `  ${base}  `,
+    git: (args, cwd) => {
+      seen.push({ args, cwd });
+      return args[1] === '--show-toplevel' ? `  ${repo}\n` : `\t${gitDir}  `;
+    },
+  });
+  assert.equal(seen[0].cwd, repo);
+  assert.equal(paths.repoRoot, repo);
+  assert.equal(paths.stateBase, resolve(base, '.local', 'state', 'solosteward'));
+});
+
+test('readProjectId ignores inherited projectId', async (t) => {
+  const { base } = await setup(t);
+  const missing = await writeProjectFile(base, 'missing', JSON.stringify({ other: true }));
+  const own = await writeProjectFile(base, 'own', JSON.stringify({ projectId: 'mine' }));
+  const script = `
+    const { readProjectId } = await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, '../../runtime/project-paths.ts')).href)});
+    Object.prototype.projectId = 'inherited';
+    try {
+      const leaked = await readProjectId(${JSON.stringify(missing)});
+      const present = await readProjectId(${JSON.stringify(own)});
+      if (leaked !== undefined) throw new Error('inherited projectId leaked: ' + leaked);
+      if (present !== 'mine') throw new Error('own projectId missing: ' + present);
+    } finally {
+      delete Object.prototype.projectId;
+    }
+  `;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
+test('ensureProjectRoots ignores non-object and array limits', async (t) => {
+  const { base } = await setup(t);
+  const inRepoDir = join(base, 'in-repo');
+  const paths = { layout: 'legacy-in-repo', inRepoDir, projectId: 'pid' };
+  const limitsFile = join(inRepoDir, 'limits.json');
+  const ignored = [null, undefined, 'limits', 1, true, [], ['a'], Object.create({ inherited: 1 })];
+  for (const limits of ignored) {
+    await ensureProjectRoots(paths, { inRepo: true, limits });
+    assert.equal(existsSync(limitsFile), false);
+  }
+  const { written } = await ensureProjectRoots(paths, { inRepo: true, limits: { maxConcurrentWorkers: 1 } });
+  assert.equal(existsSync(limitsFile), true);
+  assert.ok(written.includes(limitsFile));
 });
 
 test('deriveProjectId strips trailing hyphens after 40-char truncation and trailing slashes before .git', () => {
