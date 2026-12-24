@@ -510,6 +510,43 @@ test('forge, git, fallback, and harness helpers guard malformed payloads and thr
   assert.equal(badOutcome.outcome.result.status, 'error');
   assert.equal(badOutcome.outcome.result.evidence.join('').includes('NaN'), false);
 
+  const symbolTokens = await runLaneHarness(harnessRuntime({
+    harnessFor() {
+      return {
+        name: 'sym-tokens',
+        supportsJsonSchema: false,
+        async run() {
+          return {
+            result: { runId: 'run-sym', status: 'ok', verdict: null, head: null, artifacts: [], evidence: ['kept'], usage: null },
+            tokens: sym,
+          };
+        },
+      };
+    },
+  }), makeLane(), 'implement', 'implementer', {
+    role: 'implementer', prompt: 'p', worktree: '/tmp/wt', write: true, model: 'm', timeoutSec: 1,
+  });
+  assert.equal(symbolTokens.outcome.tokens, null);
+  assert.equal(symbolTokens.outcome.result.evidence[0], 'kept');
+
+  const finiteTokens = await runLaneHarness(harnessRuntime({
+    harnessFor() {
+      return {
+        name: 'bad-numbers',
+        supportsJsonSchema: false,
+        async run() {
+          return {
+            result: { status: 'ok', evidence: [] },
+            tokens: { input: Number.NaN, output: '2', thinking: Infinity, cacheRead: -1, total: 4 },
+          };
+        },
+      };
+    },
+  }), makeLane(), 'implement', 'implementer', {
+    role: 'implementer', prompt: 'p', worktree: '/tmp/wt', write: true, model: 'm', timeoutSec: 1,
+  });
+  assert.deepEqual(finiteTokens.outcome.tokens, { step: '', input: 0, output: 0, thinking: 0, cacheRead: -1, total: 4 });
+
   for (const worktree of ['/tmp/wt\0', '', '   ', '\t', sym, nil, 12, null, undefined]) {
     let harnessCalls = 0;
     const skipped = await runLaneHarness(harnessRuntime({

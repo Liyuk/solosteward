@@ -193,7 +193,9 @@ function normalizeOutcome(outcome: unknown): HarnessOutcome | null {
       usage,
     },
     retryable: outcome.retryable === true,
-    tokens: tokenRecord(outcome.tokens),
+    // Missing or non-object tokens mean "no usage", not a measured zero.
+    // Callers such as stage receipts distinguish null from a zeroed TokenUse.
+    tokens: (isRecord(outcome.tokens) ? tokenRecord(outcome.tokens) : null) as HarnessOutcome['tokens'],
     ...(typeof outcome.effectiveHarness === 'string' && !outcome.effectiveHarness.includes('\0')
       ? { effectiveHarness: outcome.effectiveHarness }
       : {}),
