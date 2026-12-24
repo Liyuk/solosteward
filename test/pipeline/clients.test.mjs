@@ -1104,3 +1104,260 @@ process.exit(1);
   assert.deepEqual(await forge.listChildIssues(1), []);
 });
 
+const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const SHA_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+const SHA_C = 'cccccccccccccccccccccccccccccccccccccccc';
+const SHA_D = 'dddddddddddddddddddddddddddddddddddddddd';
+const SHA_E = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+
+test('findPullRequestForBranch returns null for a blank branch without calling gh and skips invalid pr hits', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'list') {
+  const head = args[args.indexOf('--head') + 1];
+  if (head === 'skip' || head === 'o:skip') {
+    writeFileSync(1, JSON.stringify([
+      null,
+      { number: 0, headRefOid: '${SHA_A}' },
+      { number: -2, headRefOid: '${SHA_A}' },
+      { number: 1.5, headRefOid: '${SHA_A}' },
+      { number: '3', headRefOid: '${SHA_A}' },
+      { number: 4, headRefOid: 'short' },
+      { number: 5, headRefOid: '${'g'.repeat(40)}' },
+      { number: 6, headRefOid: '${SHA_B}' },
+    ]));
+    process.exit(0);
+  }
+  if (head === 'all-bad' || head === 'o:all-bad') {
+    writeFileSync(1, JSON.stringify([{ number: 1, headRefOid: 'not-a-sha' }]));
+    process.exit(0);
+  }
+  writeFileSync(1, 'null');
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.equal(await forge.findPullRequestForBranch(''), null);
+  assert.equal(await forge.findPullRequestForBranch('   '), null);
+  assert.equal(await forge.findPullRequestForBranch('\n\t '), null);
+  assert.equal(existsSync(ghLog), false);
+  assert.equal(await forge.findPullRequestForBranch('not-array'), null);
+  assert.equal(await forge.findPullRequestForBranch('all-bad'), null);
+  assert.deepEqual(await forge.findPullRequestForBranch('skip'), { number: 6, headSha: SHA_B });
+  const heads = readLog(ghLog).filter((row) => row[0] === 'pr').map((row) => row[row.indexOf('--head') + 1]);
+  assert.equal(heads.includes(''), false);
+  assert.equal(heads.includes('   '), false);
+  assert.ok(heads.includes('not-array'));
+});
+
+test('getSquashCommitSha returns null for a null view or a non-40-hex merge oid', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'pr' && args[1] === 'view') {
+  const number = args[2];
+  if (number === '1') { writeFileSync(1, 'null'); process.exit(0); }
+  if (number === '2') { writeFileSync(1, JSON.stringify('nope')); process.exit(0); }
+  if (number === '3') { writeFileSync(1, JSON.stringify({ mergeCommit: { oid: 'short' } })); process.exit(0); }
+  if (number === '4') { writeFileSync(1, JSON.stringify({ mergeCommit: null })); process.exit(0); }
+  if (number === '5') { writeFileSync(1, JSON.stringify({})); process.exit(0); }
+  if (number === '6') { writeFileSync(1, JSON.stringify({ mergeCommit: { oid: '${SHA_C}' } })); process.exit(0); }
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.equal(await forge.getSquashCommitSha(1, SHA_A), null);
+  assert.equal(await forge.getSquashCommitSha(2, SHA_A), null);
+  assert.equal(await forge.getSquashCommitSha(3, SHA_A), null);
+  assert.equal(await forge.getSquashCommitSha(4, SHA_A), null);
+  assert.equal(await forge.getSquashCommitSha(5, SHA_A), null);
+  assert.equal(await forge.getSquashCommitSha(6, SHA_A), SHA_C);
+});
+
+test('defaultBranchContains rejects a non-40-hex commit without calling gh and tolerates a bad compare payload', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1]).includes('/git/ref/')) {
+  writeFileSync(1, JSON.stringify({ object: { sha: '${SHA_A}' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1]).includes('/compare/')) {
+  const path = String(args[1]);
+  if (path.includes('${SHA_B}')) { writeFileSync(1, 'null'); process.exit(0); }
+  if (path.includes('${SHA_C}')) { writeFileSync(1, JSON.stringify({})); process.exit(0); }
+  if (path.includes('${SHA_D}')) { writeFileSync(1, JSON.stringify({ status: 1 })); process.exit(0); }
+  if (path.includes('${SHA_E}')) { writeFileSync(1, JSON.stringify({ status: 'behind' })); process.exit(0); }
+  process.stderr.write('unexpected compare ' + path + '\\n');
+  process.exit(1);
+}
+process.exit(1);
+`;
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.equal(await forge.defaultBranchContains('not-a-sha'), false);
+  assert.equal(await forge.defaultBranchContains('abc'), false);
+  assert.equal(await forge.defaultBranchContains('a'.repeat(39)), false);
+  assert.equal(await forge.defaultBranchContains(''), false);
+  assert.equal(existsSync(ghLog), false);
+  assert.equal(await forge.defaultBranchContains(SHA_B), false);
+  assert.equal(await forge.defaultBranchContains(SHA_C), false);
+  assert.equal(await forge.defaultBranchContains(SHA_D), false);
+  assert.equal(await forge.defaultBranchContains(SHA_E), true);
+  const compares = readLog(ghLog).filter((row) => row[0] === 'api' && String(row[1]).includes('/compare/'));
+  assert.equal(compares.length, 4);
+  assert.equal(compares.some((row) => String(row[1]).includes('not-a-sha')), false);
+});
+
+test('getFailedCheckLog returns an empty string when the check-run payload is null or not an object', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1]).includes('check-runs/')) {
+  const path = String(args[1]);
+  if (path.endsWith('check-runs/1')) { writeFileSync(1, 'null'); process.exit(0); }
+  if (path.endsWith('check-runs/2')) { writeFileSync(1, JSON.stringify('nope')); process.exit(0); }
+  if (path.endsWith('check-runs/3')) { writeFileSync(1, '4'); process.exit(0); }
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.equal(await forge.getFailedCheckLog('1'), '');
+  assert.equal(await forge.getFailedCheckLog('2'), '');
+  assert.equal(await forge.getFailedCheckLog('3'), '');
+});
+
+test('listChildIssues skips rows whose body is not a string or whose number is not a positive safe integer', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'issue' && args[1] === 'list') {
+  const search = args[args.indexOf('--search') + 1] ?? '';
+  if (search.includes('Parent: #1')) { writeFileSync(1, '[]'); process.exit(0); }
+  writeFileSync(1, JSON.stringify([
+    null,
+    { number: 1, body: null, state: 'OPEN' },
+    { number: 2, state: 'OPEN' },
+    { number: 3, body: 12, state: 'OPEN' },
+    { number: 0, body: 'Parent: #1\\n', state: 'OPEN' },
+    { number: -4, body: 'Requirement: #1\\n', state: 'OPEN' },
+    { number: 1.5, body: 'Parent: #1\\n', state: 'OPEN' },
+    { number: '8', body: 'Parent: #1\\n', state: 'OPEN' },
+    { number: 9, body: 'Parent: #1\\n', state: 'OPEN' },
+    { number: 10, body: 'Requirement: #2\\n', state: 'OPEN' },
+  ]));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.deepEqual(await forge.listChildIssues(1), [{ number: 9, open: true }]);
+});
+
+test('repo() throws a clear error and does not cache a view when nameWithOwner or defaultBranchRef.name is invalid', async (t) => {
+  const badViews = [
+    null,
+    'nope',
+    { defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: '', defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: '   ', defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: 'owner', defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: 'o/r/extra', defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: 'o/', defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: '/r', defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: 'o / r', defaultBranchRef: { name: 'main' } },
+    { nameWithOwner: 'o/r', defaultBranchRef: { name: '' } },
+    { nameWithOwner: 'o/r', defaultBranchRef: { name: '   ' } },
+    { nameWithOwner: 'o/r' },
+    { nameWithOwner: 'o/r', defaultBranchRef: null },
+  ];
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+const bad = ${JSON.stringify(badViews)};
+if (args[0] === 'repo' && args[1] === 'view') {
+  const seen = readFileSync(log, 'utf8').trim().split('\\n').filter((line) => {
+    const row = JSON.parse(line);
+    return row[0] === 'repo' && row[1] === 'view';
+  }).length;
+  const payload = seen - 1 < bad.length ? bad[seen - 1] : { nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } };
+  writeFileSync(1, JSON.stringify(payload));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1]).includes('/check-runs')) {
+  writeFileSync(1, JSON.stringify({ check_runs: [null, 'ci', { name: 'ci', status: 'completed', conclusion: 'success', id: 7 }] }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  for (let i = 0; i < badViews.length; i += 1) {
+    await assert.rejects(() => forge.listCheckRuns('abc'), /GitHub repo view/);
+  }
+  const checks = await forge.listCheckRuns('abc');
+  assert.deepEqual(checks.map((check) => check.name), ['ci']);
+  assert.deepEqual(await forge.listCheckRuns('def'), checks);
+  const views = readLog(ghLog).filter((row) => row[0] === 'repo' && row[1] === 'view');
+  assert.equal(views.length, badViews.length + 1);
+});
+
+test('listOpenIssues and listIssueCards skip null rows and rows whose number is not a positive safe integer', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'issue' && args[1] === 'list') {
+  const cards = args.some((arg) => String(arg).includes('title'));
+  const rows = [
+    null,
+    { number: 0, title: 'zero', body: 'z', labels: [], state: 'OPEN' },
+    { number: -3, title: 'neg', body: 'n', labels: [], state: 'OPEN' },
+    { number: 1.5, title: 'float', body: 'f', labels: [], state: 'OPEN' },
+    { number: '4', title: 'str', body: 's', labels: [], state: 'OPEN' },
+    { number: 8, title: 'kept', body: 'ok', labels: [{ name: 'bug' }], createdAt: '2026-01-01T00:00:00Z', state: 'OPEN' },
+  ];
+  writeFileSync(1, JSON.stringify(cards ? rows : rows));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.deepEqual(await forge.listOpenIssues(), [{ number: 8, body: 'ok', labels: ['bug'] }]);
+  const cards = await forge.listIssueCards();
+  assert.deepEqual(cards.map((card) => card.number), [8]);
+  assert.equal(cards[0].title, 'kept');
+});
+
