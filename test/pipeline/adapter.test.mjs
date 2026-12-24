@@ -15,7 +15,7 @@ import {
   runImplementerPullRequest,
   validateRoleResult,
 } from '../../runtime/pipeline.ts';
-import { clipRedacted, HARNESS_ROWS } from '../../runtime/pipeline/adapter.ts';
+import { applyEnvelopeUsage, clipRedacted, HARNESS_ROWS } from '../../runtime/pipeline/adapter.ts';
 
 const BASE_SETTINGS = {
   version: 1,
@@ -720,4 +720,271 @@ test('envelope usage ignores negative counts and replaces negative reported usag
   });
   const badBoth = await badBothAdapter.run(defaultRequest(worktree));
   assert.equal(badBoth.status, 'error');
+});
+
+function activeTimeouts() {
+  return process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+}
+
+function throwsNoTypeError(fn) {
+  try {
+    fn();
+    return null;
+  } catch (err) {
+    assert.equal(err instanceof TypeError, false, err && err.message);
+    assert.doesNotMatch(String(err && err.message), /Cannot convert/);
+    return err;
+  }
+}
+
+test('appendCaptured ignores malformed chunks and non-string currents', () => {
+  assert.equal(appendCaptured(undefined, null), '');
+  assert.equal(appendCaptured(null, undefined), '');
+  assert.equal(appendCaptured(1, { toString() { throw new TypeError('nope'); } }), '');
+  assert.equal(appendCaptured(Symbol('x'), Buffer.from('no')), 'no');
+  assert.equal(appendCaptured(Object.create(null), 'kept'), 'kept');
+  assert.equal(appendCaptured('ab', null), 'ab');
+  assert.equal(appendCaptured('ab', undefined), 'ab');
+  assert.equal(appendCaptured('ab', 12), 'ab');
+  assert.equal(appendCaptured('ab', { toString() { return 'zz'; } }), 'ab');
+  assert.equal(appendCaptured('ab', Symbol('chunk')), 'ab');
+  assert.equal(appendCaptured('ab', 'cd'), 'abcd');
+  assert.equal(appendCaptured('ab', Buffer.from('cd')), 'abcd');
+  assert.equal(appendCaptured('ab', Uint8Array.from(Buffer.from('cd'))), 'abcd');
+  assert.equal(appendCaptured('ab', new Uint8Array()), 'ab');
+  const huge = 'x'.repeat(1024 * 1024 + 10);
+  assert.equal(appendCaptured(huge, null).length, 1024 * 1024);
+  assert.equal(appendCaptured('ab', 'c'.repeat(1024 * 1024)).length, 1024 * 1024);
+});
+
+test('validateRoleResult rejects arrays, non-plain objects, symbols, and coercible values', () => {
+  assert.equal(validateRoleResult(null), false);
+  assert.equal(validateRoleResult(undefined), false);
+  assert.equal(validateRoleResult('ok'), false);
+  assert.equal(validateRoleResult(1), false);
+  assert.equal(validateRoleResult(Symbol('ok')), false);
+  assert.doesNotThrow(() => validateRoleResult(Symbol('ok')));
+  assert.equal(validateRoleResult(Object.create(null)), false);
+  assert.doesNotThrow(() => validateRoleResult(Object.assign(Object.create(null), validResult())));
+  assert.equal(validateRoleResult(Object.assign(Object.create(null), validResult())), false);
+
+  class Box {}
+  assert.equal(validateRoleResult(Object.assign(new Box(), validResult())), false);
+
+  const nullUsage = Object.assign(Object.create(null), { input: 1, output: 2, parseOk: true });
+  assert.equal(validateRoleResult(validResult({ usage: nullUsage })), false);
+  assert.equal(validateRoleResult(validResult({ usage: new Box() })), false);
+  assert.equal(validateRoleResult(validResult({ status: Symbol('ok') })), false);
+  assert.equal(validateRoleResult(validResult({ status: Object.create(null) })), false);
+  assert.equal(validateRoleResult(validResult({ verdict: Symbol('pass') })), false);
+  assert.equal(validateRoleResult(validResult({ verdict: Object.create(null) })), false);
+  assert.equal(validateRoleResult(validResult({ verdict: { valueOf() { return 'pass'; } } })), false);
+  assert.equal(validateRoleResult(validResult({ usage: { input: Number.NaN, output: 1, parseOk: true } })), false);
+  assert.equal(validateRoleResult(validResult({ usage: { input: -0.1, output: 1, parseOk: true } })), false);
+  assert.equal(validateRoleResult(validResult({ usage: { input: '1', output: 2, parseOk: true } })), false);
+  assert.equal(validateRoleResult(validResult()), true);
+});
+
+test('assertDispatchTarget rejects malformed settings, roles, attempts, and row fields', () => {
+  const badSettings = [null, undefined, 1, 'settings', Symbol('settings'), [], Object.create(null)];
+  for (const settings of badSettings) {
+    const err = throwsNoTypeError(() => assertDispatchTarget(settings, 'implementer'));
+    assert.match(err.message, /unknown role/);
+  }
+
+  const rolesBad = [null, undefined, 1, 'roles', Symbol('roles'), []];
+  for (const roles of rolesBad) {
+    const err = throwsNoTypeError(() => assertDispatchTarget({ ...BASE_SETTINGS, roles }, 'implementer'));
+    assert.match(err.message, /unknown role/);
+  }
+
+  const nullRoles = Object.create(null);
+  nullRoles.roles = Object.create(null);
+  const missing = throwsNoTypeError(() => assertDispatchTarget(nullRoles, 'implementer'));
+  assert.match(missing.message, /unknown role/);
+
+  const protoRoles = Object.create({ implementer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' } });
+  const inherited = throwsNoTypeError(() => assertDispatchTarget({ ...BASE_SETTINGS, roles: protoRoles }, 'implementer'));
+  assert.match(inherited.message, /unknown role/);
+
+  for (const role of [Symbol('implementer'), Object.create(null), 1, null, undefined, ['implementer']]) {
+    const err = throwsNoTypeError(() => assertDispatchTarget(BASE_SETTINGS, role));
+    assert.match(err.message, /unknown role/);
+  }
+
+  for (const attempt of [null, 1, 'attempt', Symbol('attempt'), []]) {
+    const err = throwsNoTypeError(() => assertDispatchTarget(BASE_SETTINGS, 'implementer', attempt));
+    assert.match(err.message, /invalid dispatch attempt/);
+  }
+
+  const symbolAttempt = throwsNoTypeError(() => assertDispatchTarget(BASE_SETTINGS, 'implementer', { harness: Symbol('codex') }));
+  assert.match(symbolAttempt.message, /refusing/);
+  const dictAttempt = throwsNoTypeError(() => assertDispatchTarget(BASE_SETTINGS, 'implementer', { model: Object.create(null) }));
+  assert.match(dictAttempt.message, /refusing/);
+
+  const dictRoles = Object.assign(Object.create(null), {
+    implementer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+  });
+  assert.deepEqual(assertDispatchTarget({ roles: dictRoles }, 'implementer'), {
+    harness: 'grok',
+    model: 'composer-2.5',
+  });
+
+  for (const harness of [1, Symbol('grok'), Object.create(null), '', '   ', null]) {
+    const settings = structuredClone(BASE_SETTINGS);
+    settings.roles.implementer = { mode: 'dispatch', harness, model: 'composer-2.5' };
+    const err = throwsNoTypeError(() => assertDispatchTarget(settings, 'implementer'));
+    assert.match(err.message, /requires a harness/);
+  }
+  for (const model of [1, Symbol('m'), Object.create(null), '', '\t', null]) {
+    const settings = structuredClone(BASE_SETTINGS);
+    settings.roles.implementer = { mode: 'dispatch', harness: 'grok', model };
+    const err = throwsNoTypeError(() => assertDispatchTarget(settings, 'implementer'));
+    assert.match(err.message, /requires a model/);
+  }
+
+  const native = structuredClone(BASE_SETTINGS);
+  native.roles.implementer = { mode: 'native' };
+  assert.throws(() => assertDispatchTarget(native, 'implementer'), /is not dispatch/);
+});
+
+test('clipRedacted rejects non-string text and non-numeric max without throwing', () => {
+  for (const text of [null, undefined, 1, Symbol('x'), Object.create(null), Buffer.from('not-text'), ['not-a-string']]) {
+    assert.equal(clipRedacted(text, 10), '');
+    assert.doesNotThrow(() => clipRedacted(text, 0));
+  }
+  assert.equal(clipRedacted('  hello  ', 0), '');
+  assert.equal(clipRedacted('hello', '3'), 'hello');
+  assert.equal(clipRedacted('hello', null), 'hello');
+  assert.equal(clipRedacted('hello', undefined), 'hello');
+  assert.equal(clipRedacted('hello', { valueOf() { return 1; } }), 'hello');
+  assert.equal(clipRedacted('hello', Number.NaN), 'hello');
+  assert.equal(clipRedacted('hello', Number.POSITIVE_INFINITY), 'hello');
+});
+
+test('applyEnvelopeUsage treats non-finite or negative reported usage as missing', () => {
+  const filled = validResult({ usage: { input: Number.NaN, output: 2, parseOk: false } });
+  applyEnvelopeUsage(filled, { input_tokens: 9, output_tokens: 4 });
+  assert.deepEqual(filled.usage, { input: 9, output: 4, parseOk: true });
+
+  const infinite = validResult({ usage: { input: Number.POSITIVE_INFINITY, output: -1, parseOk: true } });
+  applyEnvelopeUsage(infinite, { input_tokens: 3, output_tokens: 1 });
+  assert.deepEqual(infinite.usage, { input: 3, output: 1, parseOk: true });
+
+  const kept = validResult({ usage: { input: 5, output: 6, parseOk: false } });
+  applyEnvelopeUsage(kept, { input_tokens: 1, output_tokens: 1 });
+  assert.deepEqual(kept.usage, { input: 5, output: 6, parseOk: false });
+
+  const zeros = validResult({ usage: { input: 0, output: 0, parseOk: false } });
+  applyEnvelopeUsage(zeros, { input_tokens: 8, output_tokens: 2 });
+  assert.deepEqual(zeros.usage, { input: 8, output: 2, parseOk: true });
+
+  for (const usage of [null, undefined, [], 1, Symbol('u'), Object.create(null), { input_tokens: -1, output_tokens: 4 }, { input_tokens: Number.NaN, output_tokens: 4 }, { input_tokens: 2, output_tokens: Number.POSITIVE_INFINITY }, { input_tokens: '2', output_tokens: 4 }]) {
+    const role = validResult({ usage: null });
+    assert.doesNotThrow(() => applyEnvelopeUsage(role, usage));
+    assert.equal(role.usage, null);
+  }
+
+  assert.doesNotThrow(() => applyEnvelopeUsage(null, { input_tokens: 1, output_tokens: 1 }));
+  assert.doesNotThrow(() => applyEnvelopeUsage(Object.create(null), { input_tokens: 1, output_tokens: 1 }));
+  const inherited = Object.create({ input_tokens: 9, output_tokens: 9 });
+  const missingOwn = validResult({ usage: null });
+  applyEnvelopeUsage(missingOwn, inherited);
+  assert.equal(missingOwn.usage, null);
+});
+
+test('createAdapter and run reject malformed deps and requests without timer leaks', async () => {
+  const worktree = await makeWorktree();
+  const native = { run: async () => validResult() };
+  const spawn = mockSpawn(async () => ({ code: 0 }));
+  for (const deps of [null, undefined, 1, 'deps', Symbol('deps'), [], Object.create(null)]) {
+    const err = throwsNoTypeError(() => createAdapter(deps));
+    assert.match(err.message, /requires deps|requires spawn|requires settings|requires native/);
+  }
+  assert.throws(() => createAdapter({ settings: BASE_SETTINGS, native, grokCommand: 'grok' }), /requires spawn/);
+  assert.throws(() => createAdapter({ settings: BASE_SETTINGS, native, spawn: 'nope' }), /requires spawn/);
+  assert.throws(() => createAdapter({ settings: BASE_SETTINGS, native, spawn: {} }), /requires spawn/);
+  assert.throws(() => createAdapter({ spawn, native }), /requires settings/);
+  assert.throws(() => createAdapter({ settings: null, native, spawn }), /requires settings/);
+  assert.throws(() => createAdapter({ settings: [], native, spawn }), /requires settings/);
+  assert.throws(() => createAdapter({ settings: BASE_SETTINGS, spawn }), /requires native/);
+  assert.throws(() => createAdapter({ settings: BASE_SETTINGS, spawn, native: {} }), /requires native\.run/);
+  assert.throws(() => createAdapter({ settings: BASE_SETTINGS, spawn, native: { run: 'nope' } }), /requires native\.run/);
+
+  const adapter = createAdapter({ settings: BASE_SETTINGS, native, spawn, grokCommand: 'grok' });
+  let nativeCalls = 0;
+  const nativeAdapter = createAdapter({
+    settings: {
+      ...BASE_SETTINGS,
+      roles: { ...BASE_SETTINGS.roles, implementer: { mode: 'native' } },
+    },
+    native: { run: async () => { nativeCalls += 1; return validResult(); } },
+    spawn,
+  });
+  for (const request of [null, undefined, 1, 'req', Symbol('req'), []]) {
+    await assert.rejects(() => adapter.run(request), /request object/);
+  }
+  await assert.rejects(() => adapter.run(Object.create(null)), /prompt must be a string/);
+  await assert.rejects(() => adapter.run(defaultRequest(worktree, { prompt: 1 })), /prompt must be a string/);
+  await assert.rejects(() => adapter.run(defaultRequest(worktree, { prompt: Object.create(null) })), /prompt must be a string/);
+  await assert.rejects(() => adapter.run(defaultRequest(worktree, { prompt: Symbol('p') })), /prompt must be a string/);
+  await assert.rejects(() => nativeAdapter.run(defaultRequest(worktree, { worktree: '   ' })), /worktree/);
+  await assert.rejects(() => nativeAdapter.run(defaultRequest(worktree, { worktree: 'ok\0no' })), /NUL/);
+  await assert.rejects(() => nativeAdapter.run(defaultRequest(worktree, { worktree: 4 })), /worktree/);
+  for (const timeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '30', null, Symbol('t')]) {
+    await assert.rejects(() => adapter.run(defaultRequest(worktree, { timeoutMs })), /timeoutMs/);
+  }
+  await assert.rejects(() => adapter.run(defaultRequest(worktree, { maxTurns: Symbol('n') })), /maxTurns/);
+  await assert.rejects(() => adapter.run(defaultRequest(worktree, { maxTurns: Number.NaN })), /maxTurns/);
+  assert.equal(nativeCalls, 0);
+
+  const before = activeTimeouts();
+  const throwing = createAdapter({
+    settings: BASE_SETTINGS,
+    native,
+    spawn: () => { throw new Error('spawn failed'); },
+    grokCommand: 'grok',
+  });
+  await assert.rejects(() => throwing.run(defaultRequest(worktree, { timeoutMs: 60_000 })), /spawn failed/);
+  const nullSpawn = createAdapter({
+    settings: BASE_SETTINGS,
+    native,
+    spawn: () => null,
+    grokCommand: 'grok',
+  });
+  await assert.rejects(() => nullSpawn.run(defaultRequest(worktree, { timeoutMs: 60_000 })), /invalid handle/);
+  const bareSpawn = createAdapter({
+    settings: BASE_SETTINGS,
+    native,
+    spawn: () => ({}),
+    grokCommand: 'grok',
+  });
+  await assert.rejects(() => bareSpawn.run(defaultRequest(worktree, { timeoutMs: 60_000 })), /invalid handle/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(activeTimeouts(), before);
+
+  let killed = false;
+  const huge = createAdapter({
+    settings: BASE_SETTINGS,
+    native,
+    spawn: () => {
+      const listeners = { close: [], error: [] };
+      const stdoutListeners = [];
+      const child = {
+        stdout: { on(event, fn) { if (event === 'data') stdoutListeners.push(fn); } },
+        stderr: { on() {} },
+        on(event, fn) { listeners[event]?.push(fn); },
+        kill() { killed = true; },
+      };
+      setTimeout(() => {
+        for (const fn of stdoutListeners) fn(Buffer.from(JSON.stringify(validResult())));
+        for (const fn of listeners.close) fn(0, null);
+      }, 30);
+      return child;
+    },
+    grokCommand: 'grok',
+  });
+  const hugeResult = await huge.run(defaultRequest(worktree, { timeoutMs: 2 ** 40 }));
+  assert.equal(hugeResult.status, 'ok');
+  assert.equal(killed, false);
 });
