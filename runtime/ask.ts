@@ -26,8 +26,13 @@ function isOwnerReplyComment(body: unknown): boolean {
   return !SYSTEM_COMMENT_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
 }
 
+function isRow(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 /** Same sanitized ask that formatAsk posts and postAsk enqueues. */
 function normalizeAsk(ask: Ask): Ask {
+  if (!isRow(ask)) throw new TypeError('ask must be a plain object');
   const question = sanitizeSingleLine(ask.question);
   const defaultOption = sanitizeSingleLine(ask.defaultOption);
   const cleanOptions = (Array.isArray(ask.options) ? ask.options : [])
@@ -85,10 +90,6 @@ type AskComment = {
   createdAt?: unknown;
 };
 
-function isRow(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function asAskIssue(value: unknown): AskIssue | null {
   if (!isRow(value) || value.state !== 'open' || !Array.isArray(value.labels)) return null;
   if (typeof value.number !== 'number' || !Number.isFinite(value.number)) return null;
@@ -108,19 +109,23 @@ export async function postAsk(
   const normalized = normalizeAsk(ask);
   await forge.comment(issue, formatAsk(normalized));
   await forge.addLabels(issue, ['ss:ask']);
-  const nowMs = options?.now?.();
+  const now = options?.now;
+  const nowMs = typeof now === 'function' ? now() : undefined;
   const createdAt = typeof nowMs === 'number' && Number.isFinite(nowMs) && Math.abs(nowMs) <= MAX_DATE_MS
     ? new Date(nowMs).toISOString()
     : undefined;
-  options?.inbox?.enqueue({
-    kind: 'ask',
-    issue,
-    slug: options.slug,
-    laneId: options.laneId,
-    title: options.title,
-    ask: normalized,
-    createdAt,
-  });
+  const inbox = options?.inbox;
+  if (inbox && typeof inbox.enqueue === 'function') {
+    inbox.enqueue({
+      kind: 'ask',
+      issue,
+      slug: options?.slug,
+      laneId: options?.laneId,
+      title: options?.title,
+      ask: normalized,
+      createdAt,
+    });
+  }
 }
 
 export async function settleAsks(forge: LaneForge, now: number): Promise<number> {

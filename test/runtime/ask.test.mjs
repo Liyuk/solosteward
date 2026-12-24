@@ -327,3 +327,155 @@ test('settleAsks skips malformed issue and comment rows and ignores non-string c
   assert.deepEqual(forge.postedComments.map((entry) => entry.number), [41]);
   assert.equal(forge.postedComments[0].body, 'Resolved: default\nblock');
 });
+
+test('formatAsk rejects nullish, primitive, and array inputs with TypeError', () => {
+  const samples = [
+    null,
+    undefined,
+    'ask',
+    '',
+    0,
+    1,
+    false,
+    true,
+    Symbol('ask'),
+    1n,
+    [],
+    ['continue', 'block'],
+  ];
+  for (const ask of samples) {
+    assert.throws(
+      () => formatAsk(ask),
+      (err) => err instanceof TypeError && err.message === 'ask must be a plain object' && !/Cannot read properties/.test(err.message),
+      `expected TypeError for ${typeof ask}`,
+    );
+  }
+
+  const nullProto = Object.assign(Object.create(null), {
+    question: 'Proceed?',
+    options: ['continue'],
+    defaultOption: 'continue',
+    timeout: '1h',
+  });
+  assert.equal(formatAsk(nullProto).split('\n')[0], 'Question: Proceed?');
+});
+
+test('postAsk tolerates nullish or non-object options and non-function now or enqueue', async () => {
+  const ask = { question: 'Proceed?', options: ['continue', 'block'], defaultOption: 'block', timeout: '1h' };
+  const badOptions = [null, undefined, 0, 1, false, true, '', 'opts', Symbol('opts'), 1n];
+  for (const options of badOptions) {
+    const issue = { number: 51, title: 'Bad options', body: '', labels: [], state: 'open' };
+    const forge = makeForge({ issues: [issue] });
+    await postAsk(forge, 51, ask, options);
+    assert.equal(forge.postedComments.length, 1);
+    assert.equal(issue.labels.includes('ss:ask'), true);
+  }
+
+  const nonFunctionNow = [null, undefined, 0, 1, 'now', false, {}, [], Symbol('now')];
+  for (const now of nonFunctionNow) {
+    const issue = { number: 52, title: 'Bad now', body: '', labels: [], state: 'open' };
+    const forge = makeForge({ issues: [issue] });
+    const enqueued = [];
+    await postAsk(forge, 52, ask, {
+      now,
+      slug: 'proj',
+      inbox: {
+        enqueue(entry) {
+          enqueued.push(entry);
+          return entry;
+        },
+      },
+    });
+    assert.equal(enqueued.length, 1);
+    assert.equal(enqueued[0].createdAt, undefined);
+    assert.equal(enqueued[0].slug, 'proj');
+    assert.equal(forge.postedComments.length, 1);
+  }
+
+  const nonFunctionEnqueue = [null, undefined, 0, 1, 'enqueue', false, {}, [], Symbol('enqueue')];
+  for (const enqueue of nonFunctionEnqueue) {
+    const issue = { number: 53, title: 'Bad enqueue', body: '', labels: [], state: 'open' };
+    const forge = makeForge({ issues: [issue] });
+    await postAsk(forge, 53, ask, {
+      now: () => Date.parse('2026-05-01T12:00:00.000Z'),
+      inbox: { enqueue },
+    });
+    assert.equal(forge.postedComments.length, 1);
+    assert.equal(issue.labels.includes('ss:ask'), true);
+  }
+
+  const issue = { number: 54, title: 'Bad inbox', body: '', labels: [], state: 'open' };
+  const forge = makeForge({ issues: [issue] });
+  const badInboxes = [null, undefined, 0, 1, 'inbox', false, Symbol('inbox')];
+  for (const inbox of badInboxes) {
+    await postAsk(forge, 54, ask, { inbox, now: () => 1 });
+  }
+  assert.equal(forge.postedComments.length, badInboxes.length);
+  assert.equal(issue.labels.includes('ss:ask'), true);
+});
+
+test('settleAsks returns 0 for non-array listIssues and skips non-array listComments', async () => {
+  const ask = { question: 'Proceed?', options: ['continue', 'block'], defaultOption: 'block', timeout: '1h' };
+  for (const issues of [null, undefined, {}, 'issues', 1, Symbol('issues'), Object.create(null)]) {
+    const forge = {
+      async listIssues() {
+        return issues;
+      },
+      async listComments() {
+        throw new Error('listComments should not run');
+      },
+      async comment() {
+        throw new Error('comment should not run');
+      },
+      async addLabels() {
+        throw new Error('addLabels should not run');
+      },
+      async removeLabels() {
+        throw new Error('removeLabels should not run');
+      },
+    };
+    assert.equal(await settleAsks(forge, Date.parse('2026-06-01T00:00:00.000Z')), 0);
+  }
+
+  const issue = { number: 61, title: 'Bad comments', body: '', labels: ['ss:ask'], state: 'open' };
+  const forge = makeForge({ issues: [issue] });
+  const listed = [null, undefined, {}, 'comments', 2, Symbol('comments'), Object.create(null), { length: 1, 0: { body: formatAsk(ask), createdAt: '2020-01-01T00:00:00.000Z' } }];
+  for (const comments of listed) {
+    forge.listComments = async () => comments;
+    assert.equal(await settleAsks(forge, Date.parse('2026-06-01T00:00:00.000Z')), 0);
+  }
+  assert.equal(issue.labels.includes('ss:ask'), true);
+  assert.equal(forge.postedComments.length, 0);
+});
+
+test('settleAsks does not throw when ask createdAt is a Symbol or null-prototype object', async () => {
+  const askBody = formatAsk({
+    question: 'Proceed?',
+    options: ['continue', 'block'],
+    defaultOption: 'continue',
+    timeout: '1h',
+  });
+  const symbolIssue = { number: 71, title: 'Symbol stamp', body: '', labels: ['ss:ask'], state: 'open' };
+  const nullProtoIssue = { number: 72, title: 'Null proto stamp', body: '', labels: ['rt:ask'], state: 'open' };
+  const validIssue = { number: 73, title: 'Valid after junk', body: '', labels: ['ss:ask'], state: 'open' };
+  const nullProtoComment = Object.assign(Object.create(null), {
+    body: askBody,
+    createdAt: Object.create(null),
+  });
+  const commentsByIssue = new Map([
+    [71, [null, Object.create(null), { body: askBody, createdAt: Symbol('createdAt') }]],
+    [72, [nullProtoComment, { body: Object.create(null) }]],
+    [73, [{ body: askBody, createdAt: '2020-01-01T00:00:00.000Z' }]],
+  ]);
+  const forge = makeForge({
+    issues: [null, symbolIssue, 'nope', nullProtoIssue, validIssue],
+    commentsByIssue,
+  });
+
+  assert.equal(await settleAsks(forge, Date.parse('2026-06-01T00:00:00.000Z')), 1);
+  assert.equal(symbolIssue.labels.includes('ss:ask'), true);
+  assert.equal(nullProtoIssue.labels.includes('rt:ask'), true);
+  assert.equal(validIssue.labels.includes('ss:ask'), false);
+  assert.equal(forge.postedComments.length, 1);
+  assert.equal(forge.postedComments[0].number, 73);
+});
