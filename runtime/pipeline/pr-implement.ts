@@ -5,9 +5,10 @@ import {
   implementerGeneration,
   INBOX_KIND,
   type ForgeClient,
+  type ForgeIssue,
   type GitClient,
 } from '../intake.ts';
-import type { AdapterNativeRunner, ProcessSpawn } from '../types.ts';
+import type { AdapterNativeRunner, ProcessSpawn, RoleResult } from '../types.ts';
 import { createAdapter } from './adapter.ts';
 import { DEFAULT_IMPLEMENTER_ATTEMPTS } from './doctor.ts';
 import {
@@ -21,6 +22,9 @@ import {
 import { runFixerForRedHead, runReviewerPullRequest } from './pr-fix-review.ts';
 import type { RunContext } from './types.ts';
 
+const FORGE_METHODS = ['getIssue', 'findPullRequestForBranch', 'createPullRequest'] as const;
+const GIT_METHODS = ['ensureWorktree', 'pushBranch'] as const;
+
 function implementerStepId(issueNumber: number, generation: number): string {
   return generation === 0 ? `implementer:issue:${issueNumber}` : `implementer:issue:${issueNumber}:${generation}`;
 }
@@ -33,11 +37,52 @@ function implementerBlockId(issueNumber: number, generation: number): string {
   return generation === 0 ? `block:implementer:${issueNumber}` : `block:implementer:${issueNumber}:${generation}`;
 }
 
-function normalizeImplementerCap(raw: unknown): number {
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 1) {
-    return DEFAULT_IMPLEMENTER_ATTEMPTS;
-  }
-  return Math.floor(raw);
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isPresentObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasFunctions(value: Record<string, unknown>, names: readonly string[]): boolean {
+  return names.every((name) => typeof value[name] === 'function');
+}
+
+/** Undefined means "use the default". Any other non-positive-safe-integer is rejected. */
+function resolveImplementerAttempts(raw: unknown): number | null {
+  if (raw === undefined) return DEFAULT_IMPLEMENTER_ATTEMPTS;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) return null;
+  return raw;
+}
+
+function isPositiveFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function normalizeWorktreePath(value: unknown): string {
+  if (typeof value !== 'string' || value.includes('\0')) return '';
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : '';
+}
+
+function isUsableIssue(value: unknown): value is ForgeIssue {
+  return isPresentObject(value);
+}
+
+function adapterResultOrFailure(value: unknown): RoleResult {
+  if (isPresentObject(value)) return value as unknown as RoleResult;
+  return {
+    runId: '',
+    status: 'error',
+    verdict: null,
+    head: null,
+    artifacts: [],
+    evidence: [],
+    usage: null,
+  };
 }
 
 async function blockImplementerAtCap(
@@ -62,16 +107,30 @@ async function blockImplementerAtCap(
 }
 
 export async function runImplementerPullRequest(ctx: RunContext, issueNumber: number): Promise<void> {
+  if (!isPlainObject(ctx)) return;
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) return;
   const rawWorkspace = ctx.workspace;
-  if (typeof rawWorkspace !== 'string') return;
+  if (typeof rawWorkspace !== 'string' || rawWorkspace.includes('\0')) return;
   const workspace = rawWorkspace.trim();
   if (!workspace) return;
-  const runCtx = workspace === rawWorkspace ? ctx : { ...ctx, workspace };
-  const forge = runCtx.forge as ForgeClient;
-  const git = runCtx.git as GitClient;
+
+  const forgeRaw = ctx.forge;
+  const gitRaw = ctx.git;
+  const settingsRaw = ctx.settings;
+  if (!isPresentObject(forgeRaw) || !hasFunctions(forgeRaw, FORGE_METHODS)) return;
+  if (!isPresentObject(gitRaw) || !hasFunctions(gitRaw, GIT_METHODS)) return;
+  if (!isPresentObject(settingsRaw)) return;
+  const limits = settingsRaw.limits;
+  if (!isPresentObject(limits)) return;
+  const cap = resolveImplementerAttempts(limits.implementerAttempts);
+  if (cap == null) return;
+
+  const runCtx = (workspace === rawWorkspace ? ctx : { ...ctx, workspace }) as RunContext;
+  const forge = forgeRaw as unknown as ForgeClient;
+  const git = gitRaw as unknown as GitClient;
   const spawn = runCtx.spawn as ProcessSpawn;
   const native = runCtx.native as AdapterNativeRunner;
+  const settings = runCtx.settings;
 
   const inbox = openInbox(workspace);
   const branch = issueBranchName(issueNumber);
@@ -84,31 +143,32 @@ export async function runImplementerPullRequest(ctx: RunContext, issueNumber: nu
     inbox,
     { id: `worktree:issue:${issueNumber}`, kind: 'worktree', body: { issue: issueNumber, branch } },
     async () => {
-      const ensured = await git.ensureWorktree(issueNumber, branch);
-      worktreePath = typeof ensured === 'string' ? ensured.trim() : '';
+      worktreePath = normalizeWorktreePath(await git.ensureWorktree(issueNumber, branch));
     },
   );
   if (!worktreePath) {
-    const ensured = await git.ensureWorktree(issueNumber, branch);
-    worktreePath = typeof ensured === 'string' ? ensured.trim() : '';
+    worktreePath = normalizeWorktreePath(await git.ensureWorktree(issueNumber, branch));
   }
   if (!worktreePath) return;
 
-  if (generation > 0 && git.resetToDefaultHead) {
+  if (generation > 0 && typeof git.resetToDefaultHead === 'function') {
     const reset = git.resetToDefaultHead;
-    await runJournalStep(
-      inbox,
-      { id: `worktree:reset:${issueNumber}:${generation}`, kind: 'worktree_reset', body: { issue: issueNumber, branch, generation } },
-      async () => {
-        const next = await reset(issueNumber, branch);
-        const trimmed = typeof next === 'string' ? next.trim() : '';
-        if (trimmed) worktreePath = trimmed;
-      },
-    );
+    const resetId = `worktree:reset:${issueNumber}:${generation}`;
+    if (!inbox.applied(resetId)) {
+      if (!inbox.row(resetId)) {
+        inbox.append({
+          id: resetId,
+          kind: 'worktree_reset',
+          body: { issue: issueNumber, branch, generation },
+        });
+      }
+      const nextPath = normalizeWorktreePath(await reset(issueNumber, branch));
+      if (!nextPath) return;
+      worktreePath = nextPath;
+      inbox.markApplied(resetId);
+    }
   }
 
-  const settings = runCtx.settings;
-  const cap = normalizeImplementerCap(settings.limits.implementerAttempts);
   const implId = implementerStepId(issueNumber, generation);
 
   if (!skipImplementer) {
@@ -118,28 +178,32 @@ export async function runImplementerPullRequest(ctx: RunContext, issueNumber: nu
       return;
     }
 
+    if (!inbox.applied(implId)) {
+      if (!isPositiveFinite(limits.cycleDeadlineMs) || !isPositiveFinite(limits.maxTurns)) return;
+    }
+
     const issue = await forge.getIssue(issueNumber);
-    if (!issue) return;
+    if (!isUsableIssue(issue)) return;
     const adapter = createAdapter({
       settings,
       native,
       spawn,
       grokCommand: 'grok',
-      parentEnv: ctx.parentEnv,
+      parentEnv: runCtx.parentEnv,
     });
 
     if (!inbox.applied(implId)) {
       if (!inbox.row(implId)) {
         inbox.append({ id: implId, kind: 'implementer', body: { issue: issueNumber, branch } });
       }
-      const result = await adapter.run({
+      const result = adapterResultOrFailure(await adapter.run({
         role: 'implementer',
         prompt: buildPrompt(issue),
         worktree: worktreePath,
         timeoutMs: settings.limits.cycleDeadlineMs,
         maxTurns: settings.limits.maxTurns,
         write: true,
-      });
+      }));
       if (result.status !== 'ok') {
         const priorFails = implementerFailsSinceReset(inbox, issueNumber);
         inbox.append({
