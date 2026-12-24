@@ -44,10 +44,8 @@ export function decide(input: unknown): DecisionResult {
   switch (data.decision) {
     case 'done': {
       const validPr = typeof data.pr === 'number'
-        ? Number.isFinite(data.pr) && data.pr > 0
-        : typeof data.pr === 'string'
-          ? data.pr.trim().length > 0
-          : Boolean(data.pr);
+        ? Number.isSafeInteger(data.pr) && data.pr > 0
+        : typeof data.pr === 'string' && data.pr.trim().length > 0;
       if (!validPr || data.ciGreen !== true || data.reviewAccepted !== true) {
         throw new IllegalTransitionError('DONE_NOT_READY', 'done needs a PR, green CI and an accepted review');
       }
@@ -84,18 +82,32 @@ export function decide(input: unknown): DecisionResult {
  * Rule-based `production` detection. Config (per repo, optional): `productionLabels` (default deploy/production/live),
  * `bodyPatterns` (regex sources), `diffPrefixes` (path prefixes). A match yields `ask`/`production`, otherwise `continue`.
  */
+const asRecord = (value: unknown): Record<string, unknown> =>
+  typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
+
+const asList = (value: unknown): readonly unknown[] => (Array.isArray(value) ? value : []);
+
 export function classifyPause(
-  { labels = [], body = '', diffPaths = [] }: { labels?: string[]; body?: string; diffPaths?: string[] } = {},
+  input: { labels?: string[]; body?: string; diffPaths?: string[] } = {},
   config: { productionLabels?: readonly string[]; bodyPatterns?: string[]; diffPrefixes?: string[] } = {},
 ): { decision: 'ask'; category: 'production'; rule: string } | { decision: 'continue' } {
-  const { productionLabels = DEFAULT_PRODUCTION_LABELS, bodyPatterns = [], diffPrefixes = [] } = config;
+  const safeInput = asRecord(input);
+  const safeConfig = asRecord(config);
+  const labels = asList(safeInput.labels);
+  const body = typeof safeInput.body === 'string' ? safeInput.body : '';
+  const diffPaths = asList(safeInput.diffPaths);
+  const productionLabels = safeConfig.productionLabels === undefined
+    ? DEFAULT_PRODUCTION_LABELS
+    : asList(safeConfig.productionLabels);
+  const bodyPatterns = asList(safeConfig.bodyPatterns);
+  const diffPrefixes = asList(safeConfig.diffPrefixes);
   const activeLabels = productionLabels.filter(isNonEmptyString);
-  const label = labels.find((l) => activeLabels.includes(l));
+  const label = labels.find((entry): entry is string => typeof entry === 'string' && activeLabels.includes(entry));
   if (label !== undefined) return { decision: 'ask', category: 'production', rule: `label:${label}` };
-  const pattern = bodyPatterns.find((p) => {
-    if (!isNonEmptyString(p)) return false;
+  const pattern = bodyPatterns.find((entry): entry is string => {
+    if (!isNonEmptyString(entry)) return false;
     try {
-      return new RegExp(p).test(body);
+      return new RegExp(entry).test(body);
     } catch {
       return false;
     }
@@ -105,9 +117,9 @@ export function classifyPause(
     .filter(isNonEmptyString)
     .map(normalizePath)
     .filter((prefix) => prefix.length > 0);
-  const path = diffPaths.find((p) => {
-    if (typeof p !== 'string') return false;
-    const normalized = normalizePath(p);
+  const path = diffPaths.find((entry): entry is string => {
+    if (typeof entry !== 'string') return false;
+    const normalized = normalizePath(entry);
     return normalizedPrefixes.some((prefix) => normalized.startsWith(prefix));
   });
   if (path !== undefined) return { decision: 'ask', category: 'production', rule: `path:${path}` };
@@ -138,10 +150,18 @@ export function resumeFromPause<T extends PauseProvenance>(pause: T | null | und
   return validPause(pause, issue) ?? { decision: 'continue' };
 }
 
+const isRunnableIssue = (issue: unknown): issue is { labels?: unknown } => {
+  if (issue === null || issue === undefined || Array.isArray(issue)) return false;
+  const kind = typeof issue;
+  return kind === 'object' || kind === 'function';
+};
+
 /** Queue picker: `rt:proposed` and `ss:proposed` items are never runnable (with or without `rt:approved`). Order is preserved. */
 export function pickQueue<T extends { labels?: string[] }>(issues: T[]): T[] {
-  return issues.filter((issue) => {
-    if (!Array.isArray(issue?.labels)) return true;
+  if (!Array.isArray(issues)) return [];
+  return issues.filter((issue): issue is T => {
+    if (!isRunnableIssue(issue)) return false;
+    if (!Array.isArray(issue.labels)) return true;
     return !issue.labels.some((label) => typeof label === 'string' && PROPOSED_LABELS.has(label.trim()));
   });
 }
