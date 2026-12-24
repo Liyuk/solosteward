@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { checksPhase, findLanePull, listedPaths, type IssueCard, type LaneForge } from '../lanes.ts';
+import { checksPhase, findLanePull, listedPaths, type LaneForge } from '../lanes.ts';
 import { loadProjectConfig } from '../project-config.ts';
 import { oneLine } from '../redact.ts';
 import {
@@ -36,107 +36,287 @@ export const PROMOTE_BLOCKED_LABELS = new Set([
   'rt:deferred', 'rt:ask', 'rt:blocked', 'rt:hold', 'rt:wip', 'rt:go',
 ]);
 
-export function resolveStallMs(deps: { stallMs?: number; env?: NodeJS.ProcessEnv } = {}): number {
-  if (typeof deps.stallMs === 'number' && Number.isFinite(deps.stallMs) && deps.stallMs > 0) {
-    return deps.stallMs;
+const HOME_ERROR = 'home must be a non-empty string without NUL';
+const SUPERVISOR_ERROR = 'supervisor must be a string without NUL';
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+type SafeIssue = {
+  number: number;
+  title: string;
+  body: string;
+  labels: string[];
+  state: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
   }
-  const raw = deps.env?.SOLOSTEWARD_STALL_MS ?? deps.env?.ROUNDTABLE_STALL_MS;
-  if (raw != null && raw.trim() !== '') {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+}
+
+function isProtoKey(key: string): boolean {
+  return PROTO_KEYS.has(key);
+}
+
+function assertHome(home: unknown): asserts home is string {
+  if (typeof home !== 'string' || home.length === 0 || home.trim() === '' || home.includes('\0')) {
+    throw new TypeError(HOME_ERROR);
+  }
+}
+
+function assertSupervisor(supervisor: unknown): string | undefined {
+  if (supervisor === undefined) return undefined;
+  if (typeof supervisor !== 'string' || supervisor.includes('\0')) {
+    throw new TypeError(SUPERVISOR_ERROR);
+  }
+  return assertSafeSupervisorName(supervisor);
+}
+
+function emptyStageMap(): LaneStageMap {
+  return Object.create(null) as LaneStageMap;
+}
+
+function safeToken(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return '';
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') out.push(item);
+  }
+  return out;
+}
+
+function safeDateMs(value: unknown): number {
+  if (typeof value !== 'string' || value.trim() === '') return Number.NaN;
+  try {
+    const parsed = Date.parse(value);
+    return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : Number.NaN;
+  } catch {
+    return Number.NaN;
+  }
+}
+
+function sanitizeIssue(row: unknown): SafeIssue | null {
+  if (!isRecord(row)) return null;
+  const number = finiteNumber(readOwn(row, 'number'));
+  if (number == null) return null;
+  const state = readOwn(row, 'state');
+  const title = readOwn(row, 'title');
+  const body = readOwn(row, 'body');
+  return {
+    number,
+    title: typeof title === 'string' ? title : '',
+    body: typeof body === 'string' ? body : '',
+    labels: stringList(readOwn(row, 'labels')),
+    state: typeof state === 'string' ? state : '',
+  };
+}
+
+function readStage(map: object, key: string): LaneStageRecord | undefined {
+  if (isProtoKey(key) || !isRecord(map)) return undefined;
+  try {
+    if (!Object.hasOwn(map, key)) return undefined;
+  } catch {
+    return undefined;
+  }
+  const value = readOwn(map, key);
+  return isRecord(value) ? value as LaneStageRecord : undefined;
+}
+
+export function resolveStallMs(deps: { stallMs?: number; env?: NodeJS.ProcessEnv } | null = {}): number {
+  if (!isRecord(deps)) return DEFAULT_STALL_MS;
+  const stallMs = readOwn(deps, 'stallMs');
+  if (typeof stallMs === 'number' && Number.isFinite(stallMs) && stallMs > 0) {
+    return stallMs;
+  }
+  const env = readOwn(deps, 'env');
+  if (isRecord(env)) {
+    const raw = readOwn(env, 'SOLOSTEWARD_STALL_MS') ?? readOwn(env, 'ROUNDTABLE_STALL_MS');
+    if (typeof raw === 'string' && raw.trim() !== '') {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
   }
   return DEFAULT_STALL_MS;
 }
 
-function laneStageSignature(lane: LaneState): string {
-  return `${lane.issue}:${lane.stage}:${lane.fixRound ?? 0}:${lane.pr ?? ''}:${lane.head ?? ''}`;
+function laneStageSignature(lane: object): string {
+  const fixRound = readOwn(lane, 'fixRound');
+  const pr = readOwn(lane, 'pr');
+  const head = readOwn(lane, 'head');
+  const round = fixRound == null ? '0' : (safeToken(fixRound) || '0');
+  return `${safeToken(readOwn(lane, 'issue'))}:${safeToken(readOwn(lane, 'stage'))}:${round}:${pr == null ? '' : safeToken(pr)}:${head == null ? '' : safeToken(head)}`;
 }
 
 export function laneStagesPath(home: string, supervisor?: string): string {
-  const sup = supervisor === undefined ? DEFAULT_SUPERVISOR : assertSafeSupervisorName(supervisor);
+  assertHome(home);
+  const sup = assertSupervisor(supervisor) ?? DEFAULT_SUPERVISOR;
   return sup === DEFAULT_SUPERVISOR
     ? join(dataRoot(home), 'supervisor-lane-stages.json')
     : join(supervisorDir(home, sup), 'lane-stages.json');
 }
 
 export async function readLaneStages(home: string, supervisor?: string): Promise<LaneStageMap> {
+  let path: string;
   try {
-    const raw = JSON.parse(await readFile(laneStagesPath(home, supervisor), 'utf8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-    const result: LaneStageMap = {};
-    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-      if (!value || typeof value !== 'object') continue;
-      const entry = value as Record<string, unknown>;
-      if (typeof entry.signature === 'string' && typeof entry.since === 'number' && Number.isFinite(entry.since)) {
-        result[key] = { signature: entry.signature, since: entry.since };
+    path = laneStagesPath(home, supervisor);
+  } catch (err) {
+    // Status formatting probes an empty home. Refuse the path, but do not surface a throw.
+    if (err instanceof TypeError && (err.message === HOME_ERROR || err.message === SUPERVISOR_ERROR)) return emptyStageMap();
+    throw err;
+  }
+  try {
+    const raw = JSON.parse(await readFile(path, 'utf8'));
+    if (!isRecord(raw)) return emptyStageMap();
+    const result = emptyStageMap();
+    for (const key of Object.keys(raw)) {
+      if (isProtoKey(key)) continue;
+      const value = readOwn(raw, key);
+      if (!isRecord(value) || Array.isArray(value)) continue;
+      const signature = readOwn(value, 'signature');
+      const since = readOwn(value, 'since');
+      if (typeof signature === 'string' && typeof since === 'number' && Number.isFinite(since)) {
+        result[key] = { signature, since };
       }
     }
     return result;
   } catch {
-    return {};
+    return emptyStageMap();
   }
 }
 
 async function writeLaneStages(home: string, map: LaneStageMap, supervisor?: string): Promise<void> {
   const path = laneStagesPath(home, supervisor);
   await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(map, null, 2)}\n`, 'utf8');
+  const safe = emptyStageMap();
+  if (isRecord(map)) {
+    for (const key of Object.keys(map)) {
+      if (isProtoKey(key)) continue;
+      const value = readOwn(map, key);
+      if (!isRecord(value)) continue;
+      const signature = readOwn(value, 'signature');
+      const since = readOwn(value, 'since');
+      if (typeof signature === 'string' && typeof since === 'number' && Number.isFinite(since)) {
+        safe[key] = { signature, since };
+      }
+    }
+  }
+  await writeFile(path, `${JSON.stringify(safe, null, 2)}\n`, 'utf8');
 }
 
-function normalizeNowMs(raw: number | undefined): number {
-  if (typeof raw === 'number' && Number.isFinite(raw) && !Number.isNaN(new Date(raw).getTime())) {
-    return raw;
+function normalizeNowMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    try {
+      if (!Number.isNaN(new Date(raw).getTime())) return raw;
+    } catch {
+      return Date.now();
+    }
   }
   return Date.now();
 }
 
-function normalizeSha(value: string | null | undefined): string | null {
+function resolveNowMs(now: unknown): number {
+  if (typeof now !== 'function') return Date.now();
+  try {
+    return normalizeNowMs(now());
+  } catch {
+    return Date.now();
+  }
+}
+
+function toIsoTimestamp(ms: number): string {
+  try {
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return new Date().toISOString();
+    return date.toISOString();
+  } catch {
+    return new Date().toISOString();
+  }
+}
+
+function normalizeSha(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed === '' ? null : trimmed;
 }
 
 export function evaluateLaneStall(
-  lane: LaneState,
-  prev: LaneStageRecord | undefined,
+  lane: LaneState | null | undefined,
+  prev: LaneStageRecord | null | undefined,
   nowMs: number,
   stallMs: number,
 ): { stalled: boolean; stalledMs: number; next: LaneStageRecord | null } {
-  if (lane.issue == null || lane.stage === 'idle') {
+  if (!isRecord(lane)) {
     return { stalled: false, stalledMs: 0, next: null };
   }
-  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const safeStallMs = Number.isFinite(stallMs) && stallMs > 0 ? stallMs : DEFAULT_STALL_MS;
+  const issue = readOwn(lane, 'issue');
+  const stage = readOwn(lane, 'stage');
+  if (issue == null || stage === 'idle') {
+    return { stalled: false, stalledMs: 0, next: null };
+  }
+  const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const safeStallMs = typeof stallMs === 'number' && Number.isFinite(stallMs) && stallMs > 0 ? stallMs : DEFAULT_STALL_MS;
   const signature = laneStageSignature(lane);
-  let since: number;
-  if (prev && prev.signature === signature && Number.isFinite(prev.since)) {
-    since = prev.since <= safeNowMs ? prev.since : safeNowMs;
-  } else if (!prev && lane.startedAt) {
-    const parsed = Date.parse(lane.startedAt);
-    since = Number.isFinite(parsed) && parsed <= safeNowMs ? parsed : safeNowMs;
+  let since = safeNowMs;
+  if (isRecord(prev)) {
+    const prevSig = readOwn(prev, 'signature');
+    const prevSince = readOwn(prev, 'since');
+    if (prevSig === signature && typeof prevSince === 'number' && Number.isFinite(prevSince)) {
+      since = prevSince <= safeNowMs ? prevSince : safeNowMs;
+    }
   } else {
-    since = safeNowMs;
+    const startedAt = readOwn(lane, 'startedAt');
+    const parsed = safeDateMs(startedAt);
+    if (Number.isFinite(parsed)) since = parsed <= safeNowMs ? parsed : safeNowMs;
   }
   const elapsedMs = Math.max(0, safeNowMs - since);
-  const stalled = elapsedMs >= safeStallMs;
+  const safeElapsed = Number.isFinite(elapsedMs) ? elapsedMs : 0;
+  const stalled = safeElapsed >= safeStallMs;
   return {
     stalled,
-    stalledMs: stalled ? elapsedMs : 0,
-    next: { signature, since },
+    stalledMs: stalled ? safeElapsed : 0,
+    next: { signature, since: Number.isFinite(since) ? since : safeNowMs },
   };
 }
 
 export async function collectSupervisorSnapshot(
   home: string,
-  deps: Pick<ControlDeps, 'openForge' | 'env' | 'now' | 'stallMs' | 'supervisor'> = {},
+  deps: Pick<ControlDeps, 'openForge' | 'env' | 'now' | 'stallMs' | 'supervisor'> | null = {},
 ): Promise<SupervisorSnapshot> {
-  const supervisor = deps.supervisor === undefined ? undefined : assertSafeSupervisorName(deps.supervisor);
+  assertHome(home);
+  const safeDeps = isRecord(deps) ? deps : {};
+  const supervisor = assertSupervisor(readOwn(safeDeps, 'supervisor'));
   const projects = await projectsForSupervisor(home, supervisor);
-  const inbox = openSupervisorInbox(home, { now: deps.now, supervisor });
-  const openForge = deps.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, deps.env));
-  const nowMs = normalizeNowMs(deps.now?.());
-  const nowIso = new Date(nowMs).toISOString();
-  const stallMs = resolveStallMs(deps);
+  const nowMs = resolveNowMs(readOwn(safeDeps, 'now'));
+  const inbox = openSupervisorInbox(home, { now: () => nowMs, supervisor });
+  const env = readOwn(safeDeps, 'env');
+  const openForgeRaw = readOwn(safeDeps, 'openForge');
+  const openForge = typeof openForgeRaw === 'function'
+    ? openForgeRaw as (project: ProjectRecord) => Promise<LaneForge>
+    : (project: ProjectRecord) => defaultForge(home, project, isRecord(env) ? env as NodeJS.ProcessEnv : undefined);
+  const nowIso = toIsoTimestamp(nowMs);
+  const stallMs = resolveStallMs(safeDeps);
   const stageMap = await readLaneStages(home, supervisor);
   let stageMapDirty = false;
   const activeStageKeys = new Set<string>();
@@ -164,53 +344,77 @@ export async function collectSupervisorSnapshot(
       config = undefined;
     }
     const state = await loadState(home, project.slug, config);
+    const lanes = Array.isArray(state?.lanes) ? state.lanes : [];
 
     let forge: LaneForge | null = null;
     try {
-      forge = await openForge(project);
+      const opened = await openForge(project);
+      forge = isRecord(opened) ? opened as LaneForge : null;
     } catch {
       forge = null;
     }
 
-    const requiredChecks = config?.requiredChecks ?? [];
+    const requiredRaw = isRecord(config) ? readOwn(config, 'requiredChecks') : undefined;
+    const requiredChecks = Array.isArray(requiredRaw)
+      ? requiredRaw.filter((name): name is string => typeof name === 'string')
+      : [];
     const laneStates = await Promise.all(
-      state.lanes.map(async (lane) => {
-        if (lane.issue == null) {
+      lanes.map(async (lane) => {
+        if (!isRecord(lane)) {
+          idleLanes += 1;
+          return {
+            id: '',
+            issue: null,
+            stage: null,
+            pr: null,
+            headSha: null,
+            ciPhase: null,
+            stalled: false,
+          };
+        }
+        const issue = readOwn(lane, 'issue');
+        const stage = readOwn(lane, 'stage');
+        if (issue == null) {
           idleLanes += 1;
         } else {
           allLanesIdle = false;
-          if (lane.stage === 'ci-wait') {
+          if (stage === 'ci-wait') {
             hasCiWaitLanes = true;
           }
         }
-        const stageKey = `${project.slug}:${lane.id}`;
-        activeStageKeys.add(stageKey);
-        const stall = evaluateLaneStall(lane, stageMap[stageKey], nowMs, stallMs);
-        if (stall.next) {
-          const prev = stageMap[stageKey];
-          if (!prev || prev.signature !== stall.next.signature || prev.since !== stall.next.since) {
-            stageMap[stageKey] = stall.next;
+        const stageKey = `${safeToken(project.slug)}:${safeToken(readOwn(lane, 'id'))}`;
+        if (!isProtoKey(stageKey)) activeStageKeys.add(stageKey);
+        const stall = evaluateLaneStall(lane as LaneState, isProtoKey(stageKey) ? undefined : readStage(stageMap, stageKey), nowMs, stallMs);
+        if (!isProtoKey(stageKey)) {
+          if (stall.next) {
+            const prev = readStage(stageMap, stageKey);
+            if (!prev || prev.signature !== stall.next.signature || prev.since !== stall.next.since) {
+              stageMap[stageKey] = stall.next;
+              stageMapDirty = true;
+            }
+          } else if (Object.hasOwn(stageMap, stageKey)) {
+            delete stageMap[stageKey];
             stageMapDirty = true;
           }
-        } else if (stageMap[stageKey]) {
-          delete stageMap[stageKey];
-          stageMapDirty = true;
         }
-        if (stall.stalled && lane.issue != null) {
+        const issueNum = finiteNumber(issue);
+        const stageName = typeof stage === 'string' ? stage : '';
+        if (stall.stalled && issueNum != null) {
           stalledLanes.push({
             slug: project.slug,
             repo: `${project.owner}/${project.repo}`,
-            laneId: lane.id,
-            issue: lane.issue,
-            stage: lane.stage,
-            stalledMs: stall.stalledMs,
+            laneId: safeToken(readOwn(lane, 'id')),
+            issue: issueNum,
+            stage: stageName,
+            stalledMs: Number.isFinite(stall.stalledMs) ? stall.stalledMs : 0,
           });
         }
-        let headSha: string | null = normalizeSha(lane.head);
+        let headSha: string | null = normalizeSha(readOwn(lane, 'head'));
         let ciPhase: 'pending' | 'red' | 'green' | null = null;
-        if (lane.issue != null && lane.pr != null && forge) {
+        const pr = finiteNumber(readOwn(lane, 'pr'));
+        if (issueNum != null && pr != null && forge) {
           try {
-            headSha = headSha ?? normalizeSha((await findLanePull(forge, lane.issue))?.headSha);
+            headSha = headSha ?? normalizeSha((await findLanePull(forge, issueNum))?.headSha);
             if (headSha) {
               ciPhase = checksPhase(await forge.checks(headSha), requiredChecks);
             }
@@ -219,10 +423,10 @@ export async function collectSupervisorSnapshot(
           }
         }
         return {
-          id: lane.id,
-          issue: lane.issue ?? null,
-          stage: lane.stage ?? null,
-          pr: lane.pr ?? null,
+          id: safeToken(readOwn(lane, 'id')),
+          issue: issueNum,
+          stage: typeof stage === 'string' ? stage : null,
+          pr,
           headSha,
           ciPhase,
           stalled: stall.stalled,
@@ -230,14 +434,18 @@ export async function collectSupervisorSnapshot(
       }),
     );
 
-    let issues: IssueCard[] = [];
+    let issues: SafeIssue[] = [];
     let listIssuesSucceeded = false;
-    if (forge) {
+    if (isRecord(forge)) {
       try {
-        issues = await forge.listIssues();
-        listIssuesSucceeded = true;
+        const listed = await forge.listIssues();
+        if (Array.isArray(listed)) {
+          issues = listed.map(sanitizeIssue).filter((row): row is SafeIssue => row != null);
+          listIssuesSucceeded = true;
+        }
       } catch {
         issues = [];
+        listIssuesSucceeded = false;
       }
     }
     if (listIssuesSucceeded) {
@@ -248,7 +456,7 @@ export async function collectSupervisorSnapshot(
       for (const row of issues) {
         if (row.state === 'closed') {
           closedIssueNumbers.add(row.number);
-          if (row.title?.trim()) closedIssueTitles[row.number] = row.title.trim();
+          if (row.title.trim()) closedIssueTitles[row.number] = row.title.trim();
         }
       }
       resolveClosedIssueNotices({
@@ -270,24 +478,28 @@ export async function collectSupervisorSnapshot(
       stalledLanes.filter((row) => row.slug === project.slug).map((row) => [row.laneId, row.stalledMs]),
     );
     const heldIssues = new Set<number>();
-    for (const lane of state.lanes) {
-      if (lane.issue == null) continue;
-      heldIssues.add(lane.issue);
-      const issue = issueByNumber.get(lane.issue);
-      const laneState = laneStateById.get(lane.id);
+    for (const lane of lanes) {
+      if (!isRecord(lane)) continue;
+      const issueNum = finiteNumber(readOwn(lane, 'issue'));
+      if (issueNum == null) continue;
+      heldIssues.add(issueNum);
+      const issue = issueByNumber.get(issueNum);
+      const laneId = safeToken(readOwn(lane, 'id'));
+      const laneState = laneStateById.get(laneId);
       if (laneState?.pr != null) activePrs.add(laneState.pr);
+      const stage = readOwn(lane, 'stage');
       activeLanes.push({
         slug: project.slug,
         repo: `${project.owner}/${project.repo}`,
-        laneId: lane.id,
-        issue: lane.issue,
+        laneId,
+        issue: issueNum,
         ...(issue?.title ? { title: issue.title } : {}),
         files: issue ? listedPaths(issue.body) : [],
-        stage: lane.stage,
-        pr: laneState?.pr ?? lane.pr ?? null,
+        ...(typeof stage === 'string' ? { stage } : {}),
+        pr: laneState?.pr ?? finiteNumber(readOwn(lane, 'pr')),
         ciPhase: laneState?.ciPhase ?? null,
         stalled: laneState?.stalled ?? false,
-        stalledMs: stalledByLaneId.get(lane.id) ?? 0,
+        stalledMs: stalledByLaneId.get(laneId) ?? 0,
       });
     }
 
@@ -325,6 +537,7 @@ export async function collectSupervisorSnapshot(
       }
     }
 
+    const pauseUntil = isRecord(state) ? readOwn(state, 'pauseUntil') : undefined;
     queueSnapshots.push({
       slug: project.slug,
       snapshot: {
@@ -333,14 +546,14 @@ export async function collectSupervisorSnapshot(
         claimable,
         depBlocked: 0,
         mainRed: false,
-        quotaWait: Boolean(state.pauseUntil && Date.parse(state.pauseUntil) > nowMs),
+        quotaWait: safeDateMs(pauseUntil) > nowMs,
         frozen: false,
       },
     });
 
     projectFingerprints.push({
       slug: project.slug,
-      pauseReason: state.pauseReason ?? null,
+      pauseReason: isRecord(state) ? (readOwn(state, 'pauseReason') ?? null) : null,
       lanes: laneStates,
       openIssues: openIssues.map((row) => ({
         number: row.number,
@@ -361,7 +574,7 @@ export async function collectSupervisorSnapshot(
   }
 
   for (const key of Object.keys(stageMap)) {
-    if (!activeStageKeys.has(key)) {
+    if (isProtoKey(key) || !activeStageKeys.has(key)) {
       delete stageMap[key];
       stageMapDirty = true;
     }
@@ -370,7 +583,8 @@ export async function collectSupervisorSnapshot(
     await writeLaneStages(home, stageMap, supervisor);
   }
 
-  const pendingInbox = inbox.pending();
+  const pendingRaw = inbox.pending();
+  const pendingInbox = Array.isArray(pendingRaw) ? pendingRaw : [];
   const openBlockers: OpenBlockerInfo[] = pendingInbox
     .filter((entry): entry is typeof entry & { kind: 'block' | 'ask' } => entry.kind === 'block' || entry.kind === 'ask')
     .map((entry) => ({
@@ -380,7 +594,7 @@ export async function collectSupervisorSnapshot(
       ...(entry.slug ? { slug: entry.slug } : {}),
       ...(entry.reason ? { reason: entry.reason } : entry.title ? { reason: entry.title } : {}),
       nextCheck: entry.kind === 'ask'
-        ? (entry.ask ? `await owner reply (default: ${entry.ask.defaultOption}) or escalate` : 'await owner reply or escalate')
+        ? (isRecord(entry.ask) ? `await owner reply (default: ${safeToken(readOwn(entry.ask, 'defaultOption'))}) or escalate` : 'await owner reply or escalate')
         : 'self-unblock if recoverable from logs/CI, else escalate to owner',
     }));
   const fingerprint = JSON.stringify({
@@ -408,31 +622,41 @@ export async function collectSupervisorSnapshot(
   };
 }
 
-export function formatActiveLaneNextCheck(lane: ActiveLaneInfo): string {
-  if (lane.stalled) {
-    const stalledMs = typeof lane.stalledMs === 'number' && Number.isFinite(lane.stalledMs) && lane.stalledMs > 0
-      ? lane.stalledMs
-      : 0;
-    const mins = Math.max(1, Math.round(stalledMs / 60_000));
+export function formatActiveLaneNextCheck(lane: ActiveLaneInfo | null | undefined): string {
+  if (!isRecord(lane)) return 'monitor lane progress';
+  if (readOwn(lane, 'stalled') === true) {
+    const stalledMs = finiteOr(readOwn(lane, 'stalledMs'), 0);
+    const mins = Math.max(1, Math.round((stalledMs > 0 ? stalledMs : 0) / 60_000));
     return `inspect stall (${mins}m) and escalate or unblock`;
   }
-  if (lane.ciPhase === 'red') return 'check failing CI logs and fix';
-  if (lane.ciPhase === 'pending') return 'wait for CI checks';
-  if (lane.ciPhase === 'green') return lane.pr ? `review/merge PR #${lane.pr}` : 'review/merge PR';
-  if (lane.stage) return `monitor ${lane.stage}`;
+  const ciPhase = readOwn(lane, 'ciPhase');
+  if (ciPhase === 'red') return 'check failing CI logs and fix';
+  if (ciPhase === 'pending') return 'wait for CI checks';
+  if (ciPhase === 'green') {
+    const pr = readOwn(lane, 'pr');
+    if (typeof pr === 'number' && Number.isFinite(pr) && pr !== 0) return `review/merge PR #${pr}`;
+    if (typeof pr === 'string' && pr.trim() !== '') return `review/merge PR #${pr}`;
+    return 'review/merge PR';
+  }
+  const stage = readOwn(lane, 'stage');
+  if (typeof stage === 'string' && stage) return `monitor ${stage}`;
   return 'monitor lane progress';
 }
 
-export function formatQueueStatus(snapshot: SupervisorSnapshot): string | undefined {
-  const idleLanes = snapshot.idleLanes ?? (snapshot.allLanesIdle ? 1 : 0);
-  const queuedRtGoCount = snapshot.queuedRtGoCount ?? snapshot.goCount;
+export function formatQueueStatus(snapshot: SupervisorSnapshot | null | undefined): string | undefined {
+  if (!isRecord(snapshot)) return undefined;
+  const allLanesIdle = readOwn(snapshot, 'allLanesIdle') === true;
+  const idleLanes = finiteOr(readOwn(snapshot, 'idleLanes'), allLanesIdle ? 1 : 0);
+  const goCount = finiteOr(readOwn(snapshot, 'goCount'), 0);
+  const queuedRtGoCount = finiteOr(readOwn(snapshot, 'queuedRtGoCount'), goCount);
   if (idleLanes <= queuedRtGoCount) return undefined;
 
   const deficit = idleLanes - queuedRtGoCount;
   const targetNew = Math.min(MAX_NEW_GO_PER_WAKE, deficit);
-  const activeLanes = snapshot.activeLanes ?? [];
+  const activeLanes = Array.isArray(readOwn(snapshot, 'activeLanes')) ? readOwn(snapshot, 'activeLanes') as unknown[] : [];
+  const candidates = Array.isArray(readOwn(snapshot, 'candidates')) ? readOwn(snapshot, 'candidates') as unknown[] : [];
 
-  const header = snapshot.allLanesIdle && queuedRtGoCount === 0
+  const header = allLanesIdle && queuedRtGoCount === 0
     ? `The ss:go queue is empty and all ${idleLanes} lane(s) are idle. Top up with up to ${targetNew} new ss:go issue(s) (cap ${MAX_NEW_GO_PER_WAKE} per wake) using \`split\`, \`promote\`, or \`create\` instead of \`hold\`.`
     : `${idleLanes} idle lane(s) outnumber ${queuedRtGoCount} queued ss:go issue(s). Top up with up to ${targetNew} new ss:go issue(s) (cap ${MAX_NEW_GO_PER_WAKE} per wake) using \`split\`, \`promote\`, or \`create\`, preferring issues whose Files: do not overlap with active lanes.`;
 
@@ -440,29 +664,42 @@ export function formatQueueStatus(snapshot: SupervisorSnapshot): string | undefi
   if (activeLanes.length) {
     lines.push('Active lanes (avoid overlapping Files:):');
     for (const lane of activeLanes) {
-      const title = lane.title ? ` ${oneLine(lane.title, 100)}` : '';
-      const files = lane.files.length ? lane.files.join(', ') : '(none listed)';
+      if (!isRecord(lane)) continue;
+      const titleRaw = readOwn(lane, 'title');
+      const title = typeof titleRaw === 'string' && titleRaw ? ` ${oneLine(titleRaw, 100)}` : '';
+      const files = stringList(readOwn(lane, 'files'));
+      const filesText = files.length ? files.join(', ') : '(none listed)';
       const details: string[] = [];
-      if (lane.stage) details.push(`stage=${lane.stage}`);
-      if (lane.pr != null) details.push(`pr=#${lane.pr}`);
-      if (lane.ciPhase) details.push(`ci=${lane.ciPhase}`);
-      if (lane.stalled) details.push('stalled=true');
-      const detailSuffix = details.length ? ` | ${details.join(' ')} | next: ${formatActiveLaneNextCheck(lane)}` : '';
-      lines.push(`${lane.repo} ${lane.laneId}: #${lane.issue}${title} | Files: ${files}${detailSuffix}`);
+      const stage = readOwn(lane, 'stage');
+      if (typeof stage === 'string' && stage) details.push(`stage=${stage}`);
+      const pr = readOwn(lane, 'pr');
+      if (typeof pr === 'number' && Number.isFinite(pr)) details.push(`pr=#${pr}`);
+      else if (typeof pr === 'string' && pr) details.push(`pr=#${pr}`);
+      const ciPhase = readOwn(lane, 'ciPhase');
+      if (typeof ciPhase === 'string' && ciPhase) details.push(`ci=${ciPhase}`);
+      if (readOwn(lane, 'stalled') === true) details.push('stalled=true');
+      const detailSuffix = details.length ? ` | ${details.join(' ')} | next: ${formatActiveLaneNextCheck(lane as ActiveLaneInfo)}` : '';
+      lines.push(`${safeToken(readOwn(lane, 'repo'))} ${safeToken(readOwn(lane, 'laneId'))}: #${safeToken(readOwn(lane, 'issue'))}${title} | Files: ${filesText}${detailSuffix}`);
     }
   }
   lines.push('Candidate open issues:');
-  if (!snapshot.candidates.length) {
+  const visible = candidates.filter(isRecord).slice(0, 20);
+  if (!visible.length) {
     lines.push('(none)');
   } else {
-    for (const item of snapshot.candidates.slice(0, 20)) {
-      const labels = item.labels.length ? `[${item.labels.join(', ')}]` : '[unlabeled]';
-      lines.push(`${item.repo} #${item.number} ${labels} ${oneLine(item.title, 140)}`);
-      if (item.files?.length) {
-        lines.push(`  Files: ${item.files.join(', ')}`);
+    for (const item of visible) {
+      const labels = stringList(readOwn(item, 'labels'));
+      const labelText = labels.length ? `[${labels.join(', ')}]` : '[unlabeled]';
+      const titleRaw = readOwn(item, 'title');
+      const title = oneLine(typeof titleRaw === 'string' ? titleRaw : '', 140);
+      lines.push(`${safeToken(readOwn(item, 'repo'))} #${safeToken(readOwn(item, 'number'))} ${labelText} ${title}`);
+      const files = stringList(readOwn(item, 'files'));
+      if (files.length) {
+        lines.push(`  Files: ${files.join(', ')}`);
       }
-      if (item.dependencies) {
-        lines.push(`  Dependencies: ${oneLine(item.dependencies, 200)}`);
+      const dependencies = readOwn(item, 'dependencies');
+      if (typeof dependencies === 'string' && dependencies) {
+        lines.push(`  Dependencies: ${oneLine(dependencies, 200)}`);
       }
     }
   }
