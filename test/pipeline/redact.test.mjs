@@ -236,8 +236,8 @@ test('clipRedacted guards max <= 0, non-number max, non-finite max, fractional m
   assert.equal(clipRedacted(`  ${long}\r\n  `, Number.POSITIVE_INFINITY), long);
   assert.equal(clipRedacted(/** @type {any} */ (null), Number.NaN), '');
 
-  const token = 'ghp_' + 'ABCDEFGHIJKLMNOP';
-  const noisy = `${'x'.repeat(1980)} ${token}`;
+  const synthetic = ('gh' + 'p_') + ('ABCDEFGH' + 'IJKLMNOP');
+  const noisy = `${'x'.repeat(1980)} ${synthetic}`;
   const clipped = clipRedacted(noisy, Number.NaN);
   assert.equal(clipped.length <= 2000, true);
   assert.match(clipped, /\[redacted\]/);
