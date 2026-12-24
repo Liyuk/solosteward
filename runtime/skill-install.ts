@@ -25,8 +25,21 @@ interface SkillManifest {
 
 const unique = (list: string[]): string[] => [...new Set(list)];
 
+function describe(value: unknown): string {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (typeof value === 'symbol') return value.toString();
+  return typeof value;
+}
+
+function isBlankOrNul(value: string): boolean {
+  return value.trim().length === 0 || value.includes('\0');
+}
+
 // Directories that do not exist yet, outermost first; uninstall removes them innermost first if they are empty.
-export function missingDirs(dir: string, exists: (path: string) => boolean = existsSync): string[] {
+export function missingDirs(dir: unknown, exists: (path: string) => boolean = existsSync): string[] {
+  if (typeof dir !== 'string' || isBlankOrNul(dir)) return [];
   const out: string[] = [];
   for (let d = dir; !exists(d); ) {
     out.unshift(d);
@@ -42,15 +55,31 @@ function isStringArray(value: unknown): value is string[] {
 }
 
 function assertValidSkillRoot(skillRoot: unknown): string {
-  if (typeof skillRoot !== 'string' || skillRoot.trim().length === 0) {
-    throw new TypeError(`skillRoot must be a non-empty string, got ${typeof skillRoot === 'string' ? JSON.stringify(skillRoot) : String(skillRoot)}`);
+  if (typeof skillRoot !== 'string' || isBlankOrNul(skillRoot)) {
+    throw new TypeError(`skillRoot must be a non-empty string without NUL bytes, got ${describe(skillRoot)}`);
   }
-  return skillRoot;
+  return skillRoot.trim();
 }
 
-export async function readManifest(skillRoot: string): Promise<SkillManifest | null> {
-  assertValidSkillRoot(skillRoot);
-  const manifestPath = join(skillRoot, MANIFEST_REL);
+function assertPlainOptions(name: string, options: unknown): asserts options is Record<string, unknown> {
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw new TypeError(`${name} options must be a non-null object, got ${describe(options)}`);
+  }
+}
+
+function assertThinDir(value: unknown): asserts value is string {
+  if (typeof value !== 'string' || isBlankOrNul(value)) {
+    throw new TypeError(`shipped.thinDir must be a non-empty string without NUL bytes, got ${describe(value)}`);
+  }
+}
+
+function positiveManifestVersion(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 1;
+}
+
+export async function readManifest(skillRoot: unknown): Promise<SkillManifest | null> {
+  const root = assertValidSkillRoot(skillRoot);
+  const manifestPath = join(root, MANIFEST_REL);
   let raw: string;
   try {
     raw = await readFile(manifestPath, 'utf8');
@@ -72,14 +101,14 @@ export async function readManifest(skillRoot: string): Promise<SkillManifest | n
     throw new Error(`malformed skill install manifest in ${manifestPath}: expected string[] files and dirs`);
   }
   return {
-    version: typeof obj.version === 'number' ? obj.version : 1,
+    version: positiveManifestVersion(obj.version),
     files: obj.files,
     dirs: obj.dirs,
   };
 }
 
-function resolveConfinedPath(root: string, entry: string): string {
-  if (!entry || isAbsolute(entry)) {
+function resolveConfinedPath(root: string, entry: unknown): string {
+  if (typeof entry !== 'string' || isBlankOrNul(entry) || isAbsolute(entry)) {
     throw new Error(`invalid manifest entry ${JSON.stringify(entry)}: must be a non-empty relative path inside ${root}`);
   }
   const target = resolve(root, entry);
@@ -96,16 +125,23 @@ function resolveConfinedPath(root: string, entry: string): string {
  * and with `withAgents` the `rt-*.md` agents into `<skillRoot>/.claude/agents`. Writes nothing else. The manifest lists
  * every file and directory created so far, so uninstall removes exactly those.
  */
-export async function installSkill({
-  skillRoot,
-  withAgents = false,
-  shipped = SHIPPED,
-}: {
+export async function installSkill(options: {
   skillRoot: string;
   withAgents?: boolean;
   shipped?: { thinDir: string; agentsDir: string; solostewardDir?: string };
 }): Promise<{ written: string[]; removed: string[] }> {
-  assertValidSkillRoot(skillRoot);
+  assertPlainOptions('installSkill', options);
+  const skillRoot = assertValidSkillRoot(options.skillRoot);
+  const withAgents = Boolean(options.withAgents);
+  const shipped = (options.shipped === undefined ? SHIPPED : options.shipped) as {
+    thinDir?: unknown;
+    agentsDir: string;
+    solostewardDir?: string;
+  } | null;
+  if (typeof shipped !== 'object' || shipped === null) {
+    throw new TypeError(`shipped.thinDir must be a non-empty string without NUL bytes, got ${describe(shipped)}`);
+  }
+  assertThinDir(shipped.thinDir);
   const root = resolve(skillRoot);
   const prev = (await readManifest(skillRoot)) ?? { version: 1, files: [], dirs: [] };
   const written: string[] = [];
@@ -164,8 +200,9 @@ export async function installSkill({
 }
 
 /** Removes exactly the files the install manifest lists, then the empty directories the install created. */
-export async function uninstallSkill({ skillRoot }: { skillRoot: string }): Promise<{ written: string[]; removed: string[] }> {
-  assertValidSkillRoot(skillRoot);
+export async function uninstallSkill(options: { skillRoot: string }): Promise<{ written: string[]; removed: string[] }> {
+  assertPlainOptions('uninstallSkill', options);
+  const skillRoot = assertValidSkillRoot(options.skillRoot);
   const manifest = await readManifest(skillRoot);
   if (!manifest) throw new Error(`no solosteward skill install manifest in ${skillRoot}`);
   const root = resolve(skillRoot);

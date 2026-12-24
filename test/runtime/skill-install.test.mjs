@@ -369,3 +369,198 @@ test('installSkill overwrites existing manifest atomically without leaving stray
     assert.equal(await readFile(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md'), 'utf8'), 'skill-v2\n');
   });
 });
+
+test('missingDirs returns [] for non-string, blank, or NUL dir without calling exists', () => {
+  const badDirs = [undefined, null, 0, 1, false, true, {}, [], '', '   ', '\t\n', '\0', 'bad\0dir', ' \0 '];
+  for (const dir of badDirs) {
+    let called = false;
+    assert.deepEqual(
+      missingDirs(dir, () => {
+        called = true;
+        return false;
+      }),
+      [],
+      `expected [] for ${typeof dir === 'string' ? JSON.stringify(dir) : String(dir)}`,
+    );
+    assert.equal(called, false);
+  }
+});
+
+test('readManifest rejects non-string, blank, and NUL skillRoot before falling back to CWD', async () => {
+  const badRoots = [undefined, null, 0, 42, {}, [], false, '', '   ', '\t\n', '\0', 'bad\0root', ' /tmp/x\0 '];
+  await withTempRoot(async (base) => {
+    const cwdBefore = process.cwd();
+    process.chdir(base);
+    try {
+      await writeManifest(base, { version: 9, files: ['cwd-fallback.txt'], dirs: [] });
+      for (const skillRoot of badRoots) {
+        await assert.rejects(
+          () => readManifest(skillRoot),
+          (err) => err instanceof Error && /skillRoot/.test(err.message),
+          `readManifest should reject ${typeof skillRoot === 'string' ? JSON.stringify(skillRoot) : String(skillRoot)}`,
+        );
+      }
+      assert.equal(existsSync(join(base, MANIFEST_REL)), true);
+    } finally {
+      process.chdir(cwdBefore);
+    }
+  });
+});
+
+test('readManifest uses trimmed skillRoot and normalizes non-positive, non-integer, NaN, and non-finite versions to 1', async () => {
+  const badVersions = [0, -1, -0, 1.5, -2.5, 1e21, Number.MAX_SAFE_INTEGER + 2, null, '1', '2', true, false, [], {}];
+  for (const version of badVersions) {
+    await withTempRoot(async (root) => {
+      await writeManifest(root, { version, files: ['a.txt'], dirs: ['sub'] });
+      const manifest = await readManifest(`  ${root}  `);
+      assert.equal(manifest.version, 1, `version ${JSON.stringify(version)} should normalize to 1`);
+      assert.deepEqual(manifest.files, ['a.txt']);
+      assert.deepEqual(manifest.dirs, ['sub']);
+    });
+  }
+
+  for (const raw of [
+    '{"version":1e999,"files":[],"dirs":[]}',
+    '{"version":-1e999,"files":["a.txt"],"dirs":[]}',
+  ]) {
+    await withTempRoot(async (root) => {
+      await writeManifest(root, raw);
+      const manifest = await readManifest(`\n${root}\t`);
+      assert.equal(manifest.version, 1, `raw version payload ${raw} should normalize to 1`);
+      assert.ok(Array.isArray(manifest.files));
+    });
+  }
+
+  await withTempRoot(async (root) => {
+    await writeManifest(root, { files: ['only.txt'], dirs: [] });
+    assert.equal((await readManifest(root)).version, 1);
+    await writeManifest(root, { version: 2, files: [], dirs: [] });
+    assert.equal((await readManifest(` ${root} `)).version, 2);
+    await writeManifest(root, { version: Number.MAX_SAFE_INTEGER, files: ['ok.txt'], dirs: [] });
+    assert.equal((await readManifest(root)).version, Number.MAX_SAFE_INTEGER);
+  });
+});
+
+test('installSkill and uninstallSkill reject missing or non-object options before touching the filesystem', async () => {
+  const badOptions = [undefined, null, 0, 1, 'skillRoot', false, true, [], Symbol('opts')];
+  await withTempRoot(async (base) => {
+    const cwdBefore = process.cwd();
+    process.chdir(base);
+    try {
+      for (const options of badOptions) {
+        await assert.rejects(
+          () => installSkill(options),
+          (err) => err instanceof Error && /installSkill options/.test(err.message),
+        );
+        await assert.rejects(
+          () => uninstallSkill(options),
+          (err) => err instanceof Error && /uninstallSkill options/.test(err.message),
+        );
+        assert.deepEqual(await readdir(base), []);
+      }
+    } finally {
+      process.chdir(cwdBefore);
+    }
+  });
+});
+
+test('installSkill and uninstallSkill reject blank, non-string, and NUL skillRoot before touching the filesystem', async () => {
+  const badRoots = [undefined, null, 0, 1, {}, [], '', '   ', '\t\n', '\0', 'bad\0root', '/tmp/foo\0bar', ' \0 '];
+  await withTempRoot(async (base) => {
+    const cwdBefore = process.cwd();
+    const thinDir = join(base, 'thin');
+    await mkdir(thinDir, { recursive: true });
+    await writeFile(join(thinDir, 'SKILL.md'), 'skill\n');
+    process.chdir(base);
+    try {
+      for (const skillRoot of badRoots) {
+        await assert.rejects(
+          () => installSkill({ skillRoot, shipped: { thinDir, agentsDir: join(base, 'agents') } }),
+          (err) => err instanceof TypeError && /skillRoot/.test(err.message),
+        );
+        await assert.rejects(
+          () => uninstallSkill({ skillRoot }),
+          (err) => err instanceof TypeError && /skillRoot/.test(err.message),
+        );
+        assert.deepEqual(await readdir(base), ['thin']);
+      }
+    } finally {
+      process.chdir(cwdBefore);
+    }
+  });
+});
+
+test('installSkill rejects blank, non-string, and NUL shipped.thinDir before touching the filesystem', async () => {
+  const badThin = [undefined, null, 0, 1, {}, [], '', '   ', '\t', '\n', '\0', 'thin\0dir', ' \0 '];
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const agentsDir = join(base, 'agents');
+    await mkdir(agentsDir, { recursive: true });
+    await writeFile(join(agentsDir, 'rt-worker.md'), 'agent\n');
+    for (const thinDir of badThin) {
+      await assert.rejects(
+        () => installSkill({ skillRoot, withAgents: true, shipped: { thinDir, agentsDir } }),
+        (err) => err instanceof TypeError && /shipped\.thinDir/.test(err.message),
+        `expected thinDir rejection for ${typeof thinDir === 'string' ? JSON.stringify(thinDir) : String(thinDir)}`,
+      );
+      assert.equal(existsSync(skillRoot), false);
+    }
+    await assert.rejects(
+      () => installSkill({ skillRoot, shipped: null }),
+      (err) => err instanceof TypeError && /shipped\.thinDir/.test(err.message),
+    );
+    assert.equal(existsSync(skillRoot), false);
+    assert.equal(existsSync(join(agentsDir, 'rt-worker.md')), true);
+    assert.deepEqual((await readdir(base)).sort(), ['agents']);
+  });
+});
+
+test('installSkill and uninstallSkill use trimmed skillRoot', async () => {
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const shippedThin = join(base, 'shipped-thin');
+    const shippedAgents = join(base, 'shipped-agents');
+    await mkdir(shippedThin, { recursive: true });
+    await mkdir(shippedAgents, { recursive: true });
+    await writeFile(join(shippedThin, 'SKILL.md'), 'skill\n');
+
+    await installSkill({
+      skillRoot: `  ${skillRoot}  `,
+      shipped: { thinDir: shippedThin, agentsDir: shippedAgents },
+    });
+    assert.equal(await readFile(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md'), 'utf8'), 'skill\n');
+    assert.equal(existsSync(join(skillRoot, MANIFEST_REL)), true);
+
+    const uninstalled = await uninstallSkill({ skillRoot: `\n${skillRoot}\t` });
+    assert.ok(uninstalled.removed.length > 0);
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+    assert.equal(existsSync(skillRoot), true);
+  });
+});
+
+test('uninstallSkill rejects NUL and whitespace-only manifest entries without deleting anything', async () => {
+  const badEntries = ['   ', '\t', '\n', '\r\n', ' \t ', '\0', 'foo\0bar', 'keep\0', ' \0 ', '\n\n'];
+  for (const value of badEntries) {
+    for (const kind of ['files', 'dirs']) {
+      await withTempRoot(async (base) => {
+        const skillRoot = join(base, 'skill-root');
+        const outsideFile = join(base, 'outside.txt');
+        const validFile = join(skillRoot, 'keep.txt');
+        await mkdir(skillRoot, { recursive: true });
+        await writeFile(outsideFile, 'outside\n');
+        await writeFile(validFile, 'keep\n');
+        await writeManifest(skillRoot, {
+          version: 1,
+          files: kind === 'files' ? ['keep.txt', value] : ['keep.txt'],
+          dirs: kind === 'dirs' ? [value] : [],
+        });
+
+        await assert.rejects(() => uninstallSkill({ skillRoot }), /invalid manifest entry/);
+        assert.equal(await readFile(outsideFile, 'utf8'), 'outside\n');
+        assert.equal(await readFile(validFile, 'utf8'), 'keep\n');
+        assert.equal(existsSync(join(skillRoot, MANIFEST_REL)), true);
+        assert.equal(existsSync(skillRoot), true);
+      });
+    }
+  }
+});
