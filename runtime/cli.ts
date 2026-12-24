@@ -20,7 +20,7 @@ import {
   handleSystemdUnit,
 } from './cli/daemon.ts';
 import { handleInbox, handleOutbox } from './cli/inbox-outbox.ts';
-import { handleAdd, handleInit, handleInstall, handleStatus } from './cli/project.ts';
+import { handleAdd, handleInit, handleInstall, handleStatus, redactHome } from './cli/project.ts';
 import { handleSupervise, handleSupervisor } from './cli/supervisor.ts';
 
 export {
@@ -119,8 +119,8 @@ export async function main(argv: string[], deps: CliDeps = {}): Promise<number> 
     return await COMMAND_HANDLERS[cmd](ctx);
   } catch (err) {
     const raw = String(err instanceof Error ? err.message : err);
-    // '' would insert '~' between every character; '/' would replace every slash.
-    const message = home === '' || home === '/' ? raw : raw.replaceAll(home, '~');
+    // '' would insert '~' between every character; '/' or '\' would replace every separator.
+    const message = redactHome(raw, home);
     if (message.includes('not a git work tree')) {
       stderr.write('solosteward: not a git work tree\n');
       return 2;
