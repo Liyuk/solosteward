@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { autonomyTier, globMatches, loadAutonomy, mergeAutonomy } from '../../runtime/autonomy.ts';
 
 const baseConfig = {
@@ -241,6 +242,121 @@ test('autonomyTier fails closed on non-array labels', () => {
     autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels: ['rt:tier-approve'] }, baseConfig),
     { tier: 'approve-first', reasons: ['owner-override'] },
   );
+});
+
+test('autonomyTier fails closed on non-object or array action and autonomy', () => {
+  const validAction = lowRiskMerge(['docs/a.md']);
+  for (const invalid of [null, undefined, 'merge', 42, true, false, Symbol('action'), () => {}, []] ) {
+    assert.deepEqual(autonomyTier(invalid, baseConfig), {
+      tier: 'approve-first',
+      reasons: ['invalid-action'],
+    });
+    assert.deepEqual(autonomyTier(validAction, invalid), {
+      tier: 'approve-first',
+      reasons: ['invalid-autonomy'],
+    });
+  }
+
+  assert.deepEqual(autonomyTier([], []), {
+    tier: 'approve-first',
+    reasons: ['invalid-action'],
+  });
+});
+
+test('autonomyTier fails closed on missing, non-array, or non-string paths before safety classification', () => {
+  for (const paths of [undefined, null, 'docs/a.md', 42, {}, new Set(['docs/a.md'])]) {
+    assert.deepEqual(
+      autonomyTier({ ...lowRiskMerge(['docs/a.md']), paths }, baseConfig),
+      { tier: 'approve-first', reasons: ['invalid-paths'] },
+    );
+  }
+
+  for (const badEntry of [null, undefined, 1, true, {}, ['docs/a.md'], Symbol('path')]) {
+    assert.deepEqual(
+      autonomyTier({
+        kind: 'merge',
+        risk: 'risk:low',
+        labels: ['ss:tier-approve'],
+        paths: ['runtime/goals.json', badEntry],
+      }, baseConfig),
+      { tier: 'approve-first', reasons: ['invalid-paths'] },
+    );
+  }
+
+  assert.deepEqual(
+    autonomyTier({ kind: 'merge', risk: 'risk:low' }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-paths'] },
+  );
+  assert.deepEqual(
+    autonomyTier(lowRiskMerge([]), baseConfig),
+    { tier: 'auto-notify', reasons: [] },
+  );
+});
+
+test('autonomyTier treats ss:tier-approve as an owner override', () => {
+  for (const labels of [
+    ['ss:tier-approve'],
+    ['other', 'ss:tier-approve'],
+    ['rt:tier-approve', 'ss:tier-approve'],
+  ]) {
+    assert.deepEqual(
+      autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels }, baseConfig),
+      { tier: 'approve-first', reasons: ['owner-override'] },
+    );
+  }
+
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels: ['ss:tier-approve '] }, baseConfig),
+    { tier: 'auto-silent', reasons: [] },
+  );
+});
+
+test('loadAutonomy tolerates omitted or nullish options and rejects malformed paths before filesystem access', async (t) => {
+  const shippedDefaults = JSON.parse(readFileSync(fileURLToPath(new URL('../../runtime/defaults/autonomy.json', import.meta.url)), 'utf8'));
+  for (const options of [undefined, null]) {
+    const loaded = await loadAutonomy(options);
+    assert.deepEqual(loaded.autonomy, shippedDefaults);
+    assert.deepEqual(loaded.ignored, []);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-autonomy-paths-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const unread = join(dir, 'unread.json');
+  const validDefaults = join(dir, 'defaults.json');
+  writeFileSync(validDefaults, JSON.stringify(baseConfig));
+
+  const omittedField = await loadAutonomy({ hostPath: join(dir, 'missing-host.json') });
+  assert.deepEqual(omittedField.autonomy, shippedDefaults);
+  const omittedHost = await loadAutonomy({ defaultsPath: validDefaults });
+  assert.deepEqual(omittedHost.autonomy, baseConfig);
+  assert.deepEqual(omittedHost.ignored, []);
+
+  const cases = [
+    [{ defaultsPath: '', hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: '   ', hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: 'bad\0path', hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: null, hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: 1, hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: true, hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: {}, hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: ['path'], hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: dir, hostPath: '' }, 'hostPath'],
+    [{ defaultsPath: dir, hostPath: '\t' }, 'hostPath'],
+    [{ defaultsPath: dir, hostPath: 'ok\0' }, 'hostPath'],
+    [{ defaultsPath: dir, hostPath: null }, 'hostPath'],
+    [{ defaultsPath: dir, hostPath: 42 }, 'hostPath'],
+    [{ defaultsPath: unread, hostPath: false }, 'hostPath'],
+  ];
+
+  for (const [options, key] of cases) {
+    await assert.rejects(() => loadAutonomy(options), (err) => {
+      assert.ok(err instanceof TypeError);
+      assert.match(err.message, new RegExp(`${key} must be a non-empty string$`));
+      assert.equal(err.message.includes('\0'), false);
+      assert.equal(existsSync(unread), false);
+      return true;
+    });
+  }
 });
 
 test('autonomyTier fails closed when autonomy list fields are missing or non-arrays', () => {

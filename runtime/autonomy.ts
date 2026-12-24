@@ -44,6 +44,17 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((entry): entry is string => typeof entry === 'string');
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const TIER_APPROVE_LABELS = new Set(['rt:tier-approve', 'ss:tier-approve']);
+
+function assertAutonomyFilePath(name: 'defaultsPath' | 'hostPath', value: unknown): asserts value is string {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) {
+    throw new TypeError(`${name} must be a non-empty string`);
+  }
+}
+
 // Errors name only the key or the file path, never host values or file content.
 async function readHost(path: string): Promise<Record<string, unknown>> {
   let text: string;
@@ -58,10 +69,14 @@ async function readHost(path: string): Promise<Record<string, unknown>> {
 
 // Tighten-only merge: lists intersect with the defaults, the TTL takes the minimum, and the approver may only move to owner.
 // Entries the host adds beyond the defaults are ignored and listed.
-export async function loadAutonomy({
-  defaultsPath = DEFAULTS_PATH,
-  hostPath = HOST_PATH,
-}: { defaultsPath?: string; hostPath?: string } = {}): Promise<{ autonomy: AutonomyConfig; ignored: string[] }> {
+export async function loadAutonomy(
+  options?: { defaultsPath?: string; hostPath?: string } | null,
+): Promise<{ autonomy: AutonomyConfig; ignored: string[] }> {
+  const resolved = options ?? {};
+  const defaultsPath = resolved.defaultsPath === undefined ? DEFAULTS_PATH : resolved.defaultsPath;
+  const hostPath = resolved.hostPath === undefined ? HOST_PATH : resolved.hostPath;
+  assertAutonomyFilePath('defaultsPath', defaultsPath);
+  assertAutonomyFilePath('hostPath', hostPath);
   const text = await readFile(defaultsPath, 'utf8');
   let defaults: unknown;
   try { defaults = JSON.parse(text); }
@@ -169,6 +184,9 @@ const approve = (reasons: string[]): AutonomyTierResult => ({ tier: 'approve-fir
 
 /** Pure tier function: first matching rule wins. Safety files are derived from the live paths only. */
 export function autonomyTier(action: AutonomyAction, autonomy: AutonomyConfig): AutonomyTierResult {
+  if (!isRecord(action)) return approve(['invalid-action']);
+  if (!isRecord(autonomy)) return approve(['invalid-autonomy']);
+  if (!isStringArray(action.paths)) return approve(['invalid-paths']);
   const { kind, category, production, revert, revertOf, labels, risk, paths } = action;
   if (!Array.isArray(autonomy.kinds) || !autonomy.kinds.includes(kind)) return approve(['kind-not-allowed']);
   if (category && ASK_CATEGORIES.includes(category as AskCategory)) return approve([`closed-category:${category}`]);
@@ -177,7 +195,7 @@ export function autonomyTier(action: AutonomyAction, autonomy: AutonomyConfig): 
   const files = safetyFiles(paths);
   if (files.length > 0) return { ...approve(files.map((path) => `safety-file:${path}`)), approver: autonomy.safetyApprover };
   if (labels !== undefined && !Array.isArray(labels)) return approve(['invalid-labels']);
-  if (Array.isArray(labels) && labels.includes('rt:tier-approve')) return approve(['owner-override']);
+  if (Array.isArray(labels) && labels.some((label) => TIER_APPROVE_LABELS.has(label))) return approve(['owner-override']);
   if (risk === 'risk:high') return approve(['risk-high']);
   const silent = Array.isArray(autonomy.silentKinds) && autonomy.silentKinds.includes(kind) &&
     risk === 'risk:low' && paths.length > 0 && !revertOf &&
