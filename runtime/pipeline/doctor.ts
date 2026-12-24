@@ -7,6 +7,9 @@ const DEFAULT_SILENT_PATHS = ['docs/**'];
 export const DEFAULT_IMPLEMENTER_ATTEMPTS = 3;
 
 export async function loadSettings(workspace: string): Promise<Settings> {
+  if (typeof workspace !== 'string' || workspace.includes('\0') || workspace.trim() === '') {
+    refuse('invalid workspace');
+  }
   const primary = join(workspace, '.solosteward', 'settings.json');
   const legacy = join(workspace, '.roundtable', 'settings.json');
   let raw: string;
@@ -29,20 +32,48 @@ export async function loadSettings(workspace: string): Promise<Settings> {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function assertSettingsShape(settings: unknown): asserts settings is Settings {
   if (!isPlainObject(settings)) refuse('invalid .solosteward/settings.json');
   for (const section of ['e2e', 'merge', 'limits', 'roles'] as const) {
-    if (!isPlainObject(settings[section])) refuse(`missing or invalid settings.${section}`);
+    if (!Object.hasOwn(settings, section) || !isPlainObject(settings[section])) {
+      refuse(`missing or invalid settings.${section}`);
+    }
+  }
+}
+
+function formatMode(mode: unknown): string {
+  if (mode === null) return 'null';
+  switch (typeof mode) {
+    case 'string':
+    case 'number':
+    case 'boolean':
+    case 'bigint':
+    case 'undefined':
+      return String(mode);
+    case 'symbol':
+      return Symbol.prototype.toString.call(mode);
+    case 'function':
+      return '[function]';
+    default:
+      try {
+        return Object.prototype.toString.call(mode);
+      } catch {
+        return '[unknown]';
+      }
   }
 }
 
 export function normalizeSettings(settings: Settings): Settings {
   assertSettingsShape(settings);
   const silentPaths = Array.isArray(settings.merge.silentPaths)
-    ? settings.merge.silentPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    ? settings.merge.silentPaths.filter(
+        (p): p is string => typeof p === 'string' && !p.includes('\0') && p.trim().length > 0,
+      )
     : [];
   settings.merge.silentPaths = silentPaths.length ? silentPaths : [...DEFAULT_SILENT_PATHS];
   if (settings.limits.implementerAttempts == null) {
@@ -67,8 +98,11 @@ function pathInside(child: string, root: string): boolean {
 }
 
 export async function doctor(deps: DoctorDeps): Promise<void> {
+  if (!isPlainObject(deps)) refuse('invalid doctor deps');
   normalizeSettings(deps.settings);
   const { settings, workspace, entryPath } = deps;
+  if (deps.realpathFn !== undefined && typeof deps.realpathFn !== 'function') refuse('invalid realpathFn');
+  if (deps.pathEntries !== undefined && !Array.isArray(deps.pathEntries)) refuse('invalid pathEntries');
   const realpathFn = deps.realpathFn ?? realpath;
 
   if (typeof settings.e2e.command !== 'string' || !settings.e2e.command.trim()) {
@@ -110,7 +144,13 @@ export async function doctor(deps: DoctorDeps): Promise<void> {
   if (typeof pause !== 'number' || !Number.isFinite(pause) || pause < 1 || pause > 99) {
     refuse('usagePausePercent outside 1–99');
   }
-  if (settings.heartbeat?.issue !== undefined && (!Number.isInteger(settings.heartbeat.issue) || settings.heartbeat.issue < 1)) refuse('invalid heartbeat.issue');
+  if (Object.hasOwn(settings, 'heartbeat') && settings.heartbeat !== undefined) {
+    if (!isPlainObject(settings.heartbeat)) refuse('invalid heartbeat');
+    if (Object.hasOwn(settings.heartbeat, 'issue')) {
+      const issue = settings.heartbeat.issue;
+      if (typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue < 1) refuse('invalid heartbeat.issue');
+    }
+  }
 
   const pathDirs = deps.pathEntries ?? splitPath(process.env.PATH);
 
@@ -128,14 +168,14 @@ export async function doctor(deps: DoctorDeps): Promise<void> {
     } else if (row.mode === 'native') {
       if (!deps.native) refuse('missing native runner for native role');
     } else {
-      refuse(`unknown mode for role ${role}: ${String((row as { mode?: unknown }).mode)}`);
+      refuse(`unknown mode for role ${role}: ${formatMode((row as { mode?: unknown }).mode)}`);
     }
   }
 
-  if (typeof entryPath !== 'string' || !entryPath.trim()) {
+  if (typeof entryPath !== 'string' || entryPath.includes('\0') || !entryPath.trim()) {
     refuse('unresolvable entry path');
   }
-  if (typeof workspace !== 'string' || !workspace.trim()) {
+  if (typeof workspace !== 'string' || workspace.includes('\0') || !workspace.trim()) {
     refuse('unresolvable workspace');
   }
 

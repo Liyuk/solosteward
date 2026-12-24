@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CONFIG_REFUSAL, ConfigRefusal, doctor, loadSettings, normalizeSettings, runLoop } from '../../runtime/pipeline.ts';
-import { executableOnPath } from '../../runtime/pipeline/env.ts';
+import { executableOnPath, spawnChildEnv } from '../../runtime/pipeline/env.ts';
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -434,6 +434,201 @@ test('doctor refuses blank or non-string entryPath and workspace', async (t) => 
       `workspace=${String(badPath)}`,
     );
   }
+});
+
+test('loadSettings refuses non-string, blank, and NUL workspaces', async () => {
+  for (const workspace of [null, undefined, 42, true, {}, [], '', '   ', '\t\n', 'ws\0path', '\0']) {
+    await assert.rejects(
+      () => loadSettings(workspace),
+      (err) => err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL && !(err instanceof TypeError),
+      `workspace=${typeof workspace === 'string' ? JSON.stringify(workspace) : String(workspace)}`,
+    );
+  }
+});
+
+test('normalizeSettings rejects non-plain settings and sections and drops NUL silentPaths', () => {
+  for (const bad of [new Date(), /re/, new Map(), new Set(), Object.create({ e2e: {} }), new (class Box {})()]) {
+    assert.throws(
+      () => normalizeSettings(bad),
+      (err) => err instanceof ConfigRefusal && err.message === 'invalid .solosteward/settings.json',
+      `settings=${Object.prototype.toString.call(bad)}`,
+    );
+  }
+
+  for (const badSection of [new Date(), /re/, new Map(), new Set(), Object.create({ command: 'echo ok' })]) {
+    for (const section of ['e2e', 'merge', 'limits', 'roles']) {
+      const settings = validSettings();
+      settings[section] = badSection;
+      assert.throws(
+        () => normalizeSettings(settings),
+        (err) => err instanceof ConfigRefusal && err.message === `missing or invalid settings.${section}`,
+        `${section}=${Object.prototype.toString.call(badSection)}`,
+      );
+    }
+  }
+
+  const nullProtoSection = validSettings();
+  nullProtoSection.limits = Object.create(null);
+  nullProtoSection.limits.usageCap = 1;
+  assert.equal(normalizeSettings(nullProtoSection).limits.usageCap, 1);
+
+  const nulOnly = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: ['docs\0/**', '\0', 'a\0b'],
+    },
+  });
+  assert.deepEqual(normalizeSettings(nulOnly).merge.silentPaths, ['docs/**']);
+
+  const mixedNul = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: ['README.md', 'bad\0path', '   ', 'docs/**'],
+    },
+  });
+  assert.deepEqual(normalizeSettings(mixedNul).merge.silentPaths, ['README.md', 'docs/**']);
+});
+
+test('doctor refuses null and non-plain deps, malformed heartbeat, realpathFn, and pathEntries', async (t) => {
+  const layout = layoutFor(t);
+  const base = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: validSettings(),
+    pathEntries: layout.pathEntries,
+  };
+
+  for (const deps of [null, undefined, 'deps', 42, [], new Date(), new Map(), new Set(), Object.create({ ...base })]) {
+    await assert.rejects(
+      () => doctor(deps),
+      (err) => err instanceof ConfigRefusal && err.message === 'invalid doctor deps' && !(err instanceof TypeError),
+      `deps=${Object.prototype.toString.call(deps)}`,
+    );
+  }
+
+  await doctor({
+    ...base,
+    settings: validSettings({ heartbeat: Object.create(null) }),
+  });
+  await doctor({
+    ...base,
+    settings: validSettings({ heartbeat: { issue: Number.MAX_SAFE_INTEGER } }),
+  });
+
+  for (const heartbeat of [null, 'beat', 1, [], new Date(), /re/, new Map(), new Set(), Object.create({ issue: 1 })]) {
+    await assert.rejects(
+      () => doctor({ ...base, settings: validSettings({ heartbeat }) }),
+      (err) => err instanceof ConfigRefusal && err.message === 'invalid heartbeat',
+      `heartbeat=${Object.prototype.toString.call(heartbeat)}`,
+    );
+  }
+
+  for (const issue of [0, -1, 1.5, Number.NaN, Infinity, -Infinity, 2 ** 53, '1', true, null]) {
+    await assert.rejects(
+      () => doctor({ ...base, settings: validSettings({ heartbeat: { issue } }) }),
+      (err) => err instanceof ConfigRefusal && err.message === 'invalid heartbeat.issue',
+      `issue=${String(issue)}`,
+    );
+  }
+
+  for (const realpathFn of [null, 1, 'fn', {}, new Date()]) {
+    await assert.rejects(
+      () => doctor({ ...base, realpathFn }),
+      (err) => err instanceof ConfigRefusal && err.message === 'invalid realpathFn',
+      `realpathFn=${Object.prototype.toString.call(realpathFn)}`,
+    );
+  }
+
+  let sawRealpath = false;
+  await doctor({
+    ...base,
+    realpathFn: async (p) => {
+      sawRealpath = true;
+      return p;
+    },
+  });
+  assert.equal(sawRealpath, true);
+
+  for (const pathEntries of [null, 'not-an-array', { 0: layout.pathEntries[0], length: 1 }, 1]) {
+    await assert.rejects(
+      () => doctor({ ...base, pathEntries }),
+      (err) => err instanceof ConfigRefusal && err.message === 'invalid pathEntries',
+      `pathEntries=${Object.prototype.toString.call(pathEntries)}`,
+    );
+  }
+});
+
+test('doctor refuses NUL entryPath and workspace and formats exotic role modes', async (t) => {
+  const layout = layoutFor(t);
+  const base = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: validSettings(),
+    pathEntries: layout.pathEntries,
+    polled: { value: false },
+  };
+
+  for (const entryPath of [`${layout.entryPath}\0`, 'bin\0roundtable', '\0']) {
+    await assert.rejects(
+      () => doctor({ ...base, entryPath }),
+      (err) => err instanceof ConfigRefusal && err.message === 'unresolvable entry path' && !(err instanceof TypeError),
+    );
+    assert.equal(await runLoop({ ...base, entryPath }), CONFIG_REFUSAL);
+  }
+  for (const workspace of [`${layout.workspace}\0`, 'ws\0', '\0']) {
+    await assert.rejects(
+      () => doctor({ ...base, workspace }),
+      (err) => err instanceof ConfigRefusal && err.message === 'unresolvable workspace' && !(err instanceof TypeError),
+    );
+    assert.equal(await runLoop({ ...base, workspace }), CONFIG_REFUSAL);
+  }
+
+  for (const mode of [Object.create(null), Symbol('dispatch'), Symbol()]) {
+    const settings = validSettings({
+      roles: {
+        implementer: { mode, harness: 'grok', model: 'composer-2.5' },
+        reviewer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+        fixer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+      },
+    });
+    await assert.rejects(
+      () => doctor({ ...base, settings }),
+      (err) =>
+        err instanceof ConfigRefusal &&
+        err.message.startsWith('unknown mode for role implementer: ') &&
+        !(err instanceof TypeError),
+      `mode=${Object.prototype.toString.call(mode)}`,
+    );
+    assert.equal(await runLoop({ ...base, settings }), CONFIG_REFUSAL);
+  }
+});
+
+test('spawnChildEnv returns an empty object for null and non-object env', () => {
+  for (const env of [null, 1, 'PATH=/bin', false, Symbol('env')]) {
+    assert.deepEqual(spawnChildEnv(env), {}, `env=${String(env)}`);
+  }
+  const scrubbed = Object.create(null);
+  scrubbed.PATH = '/usr/bin';
+  scrubbed.GH_TOKEN = 'secret';
+  assert.deepEqual(spawnChildEnv(scrubbed), { PATH: '/usr/bin' });
+  assert.equal(spawnChildEnv().PATH, process.env.PATH);
+});
+
+test('executableOnPath returns false for non-array dirs and skips NUL dirs', async (t) => {
+  const grokBin = installGrokOnPath();
+  t.after(() => rmSync(grokBin, { recursive: true, force: true }));
+
+  for (const dirs of [null, undefined, 'not-an-array', grokBin, { 0: grokBin, length: 1 }, 1]) {
+    assert.equal(await executableOnPath('grok', dirs), false, `dirs=${Object.prototype.toString.call(dirs)}`);
+  }
+  assert.equal(await executableOnPath('grok', [`${grokBin}\0`, grokBin]), true);
+  assert.equal(await executableOnPath('grok', ['\0', `${grokBin}\0bad`]), false);
 });
 
 test('executableOnPath returns false for directories and skips to later executable file', async (t) => {
