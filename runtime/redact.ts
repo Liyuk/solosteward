@@ -12,6 +12,7 @@ const SECRET = [
 ];
 
 export function redactSecrets(text: string): string {
+  if (typeof text !== 'string') return '';
   let out = text;
   for (const pattern of SECRET) out = out.replace(pattern, '[redacted]');
   return out;
@@ -40,6 +41,7 @@ export function oneLine(text: string, max = DEFAULT_ONE_LINE_MAX): string {
 }
 
 export function diffHasSecret(diff: string): boolean {
+  if (typeof diff !== 'string') return false;
   const added = diff
     .split('\n')
     .filter((line) => line.startsWith('+') && !/^\+\+\+(?:$|\s)/.test(line))
@@ -167,7 +169,9 @@ function extractDiffPaths(block: string): string[] {
 
 /** Drop hunks whose path matches a configured sensitive path. Always redact secrets. */
 export function redactDiff(diff: string, sensitivePaths: readonly string[]): string {
-  const needles = sensitivePaths.map(normalizeSensitivePath).filter(Boolean);
+  if (typeof diff !== 'string') return '';
+  const paths = Array.isArray(sensitivePaths) ? sensitivePaths : [];
+  const needles = paths.filter((p): p is string => typeof p === 'string').map(normalizeSensitivePath).filter(Boolean);
   const blocks = diff.split(/(?=^diff --git )/m);
   const kept = blocks.map((block) => {
     const header = (block.split('\n')[0] ?? '').replace(/\r$/, '');
@@ -224,7 +228,8 @@ function normalizeFailureLine(line: string): string {
  * Returns `<8-char-hash>: <first normalized line>`.
  */
 export function failureSignature(text: string): string {
-  const rawLines = text
+  const raw = typeof text === 'string' ? text : '';
+  const rawLines = raw
     .replace(ANSI_CSI_RE, '')
     .replace(ANSI_OSC_RE, '')
     .replace(/\r/g, '')
@@ -251,5 +256,6 @@ export function failureSignature(text: string): string {
 
 /** Extract the normalized first line from a `failureSignature` string. */
 export function failureSignatureLine(signature: string): string {
+  if (typeof signature !== 'string') return '';
   return signature.replace(/^[0-9a-f]{8}:\s*/, '');
 }

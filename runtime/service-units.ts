@@ -38,11 +38,28 @@ function assertNonEmptyPath(name: string, value: string): void {
   }
 }
 
+const HOME_CONTROL_RE = /[\r\n\0]/;
+
 function assertValidPath(name: string, value: string): void {
   assertNonEmptyPath(name, value);
-  if (/[\r\n\0]/.test(value)) {
+  if (HOME_CONTROL_RE.test(value)) {
     throw new Error(`${name} must not contain CR, LF, or NUL characters`);
   }
+}
+
+/** Blank, whitespace-only, or non-string home falls back to `homedir()`; padded home is trimmed. */
+function normalizedHome(home: unknown): string {
+  if (typeof home !== 'string' || !home.trim()) return homedir();
+  return home.trim();
+}
+
+function serviceLocalBin(home: unknown): string | undefined {
+  if (typeof home !== 'string') return undefined;
+  if (HOME_CONTROL_RE.test(home)) {
+    throw new Error('home must not contain CR, LF, or NUL characters');
+  }
+  const trimmed = home.trim();
+  return trimmed ? join(trimmed, '.local', 'bin') : undefined;
 }
 
 function escapeSystemdSpecifiers(value: string): string {
@@ -66,10 +83,11 @@ function assertNoUnresolvedPlaceholders(content: string): void {
   if (/<[a-z-]+>/.test(executable)) throw new Error('unresolved systemd unit placeholder');
 }
 
-function defaultServicePath(nodePath: string, home: string = homedir()): string {
+function defaultServicePath(nodePath: string, home: unknown = homedir()): string {
+  const localBin = serviceLocalBin(home);
   const candidates = [
     dirname(nodePath),
-    ...(home.trim() ? [join(home, '.local', 'bin')] : []),
+    ...(localBin ? [localBin] : []),
     '/opt/homebrew/bin',
     '/usr/local/bin',
     '/usr/bin',
@@ -192,6 +210,7 @@ export function collapseHomebrewNodePath(
   nodePath: string,
   exists: (path: string) => boolean = existsSync,
 ): string {
+  if (typeof nodePath !== 'string') return '';
   const match = HOMEBREW_CELLAR_NODE_RE.exec(nodePath);
   if (!match) return nodePath;
   const [, prefix, pkg] = match;
@@ -204,7 +223,7 @@ export function collapseHomebrewNodePath(
 
 /** Return true if `nodePath` points into a versioned Homebrew Cellar directory. */
 export function isHomebrewCellarNodePath(nodePath: string): boolean {
-  return HOMEBREW_CELLAR_NODE_RE.test(nodePath);
+  return typeof nodePath === 'string' && HOMEBREW_CELLAR_NODE_RE.test(nodePath);
 }
 
 /** Return `~/Documents`, `~/Desktop`, or `~/Downloads` when `targetPath` is inside one, else null. */
@@ -222,7 +241,7 @@ export function findTccProtectedFolder(targetPath: string, home: string = homedi
 }
 
 export function installedSupervisorPlistPath(home: string = homedir()): string {
-  return join(home, 'Library', 'LaunchAgents', `${LAUNCHD_SUPERVISOR_LABEL}.plist`);
+  return join(normalizedHome(home), 'Library', 'LaunchAgents', `${LAUNCHD_SUPERVISOR_LABEL}.plist`);
 }
 
 const NAMED_XML_ENTITIES: Record<string, string> = {
@@ -257,31 +276,46 @@ export function extractPlistProgramArguments(plistXml: string): string[] {
   return args;
 }
 
-export async function checkMacosTccWarnings(options: {
+type MacosTccWarningOptions = {
   home?: string;
   platform?: NodeJS.Platform;
   paths?: Array<{ label: string; path: string }>;
   plistPath?: string;
-}): Promise<string[]> {
-  const platform = options.platform ?? process.platform;
+};
+
+function macosTccOptions(options: unknown): MacosTccWarningOptions {
+  if (!options || typeof options !== 'object') return {};
+  return options as MacosTccWarningOptions;
+}
+
+export async function checkMacosTccWarnings(options: MacosTccWarningOptions | null = {}): Promise<string[]> {
+  const opts = macosTccOptions(options);
+  const platform = opts.platform ?? process.platform;
   if (platform !== 'darwin') return [];
-  const home = options.home ?? homedir();
+  const home = normalizedHome(opts.home);
   const warnings: string[] = [];
   const seen = new Set<string>();
-  for (const entry of options.paths ?? []) {
-    if (!entry.path) continue;
-    const resolved = resolve(entry.path);
-    const key = `${entry.label}:${resolved}`;
+  const paths = Array.isArray(opts.paths) ? opts.paths : [];
+  for (const entry of paths) {
+    if (!entry || typeof entry !== 'object') continue;
+    const pathValue = entry.path;
+    if (typeof pathValue !== 'string' || !pathValue.trim()) continue;
+    const label = typeof entry.label === 'string' ? entry.label : '';
+    const resolved = resolve(pathValue);
+    const key = `${label}:${resolved}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const folder = findTccProtectedFolder(resolved, home);
     if (folder) {
       warnings.push(
-        `warning: ${entry.label} (${resolved}) is inside TCC-protected ${folder}; macOS may block background launchd access or prompt repeatedly. Move it outside ${folder} (e.g. ~/src or ~/.solosteward). To inspect TCC denials: ${TCC_DIAGNOSTIC_COMMAND}`,
+        `warning: ${label} (${resolved}) is inside TCC-protected ${folder}; macOS may block background launchd access or prompt repeatedly. Move it outside ${folder} (e.g. ~/src or ~/.solosteward). To inspect TCC denials: ${TCC_DIAGNOSTIC_COMMAND}`,
       );
     }
   }
-  const plistPath = options.plistPath ?? installedSupervisorPlistPath(home);
+  const rawPlistPath = opts.plistPath;
+  const plistPath = typeof rawPlistPath === 'string' && rawPlistPath.trim()
+    ? rawPlistPath.trim()
+    : installedSupervisorPlistPath(home);
   try {
     const plistXml = await readFile(plistPath, 'utf8');
     const args = extractPlistProgramArguments(plistXml);
@@ -301,11 +335,15 @@ export async function checkMacosTccWarnings(options: {
   return warnings;
 }
 
-export function defaultWorkingDirectory(home: string = homedir(), env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.SOLOSTEWARD_HOME?.trim() || env.ROUNDTABLE_HOME?.trim();
+export function defaultWorkingDirectory(home: string = homedir(), env: NodeJS.ProcessEnv | null = process.env): string {
+  const safeEnv = env ?? process.env;
+  const solo = typeof safeEnv.SOLOSTEWARD_HOME === 'string' ? safeEnv.SOLOSTEWARD_HOME.trim() : '';
+  const round = typeof safeEnv.ROUNDTABLE_HOME === 'string' ? safeEnv.ROUNDTABLE_HOME.trim() : '';
+  const override = solo || round;
   if (override) return override;
-  const next = join(home, '.solosteward');
-  const legacy = join(home, '.roundtable');
+  const root = normalizedHome(home);
+  const next = join(root, '.solosteward');
+  const legacy = join(root, '.roundtable');
   if (!existsSync(next) && existsSync(legacy)) return legacy;
   return next;
 }
