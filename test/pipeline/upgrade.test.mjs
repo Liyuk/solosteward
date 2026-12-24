@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkS
 import { access } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
@@ -26,6 +26,7 @@ import {
   extractPinFromGitArchive,
   LAUNCHD_START_BURST,
   PACKAGE_BIN,
+  pinInstallIsCurrent,
   readActiveSha,
   readPreviousSha,
   recordSupervisedStart,
@@ -344,6 +345,31 @@ test('defaultReleasesRoot returns ~/.local/share/solosteward/releases with legac
     assert.equal(
       defaultReleasesRoot(missingHome, { ROUNDTABLE_RELEASES_DIR: '/opt/rt/releases' }),
       '/opt/rt/releases',
+    );
+    assert.equal(defaultReleasesRoot('', {}), defaultReleasesRoot(homedir(), {}));
+    assert.equal(
+      defaultReleasesRoot('  \t\n  ', {
+        XDG_DATA_HOME: '  ',
+        SOLOSTEWARD_RELEASES_DIR: '',
+        ROUNDTABLE_RELEASES_DIR: '   ',
+      }),
+      defaultReleasesRoot(homedir(), {}),
+    );
+    assert.equal(
+      defaultReleasesRoot(`  ${missingHome}  `, {}),
+      defaultReleasesRoot(missingHome, {}),
+    );
+    assert.equal(
+      defaultReleasesRoot('   ', { XDG_DATA_HOME: '/var/data' }),
+      join('/var/data', 'solosteward', 'releases'),
+    );
+    assert.equal(
+      defaultReleasesRoot('', { SOLOSTEWARD_RELEASES_DIR: '/opt/ss/releases' }),
+      '/opt/ss/releases',
+    );
+    assert.equal(
+      defaultReleasesRoot(`  ${legacyHome}  `, {}),
+      join(legacyHome, '.local', 'share', 'roundtable-v2', 'releases'),
     );
   } finally {
     rmSync(missingHome, { recursive: true, force: true });
@@ -1025,4 +1051,117 @@ test('extractPinFromGitArchive preserves slash-containing default branch name fr
     /install: git object .* not found/,
   );
   assert.deepEqual(fetchedBranches, [targetSha, 'release/v1']);
+});
+
+test('resolvePinnedSha and pinInstallIsCurrent reject unsafe current symlink basenames', async (t) => {
+  const releases = mkdtempSync(join(tmpdir(), 'rt-pin-symlink-'));
+  t.after(() => rmSync(releases, { recursive: true, force: true }));
+  const entryPath = unitEntryPath(releases);
+  const sha = 'abc1234';
+  mkdirSync(join(releases, sha, 'bin'), { recursive: true });
+  writeFileSync(join(releases, sha, PACKAGE_BIN), '#!/usr/bin/env node\n');
+
+  for (const bad of [null, undefined, '', '   ', '.', '..', CURRENT_LINK, '-flag', 'sha space', 'a/b', 'sha\nname']) {
+    assert.equal(await pinInstallIsCurrent(releases, bad), false);
+  }
+
+  writeFileSync(join(releases, 'active'), `${sha}\n`);
+  for (const badTarget of ['.', '..', CURRENT_LINK, '-evil', '/tmp/-flag', 'nested/current', 'sha space']) {
+    rmSync(join(releases, CURRENT_LINK), { force: true });
+    symlinkSync(badTarget, join(releases, CURRENT_LINK));
+    assert.equal(await resolvePinnedSha(entryPath, releases), sha);
+    rmSync(join(releases, 'active'), { force: true });
+    assert.equal(await resolvePinnedSha(entryPath, releases), CURRENT_LINK);
+    assert.equal(await pinInstallIsCurrent(releases, sha), false);
+    writeFileSync(join(releases, 'active'), `${sha}\n`);
+    assert.equal(await pinInstallIsCurrent(releases, sha), false);
+  }
+
+  rmSync(join(releases, CURRENT_LINK), { force: true });
+  symlinkSync(`nested/${sha}`, join(releases, CURRENT_LINK));
+  rmSync(join(releases, 'active'), { force: true });
+  assert.equal(await resolvePinnedSha(entryPath, releases), sha);
+  writeFileSync(join(releases, 'active'), `${sha}\n`);
+  assert.equal(await pinInstallIsCurrent(releases, sha), true);
+});
+
+test('extractPinFromGitArchive ignores blank or unsafe default branch names', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-pin-unsafe-branch-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const targetSha = 'abcdef0123456789abcdef0123456789abcdef01';
+  let caseId = 0;
+
+  async function fetchedBranch(explicit, symbolicStdout, symbolicCode = 0) {
+    const calls = [];
+    const destDir = join(root, 'dest', String(caseId++));
+    const spawnFn = (command, args) => {
+      calls.push([command, ...args]);
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      if (command === 'git' && args.includes('cat-file')) {
+        queueMicrotask(() => child.emit('close', 1, null));
+        return child;
+      }
+      if (command === 'git' && args.includes('symbolic-ref')) {
+        queueMicrotask(() => {
+          if (symbolicStdout != null) {
+            child.stdout.write(symbolicStdout);
+            child.stdout.end();
+          }
+          child.emit('close', symbolicCode, null);
+        });
+        return child;
+      }
+      if (command === 'git' && args.includes('fetch')) {
+        queueMicrotask(() => child.emit('close', 1, null));
+        return child;
+      }
+      throw new Error(`unexpected spawn ${command} ${args.join(' ')}`);
+    };
+    await assert.rejects(
+      extractPinFromGitArchive(root, targetSha, destDir, spawnFn, { defaultBranch: explicit }),
+      /install: git object .* not found/,
+    );
+    const fetches = calls.filter((args) => args[0] === 'git' && args.includes('fetch')).map((args) => args.at(-1));
+    return {
+      fetches,
+      sawSymbolic: calls.some((args) => args.includes('symbolic-ref')),
+    };
+  }
+
+  const slash = await fetchedBranch('   ', 'refs/remotes/origin/release/v1\n');
+  assert.equal(slash.sawSymbolic, true);
+  assert.deepEqual(slash.fetches, [targetSha, 'release/v1']);
+
+  for (const explicit of ['-evil', '--upload-pack=evil', 'bad branch', 'bad\nbranch', 'bad\u0001name', '\t']) {
+    const fallen = await fetchedBranch(explicit, 'refs/remotes/origin/release/v1\n');
+    assert.equal(fallen.sawSymbolic, true, explicit);
+    assert.deepEqual(fallen.fetches, [targetSha, 'release/v1']);
+  }
+
+  const trimmed = await fetchedBranch('  release/v1  ', 'refs/remotes/origin/main\n');
+  assert.equal(trimmed.sawSymbolic, false);
+  assert.deepEqual(trimmed.fetches, [targetSha, 'release/v1']);
+
+  for (const symbolic of [
+    'refs/remotes/origin/-evil\n',
+    'refs/remotes/origin/--upload-pack=evil\n',
+    'refs/remotes/origin/bad name\n',
+    'refs/remotes/origin/bad\nname\n',
+    'refs/remotes/origin/bad\u0001name\n',
+    'refs/remotes/origin/\n',
+    '-evil\n',
+    'refs/heads/-evil\n',
+    '',
+  ]) {
+    const fallen = await fetchedBranch(undefined, symbolic);
+    assert.equal(fallen.sawSymbolic, true, JSON.stringify(symbolic));
+    assert.deepEqual(fallen.fetches, [targetSha, 'main']);
+  }
+
+  const missingSym = await fetchedBranch('   ', '', 1);
+  assert.equal(missingSym.sawSymbolic, true);
+  assert.deepEqual(missingSym.fetches, [targetSha, 'main']);
 });
