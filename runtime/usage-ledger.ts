@@ -43,6 +43,8 @@ export const createLedger = (): UsageLedger => ({ rows: [] });
 
 /** Append one model call: { issue, role, model, inputTokens, outputTokens, wallMs, cost, at }. */
 export function recordUsage(ledger: UsageLedger, row: UsageRow): void {
+  // Non-plain rows spread into `{}` or indexed objects and would inflate call counts.
+  if (!isPlainObject(row)) return;
   ledger.rows.push({ ...row });
 }
 
@@ -58,7 +60,14 @@ const nonEmptyString = (v: unknown, fallback: string): string => {
 };
 
 // Event rows (e.g. a fallback switch) are kept for audit and never counted as calls.
-const callRows = (rows: UsageRow[]): UsageRow[] => rows.filter((r) => isPlainObject(r) && r.event === undefined);
+const callRows = (rows: unknown): UsageRow[] =>
+  (Array.isArray(rows) ? rows : []).filter((r) => isPlainObject(r) && r.event === undefined);
+
+// Nullish ledgers, non-objects, and non-array `rows` are an empty call list, not a throw.
+const readCallRows = (ledger: unknown): UsageRow[] => {
+  if (ledger == null || typeof ledger !== 'object') return [];
+  return callRows((ledger as { rows?: unknown }).rows);
+};
 
 const totalsOf = (rows: UsageRow[]): UsageTotals => rows.reduce((sum, r) => ({
   calls: sum.calls + 1,
@@ -69,12 +78,14 @@ const totalsOf = (rows: UsageRow[]): UsageTotals => rows.reduce((sum, r) => ({
 }), { calls: 0, inputTokens: 0, outputTokens: 0, wallMs: 0, cost: 0 });
 
 // Session-level fields default on read, so legacy rows (no new fields) roll up as 'unknown'/0 and stored rows stay verbatim.
+const own = (r: object, key: string): unknown => (Object.hasOwn(r, key) ? (r as Record<string, unknown>)[key] : undefined);
+
 const withDefaults = (r: UsageRow) => ({
   ...r,
-  harness: nonEmptyString(r.harness, 'unknown'),
-  mode: nonEmptyString(r.mode, 'unknown'),
-  cacheReadTokens: finiteNumber(r.cacheReadTokens),
-  cacheWriteTokens: finiteNumber(r.cacheWriteTokens),
+  harness: nonEmptyString(own(r, 'harness'), 'unknown'),
+  mode: nonEmptyString(own(r, 'mode'), 'unknown'),
+  cacheReadTokens: finiteNumber(own(r, 'cacheReadTokens')),
+  cacheWriteTokens: finiteNumber(own(r, 'cacheWriteTokens')),
 });
 
 const sumRows = (rows: ReturnType<typeof withDefaults>[]): RollupTotals => rows.reduce((sum, r) => ({
@@ -92,22 +103,37 @@ const sumRows = (rows: ReturnType<typeof withDefaults>[]): RollupTotals => rows.
  * 'issue' | 'harness' | 'model' | 'role'. Returns `{ [groupKey]: totals }`; keys are strings (object-key semantics).
  * Example: rollup(ledger, 'harness') -> { pi: {...}, codex: {...} }. Legacy rows group under harness 'unknown'.
  */
+const GROUP_BY = new Set<string>(['issue', 'harness', 'model', 'role']);
+
 export function rollup(ledger: UsageLedger, by: 'issue' | 'harness' | 'model' | 'role'): Record<string, RollupTotals> {
+  // Unsupported keys (`__proto__`, `constructor`, `toString`, …) must not become group lookups.
+  if (!GROUP_BY.has(by)) return {};
   const groups: Record<string, ReturnType<typeof withDefaults>[]> = Object.create(null);
-  for (const r of callRows(ledger.rows).map(withDefaults)) (groups[String(r[by])] ??= []).push(r);
+  for (const raw of readCallRows(ledger)) {
+    const r = withDefaults(raw);
+    // Own properties only: inherited Object.prototype values must not leak as group keys.
+    const value = Object.hasOwn(r, by) ? r[by] : undefined;
+    (groups[String(value)] ??= []).push(r);
+  }
   return Object.fromEntries(Object.entries(groups).map(([key, rows]) => [key, sumRows(rows)]));
 }
 
 export const issueTotals = (ledger: UsageLedger, issue: string | number): UsageTotals =>
-  totalsOf(callRows(ledger.rows).filter((r) => r.issue === issue));
+  totalsOf(readCallRows(ledger).filter((r) => r.issue === issue));
 
 export const roleTotals = (ledger: UsageLedger, issue: string | number, role: string): UsageTotals =>
-  totalsOf(callRows(ledger.rows).filter((r) => r.issue === issue && r.role === role));
+  totalsOf(readCallRows(ledger).filter((r) => r.issue === issue && r.role === role));
 
 /** Input plus output tokens spent on an issue by rows recorded strictly after `afterAt`. */
-export const tokensSince = (ledger: UsageLedger, { issue, afterAt }: { issue: string | number; afterAt: number }): number => callRows(ledger.rows)
-  .filter((r) => r.issue === issue && typeof r.at === 'number' && Number.isFinite(r.at) && r.at > afterAt)
-  .reduce((sum, r) => sum + finiteNumber(r.inputTokens) + finiteNumber(r.outputTokens), 0);
+export const tokensSince = (ledger: UsageLedger, options: { issue: string | number; afterAt: number }): number => {
+  if (options == null || typeof options !== 'object') return 0;
+  const { issue, afterAt } = options;
+  // Require a real number so null and numeric strings are not coerced; keep ±Infinity.
+  if (typeof afterAt !== 'number' || Number.isNaN(afterAt)) return 0;
+  return readCallRows(ledger)
+    .filter((r) => r.issue === issue && typeof r.at === 'number' && Number.isFinite(r.at) && r.at > afterAt)
+    .reduce((sum, r) => sum + finiteNumber(r.inputTokens) + finiteNumber(r.outputTokens), 0);
+};
 
 const usagePath = (issue: string | number): string => `state/usage/${assertSafeId(issue)}.json`;
 
@@ -135,6 +161,7 @@ export async function loadUsageLedger(workRoot: string, issue: string | number):
 
 /** Append one row to its issue's persisted ledger. */
 export async function recordUsageRow(workRoot: string, row: UsageRow & { issue: string | number }): Promise<void> {
+  if (!isPlainObject(row)) throw new TypeError('usage row must be a plain object');
   const confinement = await createConfinement(workRoot);
   const { rows } = await loadUsageLedger(workRoot, row.issue);
   rows.push({ ...row });
