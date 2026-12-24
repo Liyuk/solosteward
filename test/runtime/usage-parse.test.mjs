@@ -113,6 +113,82 @@ test('non-object or array events and pi message payloads are ignored', () => {
   assert.equal(parseUsage('pi', malformedMessages), null);
 });
 
+test('parseUsage returns null for non-string harness without coercing or throwing', () => {
+  const output = jsonl({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } });
+  const harnesses = [
+    ['codex'],
+    { toString: null },
+    { toString() { return 'codex'; } },
+    Object.create(null),
+    Symbol('codex'),
+  ];
+  for (const harness of harnesses) {
+    assert.equal(parseUsage(harness, output), null);
+    assert.equal(parseUsage(harness, Buffer.from(output, 'utf8')), null);
+  }
+});
+
+test('parseUsage returns null for non-string non-Buffer output and still parses string and Buffer output', () => {
+  const codex = jsonl({ type: 'turn.completed', usage: { input_tokens: 4, cached_input_tokens: 1, output_tokens: 2 } });
+  const pi = jsonl({ type: 'message_end', message: { role: 'assistant', usage: { input: 6, cacheRead: 2, output: 1 } } });
+  const badOutputs = [
+    12,
+    { type: 'turn.completed', usage: { input_tokens: 4 } },
+    Object.create(null),
+    Symbol('output'),
+    { toString: null },
+  ];
+  for (const output of badOutputs) {
+    assert.equal(parseUsage('codex', output), null);
+    assert.equal(parseUsage('pi', output), null);
+  }
+  assert.deepEqual(parseUsage('codex', codex), { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 });
+  assert.deepEqual(parseUsage('codex', Buffer.from(codex, 'utf8')), { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 });
+  assert.deepEqual(parseUsage('pi', pi), { inputTokens: 6, cachedInputTokens: 2, outputTokens: 1 });
+  assert.deepEqual(parseUsage('pi', Buffer.from(pi, 'utf8')), { inputTokens: 6, cachedInputTokens: 2, outputTokens: 1 });
+});
+
+test('sumUsage returns zeroed totals for non-array usages or non-plain-object fields', () => {
+  const zero = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  const fields = { input: 'input', cached: 'cached', output: 'output' };
+  const usages = [{ input: 9, cached: 3, output: 1 }];
+  for (const badUsages of [null, undefined, { input: 9, cached: 3, output: 1 }, 'usage', 1, true, Symbol('usages')]) {
+    assert.deepEqual(sumUsage(badUsages, fields), zero);
+  }
+  for (const badFields of [null, undefined, ['input', 'cached', 'output'], 'input', 1, true, Symbol('fields')]) {
+    assert.deepEqual(sumUsage(usages, badFields), zero);
+  }
+});
+
+test('sumUsage skips non-plain-object rows and treats non-string or blank field names as 0', () => {
+  const fields = { input: 'input', cached: 'cached', output: 'output' };
+  assert.deepEqual(sumUsage([
+    null,
+    undefined,
+    1,
+    'row',
+    true,
+    Symbol('row'),
+    [],
+    [4, 1, 2],
+    { input: 4, cached: 1, output: 2 },
+  ], fields), { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 });
+
+  const row = { input: 8, cached: 2, output: 3, '': 99, '   ': 77 };
+  assert.deepEqual(sumUsage([row], { input: '', cached: 'cached', output: 'output' }), {
+    inputTokens: 0, cachedInputTokens: 2, outputTokens: 3,
+  });
+  assert.deepEqual(sumUsage([row], { input: '   ', cached: '\n', output: '\t' }), {
+    inputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
+  });
+  assert.deepEqual(sumUsage([row], { input: 1, cached: null, output: undefined }), {
+    inputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
+  });
+  assert.deepEqual(sumUsage([row], { input: Symbol('input'), cached: false, output: 'output' }), {
+    inputTokens: 0, cachedInputTokens: 0, outputTokens: 3,
+  });
+});
+
 test('sumUsage ignores inherited properties and invalid numbers (string, NaN, Infinity, negative)', () => {
   const protoUsage = Object.assign(Object.create({ input: 999, cached: 888, output: 777 }), {
     input: 10,
