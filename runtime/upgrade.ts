@@ -47,12 +47,13 @@ export function releasesRootForEntry(entryPath: string): string {
   return dirname(dirname(dirname(entryPath)));
 }
 
-/** Default `~/.local/share/solosteward/releases` (falling back to `~/.local/share/roundtable-v2/releases` if legacy exists), or `$XDG_DATA_HOME/...` / `SOLOSTEWARD_RELEASES_DIR` (`ROUNDTABLE_RELEASES_DIR`). */
+/** Default `~/.local/share/solosteward/releases` (falling back to `~/.local/share/roundtable-v2/releases` if legacy exists), or `$XDG_DATA_HOME/...` / `SOLOSTEWARD_RELEASES_DIR` (`ROUNDTABLE_RELEASES_DIR`). Blank home falls back to `homedir()`. */
 export function defaultReleasesRoot(home: string = homedir(), env: NodeJS.ProcessEnv = process.env): string {
   const override = env.SOLOSTEWARD_RELEASES_DIR?.trim() || env.ROUNDTABLE_RELEASES_DIR?.trim();
   if (override) return override;
   const dataHome = env.XDG_DATA_HOME?.trim();
-  const shareRoot = dataHome || join(home, '.local', 'share');
+  const homeRoot = home.trim() || homedir();
+  const shareRoot = dataHome || join(homeRoot, '.local', 'share');
   const nextBase = join(shareRoot, 'solosteward');
   const legacyBase = join(shareRoot, 'roundtable-v2');
   const base = !existsSync(nextBase) && existsSync(legacyBase) ? legacyBase : nextBase;
@@ -120,12 +121,8 @@ export async function resolvePinnedSha(entryPath: string, releasesRoot: string):
   if (active) return active;
   const installName = basename(dirname(dirname(entryPath)));
   if (installName !== CURRENT_LINK) return installName;
-  try {
-    const target = await readlink(join(releasesRoot, CURRENT_LINK));
-    return basename(target);
-  } catch {
-    return installName;
-  }
+  const linked = await currentSymlinkSha(releasesRoot);
+  return linked ?? installName;
 }
 
 /** Return the running release pin sha, or null when not running from a releases install. */
@@ -169,13 +166,15 @@ async function installDirExists(dir: string): Promise<boolean> {
 async function currentSymlinkSha(releasesRoot: string): Promise<string | null> {
   try {
     const target = await readlink(join(releasesRoot, CURRENT_LINK));
-    return basename(target);
+    const name = basename(target);
+    return isSafeReleaseSha(name) ? name : null;
   } catch {
     return null;
   }
 }
 
 export async function pinInstallIsCurrent(releasesRoot: string, sha: string): Promise<boolean> {
+  if (!isSafeReleaseSha(sha)) return false;
   if ((await readActiveSha(releasesRoot)) !== sha) return false;
   if (!(await installDirExists(join(candidateInstallDir(releasesRoot, sha), PACKAGE_BIN)))) return false;
   return (await currentSymlinkSha(releasesRoot)) === sha;
@@ -268,14 +267,24 @@ async function runGit(
   });
 }
 
+function safeBranchName(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const name = raw.trim();
+  if (!name || name.startsWith('-')) return null;
+  if (/[\s\u0000-\u001f\u007f]/.test(name)) return null;
+  return name;
+}
+
 async function resolveDefaultBranch(repoRoot: string, spawnFn: ProcessSpawn, explicit?: string): Promise<string> {
-  if (explicit) return explicit;
+  const explicitName = safeBranchName(explicit);
+  if (explicitName) return explicitName;
   const sym = await runGit(repoRoot, ['symbolic-ref', 'refs/remotes/origin/HEAD'], spawnFn);
   if (sym.code === 0) {
     const ref = sym.stdout.trim();
     const prefix = 'refs/remotes/origin/';
     const name = ref.startsWith(prefix) ? ref.slice(prefix.length) : ref.split('/').pop();
-    if (name) return name;
+    const branch = safeBranchName(name);
+    if (branch) return branch;
   }
   return 'main';
 }
