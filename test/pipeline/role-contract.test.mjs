@@ -437,9 +437,16 @@ test('selectClaimIssueNumber skips malformed rows, bad ids, and non-positive-saf
 test('runLoop does not call runImplementerPullRequest for non-positive-safe-integer claim issues', async (t) => {
   const layout = layoutFor(t);
   const seen = [];
-  const git = { ensureWorktree: async (issue) => { seen.push(issue); return ''; } };
+  const git = {
+    ensureWorktree: async (issue) => { seen.push(issue); return ''; },
+    pushBranch: async () => {},
+  };
   const deps = {
-    forge: {},
+    forge: {
+      getIssue: async () => ({}),
+      findPullRequestForBranch: async () => null,
+      createPullRequest: async () => ({}),
+    },
     git,
     spawn: () => ({}),
     native: { run: async () => ({}) },
