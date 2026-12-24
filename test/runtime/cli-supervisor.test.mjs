@@ -201,6 +201,35 @@ test('handleSupervise resolves relative --releases against cwd and completes a o
   assert.equal(code, 0, io.err);
 });
 
+test('handleSupervise accepts process.env instead of rejecting it as invalid context', async (t) => {
+  const home = makeHome(t);
+  const cwd = mkdtempSync(join(tmpdir(), 'rt-cli-supervisor-env-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const hostLike = Object.create(Object.getPrototypeOf(process.env));
+  for (const env of [process.env, hostLike]) {
+    const io = capture();
+    const code = await handleSupervise({
+      cmd: 'supervise',
+      parsed: { positionals: ['supervise'], values: {} },
+      home,
+      cwd,
+      env,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      deps: { runOnce: true, supervisorBinding: binding(cwd) },
+    });
+    assert.equal(code, 0, io.err);
+    assert.doesNotMatch(io.err, /invalid context/);
+  }
+  const { io, ctx } = baseCtx(home, {}, ['supervise'], {
+    cwd,
+    env: new (class NotEnv {})(),
+    deps: { runOnce: true, supervisorBinding: binding(cwd) },
+  });
+  assert.equal(await handleSupervise(ctx), 2);
+  assert.match(io.err, /invalid context/);
+});
+
 test('supervisor commands reject non-string, blank, and NUL positionals without throwing', async (t) => {
   const home = makeHome(t);
   const cases = [

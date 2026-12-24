@@ -38,6 +38,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   }
 }
 
+/**
+ * Node's process.env is a host object whose prototype is neither Object.prototype
+ * nor null. Production `main()` passes that object when `deps.env` is unset.
+ */
+function isEnv(value: unknown): value is object {
+  if (isRecord(value)) return true;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    return Object.getPrototypeOf(value) === Object.getPrototypeOf(process.env);
+  } catch {
+    return false;
+  }
+}
+
 function quote(value: unknown): string {
   try {
     if (typeof value === 'string') return JSON.stringify(value);
@@ -178,7 +192,7 @@ function requireCwd(stderr: Writer, prefix: string, cwd: unknown): string | numb
 }
 
 function requireEnv(stderr: Writer, prefix: string, env: unknown): object | number {
-  if (!isRecord(env)) return fail(stderr, `${prefix}: invalid context`);
+  if (!isEnv(env)) return fail(stderr, `${prefix}: invalid context`);
   return env;
 }
 
