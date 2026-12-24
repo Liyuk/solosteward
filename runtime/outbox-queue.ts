@@ -113,7 +113,9 @@ function cloneEntry(entry: OutboxEntry): OutboxEntry {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -213,12 +215,13 @@ function parseJournalLine(slice: Buffer): JournalLine {
   throw new TypeError(`unknown outbox record type: ${String(type)}`);
 }
 
-function lookupAdapter(
-  adapters: Record<string, OutboxAdapter | undefined> | undefined,
-  channel: string,
-): OutboxAdapter | undefined {
-  if (!adapters || !Object.hasOwn(adapters, channel)) return undefined;
-  return adapters[channel];
+function lookupAdapter(adapters: unknown, channel: string): OutboxAdapter | undefined {
+  if (typeof adapters !== 'object' || adapters === null) return undefined;
+  if (!Object.hasOwn(adapters, channel)) return undefined;
+  const adapter = (adapters as Record<string, unknown>)[channel];
+  if (typeof adapter !== 'object' || adapter === null) return undefined;
+  if (typeof (adapter as { send?: unknown }).send !== 'function') return undefined;
+  return adapter as OutboxAdapter;
 }
 
 function validateEnqueueInput(input: EnqueueOutboxInput): void {
@@ -234,11 +237,20 @@ function validateEnqueueInput(input: EnqueueOutboxInput): void {
   if (typeof input.kind !== 'string' || input.kind.length === 0) {
     throw new TypeError('kind must be a non-empty string');
   }
-  if (typeof input.payload !== 'object' || input.payload === null || Array.isArray(input.payload)) {
+  if (!isPlainObject(input.payload)) {
     throw new TypeError('payload must be a plain object');
   }
   if (input.createdAt !== undefined && !isNonEmptyString(input.createdAt)) {
     throw new TypeError('createdAt must be a non-empty string');
+  }
+}
+
+function toIsoTimestamp(ms: number): string {
+  const safe = normalizeTimestampMs(ms);
+  try {
+    return new Date(safe).toISOString();
+  } catch {
+    return new Date().toISOString();
   }
 }
 
@@ -261,10 +273,23 @@ function normalizeMaxAttempts(value: unknown, fallback: number): number {
   return fallback;
 }
 
-function resolveNow(nowOpt: number | (() => number) | undefined, fallback: () => number): number {
-  const raw =
-    typeof nowOpt === 'number' ? nowOpt : typeof nowOpt === 'function' ? nowOpt() : fallback();
-  return normalizeTimestampMs(raw);
+function readNow(now: unknown): number {
+  if (typeof now === 'function') {
+    try {
+      return normalizeTimestampMs(now());
+    } catch (err) {
+      if (err instanceof RangeError) return Date.now();
+      throw err;
+    }
+  }
+  if (typeof now === 'number') return normalizeTimestampMs(now);
+  return Date.now();
+}
+
+function resolveNow(nowOpt: unknown, fallback: unknown): number {
+  if (typeof nowOpt === 'number' || typeof nowOpt === 'function') return readNow(nowOpt);
+  if (typeof fallback === 'function') return readNow(fallback);
+  return Date.now();
 }
 
 function computeBackoffMs(attempts: number, baseMs: number, maxMs: number): number {
@@ -280,7 +305,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
   const entries = new Map<string, OutboxEntry>();
   const order: string[] = [];
   const inFlight = new Set<string>();
-  const defaultNow = opts.now ?? Date.now;
+  const defaultNow = typeof opts.now === 'function' ? opts.now : Date.now;
   const defaultMaxAttempts = normalizeMaxAttempts(opts.maxAttempts, DEFAULT_MAX_ATTEMPTS);
   const defaultBaseBackoffMs = opts.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
   const defaultMaxBackoffMs = opts.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
@@ -341,14 +366,16 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
     applyRecord(record);
   };
 
-  const list = (filter: OutboxFilter = {}): OutboxEntry[] => {
+  const list = (filter?: OutboxFilter | null): OutboxEntry[] => {
+    const safeFilter: OutboxFilter =
+      filter != null && typeof filter === 'object' ? filter : {};
     const out: OutboxEntry[] = [];
     for (const id of order) {
       const entry = entries.get(id);
       if (!entry) continue;
-      if (filter.status && entry.status !== filter.status) continue;
-      if (filter.channel && entry.channel !== filter.channel) continue;
-      if (filter.kind && entry.kind !== filter.kind) continue;
+      if (safeFilter.status && entry.status !== safeFilter.status) continue;
+      if (safeFilter.channel && entry.channel !== safeFilter.channel) continue;
+      if (safeFilter.kind && entry.kind !== safeFilter.kind) continue;
       out.push(cloneEntry(entry));
     }
     return out;
@@ -364,7 +391,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
     result: FlushResult,
   ): Promise<void> => {
     const safeNowMs = normalizeTimestampMs(nowMs);
-    const attemptAt = new Date(safeNowMs).toISOString();
+    const attemptAt = toIsoTimestamp(safeNowMs);
     let sendResult: OutboxSendResult;
 
     try {
@@ -417,7 +444,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
       id: entry.id,
       attempts: nextAttempts,
       at: attemptAt,
-      nextAttemptAt: new Date(nextAttemptMs).toISOString(),
+      nextAttemptAt: toIsoTimestamp(nextAttemptMs),
       error,
     });
     result.retried.push(entry.id);
@@ -438,7 +465,7 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
         payload: structuredClone(input.payload),
         status: 'pending',
         attempts: 0,
-        createdAt: input.createdAt ?? new Date(resolveNow(undefined, defaultNow)).toISOString(),
+        createdAt: input.createdAt ?? toIsoTimestamp(resolveNow(undefined, defaultNow)),
       };
       appendRecord({ type: 'enqueue', entry });
       return cloneEntry(entries.get(input.id)!);
@@ -462,17 +489,19 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
         deadLettered: [],
         skipped: [],
       };
+      const safeFlushOpts: FlushOptions =
+        flushOpts != null && typeof flushOpts === 'object' ? flushOpts : {};
 
-      const nowMs = resolveNow(flushOpts.now, defaultNow);
-      const maxAttempts = normalizeMaxAttempts(flushOpts.maxAttempts, defaultMaxAttempts);
-      const baseBackoffMs = flushOpts.baseBackoffMs ?? defaultBaseBackoffMs;
-      const maxBackoffMs = flushOpts.maxBackoffMs ?? defaultMaxBackoffMs;
+      const nowMs = resolveNow(safeFlushOpts.now, defaultNow);
+      const maxAttempts = normalizeMaxAttempts(safeFlushOpts.maxAttempts, defaultMaxAttempts);
+      const baseBackoffMs = safeFlushOpts.baseBackoffMs ?? defaultBaseBackoffMs;
+      const maxBackoffMs = safeFlushOpts.maxBackoffMs ?? defaultMaxBackoffMs;
 
       const byChannel = new Map<string, OutboxEntry[]>();
       for (const id of order) {
         const entry = entries.get(id);
         if (!entry || entry.status !== 'pending') continue;
-        if (flushOpts.channel && entry.channel !== flushOpts.channel) continue;
+        if (safeFlushOpts.channel && entry.channel !== safeFlushOpts.channel) continue;
         if (inFlight.has(entry.id)) {
           result.skipped.push(entry.id);
           continue;
@@ -528,29 +557,64 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
   };
 }
 
+function assertOutboxPath(pathOrNull: unknown): asserts pathOrNull is string | null | undefined {
+  if (pathOrNull == null) return;
+  if (typeof pathOrNull !== 'string' || pathOrNull.includes('\0') || pathOrNull.trim() === '') {
+    throw new TypeError('outbox path must be a non-empty string or null');
+  }
+}
+
 export function openOutbox(pathOrNull?: string | null, opts: OutboxOptions = {}): Outbox {
+  assertOutboxPath(pathOrNull);
+  if (!isPlainObject(opts as unknown)) {
+    throw new TypeError('outbox options must be a plain object');
+  }
   if (pathOrNull === null) {
     return createOutboxStore(null, [], opts);
-  }
-  if (typeof pathOrNull === 'string' && pathOrNull.length === 0) {
-    throw new TypeError('outbox path must be a non-empty string or null');
   }
   const file = pathOrNull ?? outboxPath(opts.home ?? homedir(), opts.supervisor);
   const lines = readJsonlJournal(file, parseJournalLine);
   return createOutboxStore(file, lines, opts);
 }
 
+function webhookMethod(method: unknown): string {
+  if (typeof method !== 'string') return 'POST';
+  const trimmed = method.trim();
+  if (trimmed.length === 0 || trimmed.includes('\0')) return 'POST';
+  return trimmed;
+}
+
+function webhookHeaders(headers: unknown): Record<string, string> {
+  const defaults: Record<string, string> = { 'content-type': 'application/json' };
+  if (!isPlainObject(headers)) return defaults;
+  try {
+    const custom: Record<string, string> = {};
+    let hasContentType = false;
+    for (const [key, value] of Object.entries(headers)) {
+      if (typeof value !== 'string') continue;
+      custom[key] = value;
+      if (key.toLowerCase() === 'content-type') hasContentType = true;
+    }
+    return hasContentType ? custom : { ...defaults, ...custom };
+  } catch {
+    return defaults;
+  }
+}
+
 export function createWebhookAdapter(url: string, opts: WebhookAdapterOptions = {}): OutboxAdapter {
-  if (typeof url !== 'string' || url.length === 0) {
+  if (typeof url !== 'string' || url.includes('\0') || url.trim().length === 0) {
     throw new TypeError('webhook url must be a non-empty string');
+  }
+  if (!isPlainObject(opts as unknown)) {
+    throw new TypeError('webhook options must be a plain object');
   }
   const parsed = new URL(url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new TypeError(`unsupported webhook protocol: ${parsed.protocol}`);
   }
 
-  const fetchFn = opts.fetch ?? globalThis.fetch;
-  const method = opts.method ?? 'POST';
+  const fetchFn = typeof opts.fetch === 'function' ? opts.fetch : globalThis.fetch;
+  const method = webhookMethod(opts.method);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
 
   return {
@@ -565,12 +629,7 @@ export function createWebhookAdapter(url: string, opts: WebhookAdapterOptions = 
             createdAt: entry.createdAt,
           };
 
-      const hasContentType =
-        opts.headers !== undefined &&
-        Object.keys(opts.headers).some((key) => key.toLowerCase() === 'content-type');
-      const headers: Record<string, string> = hasContentType
-        ? { ...opts.headers }
-        : { 'content-type': 'application/json', ...opts.headers };
+      const headers = webhookHeaders(opts.headers);
 
       const signal =
         Number.isFinite(timeoutMs) &&
