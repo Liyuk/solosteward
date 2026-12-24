@@ -28,13 +28,24 @@ export interface HeartbeatCycleInput {
   paused: boolean;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function invalidWorkspace(workspace: unknown): boolean {
+  return typeof workspace !== 'string' || workspace.trim().length === 0 || workspace.includes('\0');
+}
+
 export function heartbeatStatePath(workspace: string): string {
-  return join(workspace, '.roundtable', 'state', HEARTBEAT_FILE);
+  if (invalidWorkspace(workspace)) {
+    throw new TypeError('workspace must be a non-empty string without NUL bytes');
+  }
+  return join(workspace.trim(), '.roundtable', 'state', HEARTBEAT_FILE);
 }
 
 export async function countStartsLastHour(workspace: string, nowMs = Date.now()): Promise<number> {
   if (!Number.isFinite(nowMs)) return 0;
-  if (typeof workspace !== 'string' || workspace.trim().length === 0) return 0;
+  if (invalidWorkspace(workspace)) return 0;
   const trimmedWorkspace = workspace.trim();
   try {
     const text = await readFile(supervisedStartsPath(trimmedWorkspace), 'utf8');
@@ -100,12 +111,17 @@ export function formatHeartbeatBody(input: {
   usagePausePercent: number;
   startsLastHour: number;
 }): string {
+  if (!isPlainObject(input)) {
+    throw new TypeError('heartbeat input must be a non-null object');
+  }
+  const at = input.at;
+  if (!(at instanceof Date) || !Number.isFinite(at.getTime())) {
+    throw new TypeError('heartbeat at must be a valid Date');
+  }
   const pin = typeof input.pin === 'string'
     ? input.pin.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim() || 'none'
     : 'none';
-  const lastPoll = input.at instanceof Date && Number.isFinite(input.at.getTime())
-    ? input.at.toISOString()
-    : 'invalid';
+  const lastPoll = at.toISOString();
   const eligible = normalizeNonNegativeInt(input.eligibleCount);
   const startsLastHour = normalizeNonNegativeInt(input.startsLastHour);
   const claim = typeof input.claimedIssue === 'number'
@@ -113,7 +129,11 @@ export function formatHeartbeatBody(input: {
     && input.claimedIssue > 0
     ? String(input.claimedIssue)
     : 'idle';
-  const usage = weeklyUsagePauseReason(input.usage?.percent ?? null, input.usagePausePercent, input.paused);
+  const rawUsage = input.usage;
+  const usagePercent = rawUsage != null && typeof rawUsage === 'object'
+    ? (rawUsage as { percent?: number | null }).percent ?? null
+    : null;
+  const usage = weeklyUsagePauseReason(usagePercent, input.usagePausePercent, input.paused);
   return [
     `pin: ${pin}`,
     `last_poll: ${lastPoll}`,
@@ -128,13 +148,13 @@ export async function maybeWriteHeartbeat(
   ctx: RunContext,
   cycle: HeartbeatCycleInput,
 ): Promise<void> {
-  const issueNumber = ctx.settings.heartbeat?.issue;
+  if (ctx == null || typeof ctx !== 'object') return;
+  const issueNumber = ctx.settings?.heartbeat?.issue;
   if (
     typeof issueNumber !== 'number'
     || !Number.isSafeInteger(issueNumber)
     || issueNumber <= 0
-    || typeof ctx.workspace !== 'string'
-    || ctx.workspace.trim().length === 0
+    || invalidWorkspace(ctx.workspace)
     || !ctx.forge?.updateIssueBody
   ) return;
 
@@ -142,7 +162,8 @@ export async function maybeWriteHeartbeat(
   const workspaceKey = resolve(workspace);
   const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(workspaceKey);
 
-  const nowMs = cycle?.at instanceof Date ? cycle.at.getTime() : Number.NaN;
+  if (cycle == null || typeof cycle !== 'object') return;
+  const nowMs = cycle.at instanceof Date ? cycle.at.getTime() : Number.NaN;
   if (!Number.isFinite(nowMs)) {
     (ctx.stderr ?? process.stderr).write('solosteward: heartbeat edit failed: invalid cycle timestamp\n');
     return;
