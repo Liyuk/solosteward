@@ -14,16 +14,76 @@ import {
 } from '../types.ts';
 import { isolatedChildEnv } from './env.ts';
 import { ROLE_PROMPTS } from '../pipeline.ts';
-import type { RoleName, RoleRow, Settings } from './types.ts';
+import type { RoleName, Settings } from './types.ts';
 
 export const SHIPPED_HARNESS = 'grok';
 
 const CAPTURE_LIMIT_BYTES = 1024 * 1024;
+const SET_TIMEOUT_MAX_MS = 2_147_483_647;
 
-export function appendCaptured(current: string, chunk: Buffer): string {
-  const next = current + chunk.toString();
+function isDataObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Plain data only: reject arrays, class instances, and null-prototype dictionaries. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isDataObject(value)) return false;
+  return Object.getPrototypeOf(value) === Object.prototype;
+}
+
+function safeLabel(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(value);
+    } catch {
+      return 'Symbol()';
+    }
+  }
+  if (value == null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value);
+  }
+  if (typeof value === 'function') return '[function]';
+  try {
+    return Object.prototype.toString.call(value);
+  } catch {
+    return typeof value;
+  }
+}
+
+function quotedLabel(value: unknown): string {
+  return typeof value === 'string' ? `"${value}"` : safeLabel(value);
+}
+
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function capturedChunk(chunk: unknown): string | null {
+  if (typeof chunk === 'string') return chunk;
+  if (chunk == null) return null;
+  if (Buffer.isBuffer(chunk)) return chunk.toString();
+  if (chunk instanceof Uint8Array) return Buffer.from(chunk).toString();
+  return null;
+}
+
+export function appendCaptured(current: unknown, chunk: unknown): string {
+  const base = typeof current === 'string' ? current : '';
+  const piece = capturedChunk(chunk);
+  const next = piece == null ? base : base + piece;
   if (next.length <= CAPTURE_LIMIT_BYTES) return next;
   return next.slice(-CAPTURE_LIMIT_BYTES);
+}
+
+function clampTimeoutMs(timeoutMs: number): number {
+  const floored = Math.floor(timeoutMs);
+  if (!Number.isFinite(floored) || floored < 1) return 1;
+  return Math.min(floored, SET_TIMEOUT_MAX_MS);
 }
 
 function isWeeklyLimit(text: string): boolean {
@@ -59,28 +119,54 @@ function isNonNegativeFiniteNumber(value: unknown): value is number {
 }
 
 function isRoleUsage(value: unknown): value is NonNullable<RoleResult['usage']> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const u = value as Record<string, unknown>;
-  return isNonNegativeFiniteNumber(u.input) && isNonNegativeFiniteNumber(u.output) && typeof u.parseOk === 'boolean';
+  if (!isPlainObject(value)) return false;
+  const input = readOwn(value, 'input');
+  const output = readOwn(value, 'output');
+  const parseOk = readOwn(value, 'parseOk');
+  return isNonNegativeFiniteNumber(input) && isNonNegativeFiniteNumber(output) && typeof parseOk === 'boolean';
 }
 
 export function validateRoleResult(value: unknown): value is RoleResult {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const r = value as Record<string, unknown>;
-  if (!isString(r.runId)) return false;
-  if (!isString(r.status) || !['ok', 'timeout', 'error', 'budget'].includes(r.status)) return false;
-  if (r.verdict !== null && (!isString(r.verdict) || !['pass', 'reject', 'block'].includes(r.verdict))) return false;
-  if (r.head !== null && !isString(r.head)) return false;
-  if (!isStringArray(r.artifacts) || !isStringArray(r.evidence)) return false;
-  if (r.usage !== null && !isRoleUsage(r.usage)) return false;
-  return true;
+  try {
+    if (!isPlainObject(value)) return false;
+    const runId = readOwn(value, 'runId');
+    const status = readOwn(value, 'status');
+    const verdict = readOwn(value, 'verdict');
+    const head = readOwn(value, 'head');
+    const artifacts = readOwn(value, 'artifacts');
+    const evidence = readOwn(value, 'evidence');
+    const usage = readOwn(value, 'usage');
+    if (!isString(runId)) return false;
+    if (typeof status !== 'string' || !['ok', 'timeout', 'error', 'budget'].includes(status)) return false;
+    if (verdict !== null && (typeof verdict !== 'string' || !['pass', 'reject', 'block'].includes(verdict))) return false;
+    if (head !== null && !isString(head)) return false;
+    if (!isStringArray(artifacts) || !isStringArray(evidence)) return false;
+    if (usage !== null && !isRoleUsage(usage)) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-function resolveRoleRow(settings: Settings, role: RoleName): RoleRow {
-  if (!Object.hasOwn(settings.roles, role)) throw new Error(`unknown role: ${role}`);
-  const row = settings.roles[role];
-  if (!row) throw new Error(`unknown role: ${role}`);
+function resolveRoleRow(settings: unknown, role: unknown): Record<string, unknown> {
+  if (!isDataObject(settings) || !isDataObject((settings as { roles?: unknown }).roles)) {
+    throw new Error(`unknown role: ${safeLabel(role)}`);
+  }
+  const roles = (settings as { roles: object }).roles;
+  if (typeof role !== 'string' || !Object.hasOwn(roles, role)) {
+    throw new Error(`unknown role: ${safeLabel(role)}`);
+  }
+  const row = (roles as Record<string, unknown>)[role];
+  if (!isDataObject(row)) throw new Error(`unknown role: ${safeLabel(role)}`);
   return row;
+}
+
+function dispatchField(row: Record<string, unknown>, key: 'harness' | 'model'): string {
+  const value = readOwn(row, key);
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`dispatch row requires a ${key}`);
+  }
+  return value.trim();
 }
 
 export function assertDispatchTarget(
@@ -88,20 +174,28 @@ export function assertDispatchTarget(
   role: RoleName,
   attempt: { harness?: string; model?: string } = {},
 ): { harness: string; model: string } {
-  const row = resolveRoleRow(settings, role);
-  if (row.mode !== 'dispatch') throw new Error(`role "${role}" is not dispatch`);
-  const harness = (row.harness ?? '').trim();
-  const model = (row.model ?? '').trim();
-  if (attempt.harness !== undefined && attempt.harness !== harness) {
-    throw new Error(`role "${role}" is dispatched to harness "${harness}"; refusing "${attempt.harness}"`);
+  if (!isDataObject(attempt)) {
+    throw new Error(`invalid dispatch attempt: ${safeLabel(attempt)}`);
   }
-  if (attempt.model !== undefined && attempt.model !== model) {
-    throw new Error(`role "${role}" is dispatched to model "${model}"; refusing "${attempt.model}"`);
+  const row = resolveRoleRow(settings, role);
+  if (readOwn(row, 'mode') !== 'dispatch') throw new Error(`role "${safeLabel(role)}" is not dispatch`);
+  const harness = dispatchField(row, 'harness');
+  const model = dispatchField(row, 'model');
+  if (Object.hasOwn(attempt, 'harness')) {
+    const requested = readOwn(attempt, 'harness');
+    if (requested !== undefined && requested !== harness) {
+      throw new Error(`role "${safeLabel(role)}" is dispatched to harness "${harness}"; refusing ${quotedLabel(requested)}`);
+    }
+  }
+  if (Object.hasOwn(attempt, 'model')) {
+    const requested = readOwn(attempt, 'model');
+    if (requested !== undefined && requested !== model) {
+      throw new Error(`role "${safeLabel(role)}" is dispatched to model "${model}"; refusing ${quotedLabel(requested)}`);
+    }
   }
   if (!Object.hasOwn(HARNESS_ROWS, harness)) {
     throw new Error(`unsupported harness: ${harness}`);
   }
-  if (!model) throw new Error('dispatch row requires a model');
   return { harness, model };
 }
 
@@ -117,10 +211,14 @@ function redactSecrets(text: string): string {
     .replace(/\b(?:token|secret|password|api[_-]?key)[ \t]*[:=][ \t]*["']?\S+/gi, '[redacted]');
 }
 
-export function clipRedacted(text: string, max = EXCERPT_LIMIT): string {
-  if (max <= 0) return '';
-  const limit = Number.isFinite(max) ? Math.floor(max) : EXCERPT_LIMIT;
-  if (limit <= 0) return '';
+export function clipRedacted(text: unknown, max: unknown = EXCERPT_LIMIT): string {
+  if (typeof text !== 'string') return '';
+  let limit = EXCERPT_LIMIT;
+  if (typeof max === 'number') {
+    if (max <= 0) return '';
+    limit = Number.isFinite(max) ? Math.floor(max) : EXCERPT_LIMIT;
+    if (limit <= 0) return '';
+  }
   const clean = redactSecrets(text).trim();
   return clean.length <= limit ? clean : clean.slice(-limit);
 }
@@ -212,17 +310,21 @@ function extractReplyObject(env: Record<string, unknown>): Record<string, unknow
   return null;
 }
 
-function applyEnvelopeUsage(role: Record<string, unknown>, usage: unknown): void {
-  const reported = asRecord(role.usage);
-  const input = reported?.input;
-  const output = reported?.output;
+export function applyEnvelopeUsage(role: unknown, usage: unknown): void {
+  if (!isDataObject(role)) return;
+  const reported = asRecord(readOwn(role, 'usage'));
+  const input = reported ? readOwn(reported, 'input') : undefined;
+  const output = reported ? readOwn(reported, 'output') : undefined;
   const missingOrZero = reported == null
     || !isNonNegativeFiniteNumber(input) || !isNonNegativeFiniteNumber(output)
     || (input === 0 && output === 0);
   if (!missingOrZero) return;
   const record = asRecord(usage);
-  if (!record || !isNonNegativeFiniteNumber(record.input_tokens) || !isNonNegativeFiniteNumber(record.output_tokens)) return;
-  role.usage = { input: record.input_tokens, output: record.output_tokens, parseOk: true };
+  if (!record) return;
+  const inputTokens = readOwn(record, 'input_tokens');
+  const outputTokens = readOwn(record, 'output_tokens');
+  if (!isNonNegativeFiniteNumber(inputTokens) || !isNonNegativeFiniteNumber(outputTokens)) return;
+  role.usage = { input: inputTokens, output: outputTokens, parseOk: true };
 }
 
 function stdoutRecord(stdout: string): Record<string, unknown> | null {
@@ -278,23 +380,45 @@ async function runGrokProcess(
       let stderr = '';
       let timedOut = false;
       let child: SpawnHandle | null = null;
+      let settled = false;
       const timer = setTimeout(() => {
         timedOut = true;
-        child?.kill('SIGTERM');
-      }, timeoutMs);
+        try {
+          child?.kill('SIGTERM');
+        } catch {
+          // A broken handle must not keep the timeout alive.
+        }
+      }, clampTimeoutMs(timeoutMs));
+      const settle = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
 
-      child = spawn(command, args, { cwd, env, stdio: CAPTURE_STDIO });
-      closeChildStdin(child);
-      child.stdout?.on('data', (chunk) => { stdout = appendCaptured(stdout, chunk); });
-      child.stderr?.on('data', (chunk) => { stderr = appendCaptured(stderr, chunk); });
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        resolve({ code, stdout, stderr, timedOut });
-      });
+      try {
+        const raw: unknown = spawn(command, args, { cwd, env, stdio: CAPTURE_STDIO });
+        if (!raw || typeof raw !== 'object' || typeof (raw as SpawnHandle).on !== 'function') {
+          settle(() => reject(new Error('spawn returned an invalid handle')));
+          return;
+        }
+        child = raw as SpawnHandle;
+        closeChildStdin(child);
+        if (child.stdout && typeof child.stdout.on === 'function') {
+          child.stdout.on('data', (chunk) => { stdout = appendCaptured(stdout, chunk); });
+        }
+        if (child.stderr && typeof child.stderr.on === 'function') {
+          child.stderr.on('data', (chunk) => { stderr = appendCaptured(stderr, chunk); });
+        }
+        child.on('error', (err) => {
+          settle(() => reject(err));
+        });
+        child.on('close', (code) => {
+          settle(() => resolve({ code, stdout, stderr, timedOut }));
+        });
+      } catch (err) {
+        settle(() => reject(err));
+      }
     });
   } finally {
     await cleanup();
@@ -308,8 +432,18 @@ async function dispatchRole(
   const runId = randomUUID();
   const { harness, model } = assertDispatchTarget(deps.settings, request.role);
   const row = HARNESS_ROWS[harness];
-  const command = harness === 'grok' ? (deps.grokCommand?.trim() || row.command) : row.command;
-  const safetyPaths = deps.settings.merge?.safetyPaths ?? [];
+  const grokOverride = typeof deps.grokCommand === 'string' ? deps.grokCommand.trim() : '';
+  const command = harness === 'grok' ? (grokOverride || row.command) : row.command;
+  const rawSafety = isDataObject(deps.settings) ? deps.settings.merge : undefined;
+  const safetyPaths = isDataObject(rawSafety) && Array.isArray(rawSafety.safetyPaths)
+    ? rawSafety.safetyPaths.filter((p): p is string => typeof p === 'string')
+    : [];
+  const maxTurns = typeof request.maxTurns === 'number' && Number.isFinite(request.maxTurns) ? request.maxTurns : 0;
+  const rolePrompt = ROLE_PROMPTS[request.role];
+  if (typeof rolePrompt !== 'string') throw new Error(`unknown role: ${safeLabel(request.role)}`);
+  if (!row || typeof row.buildArgs !== 'function' || typeof row.command !== 'string') {
+    throw new Error(`unsupported harness: ${harness}`);
+  }
   const tmpDir = await mkdtemp(join(tmpdir(), 'rt-adapter-'));
 
   const promptFile = join(tmpDir, 'prompt.txt');
@@ -317,7 +451,7 @@ async function dispatchRole(
 
   try {
     await writeFile(promptFile, request.prompt, 'utf8');
-    await writeFile(systemPromptFile, ROLE_PROMPTS[request.role], 'utf8');
+    await writeFile(systemPromptFile, rolePrompt, 'utf8');
 
     const args = row.buildArgs({
       prompt: request.prompt,
@@ -325,12 +459,15 @@ async function dispatchRole(
       systemPromptFile,
       cwd: request.worktree,
       model,
-      maxTurns: request.maxTurns,
+      maxTurns,
       role: request.role,
       safetyPaths,
-      rolePrompt: ROLE_PROMPTS[request.role],
+      rolePrompt,
     });
 
+    if (!Array.isArray(args) || args.some((a) => typeof a !== 'string')) {
+      throw new Error('harness returned invalid args');
+    }
     if (args.some((a) => (
       a === '--worktree'
       || a.startsWith('--worktree=')
@@ -383,13 +520,34 @@ async function dispatchRole(
   }
 }
 
+function assertRoleRequest(request: unknown): asserts request is RoleRequest {
+  if (!isDataObject(request)) throw new Error('adapter run requires a request object');
+  if (typeof request.prompt !== 'string') throw new Error('request.prompt must be a string');
+  if (typeof request.worktree !== 'string' || request.worktree.trim() === '' || request.worktree.includes('\0')) {
+    throw new Error('request.worktree must be a non-blank string without NUL bytes');
+  }
+  if (typeof request.timeoutMs !== 'number' || !Number.isFinite(request.timeoutMs) || request.timeoutMs <= 0) {
+    throw new Error('request.timeoutMs must be a finite positive number');
+  }
+  if (typeof request.maxTurns !== 'number' || !Number.isFinite(request.maxTurns)) {
+    throw new Error('request.maxTurns must be a finite number');
+  }
+}
+
 export function createAdapter(deps: CreateAdapterDeps): HarnessAdapter {
-  if (!deps.spawn) throw new Error('createAdapter requires spawn');
-  if (!deps.settings) throw new Error('createAdapter requires settings');
-  if (!deps.native) throw new Error('createAdapter requires native');
+  if (deps === null || typeof deps !== 'object' || Array.isArray(deps)) throw new Error('createAdapter requires deps');
+  if (typeof deps.spawn !== 'function') throw new Error('createAdapter requires spawn');
+  if (deps.settings === null || typeof deps.settings !== 'object' || Array.isArray(deps.settings)) {
+    throw new Error('createAdapter requires settings');
+  }
+  if (deps.native === null || typeof deps.native !== 'object' || Array.isArray(deps.native)) {
+    throw new Error('createAdapter requires native');
+  }
+  if (typeof deps.native.run !== 'function') throw new Error('createAdapter requires native.run');
 
   return {
     async run(request: RoleRequest): Promise<RoleResult> {
+      assertRoleRequest(request);
       const row = resolveRoleRow(deps.settings, request.role);
       if (row.mode === 'native') {
         return deps.native.run(request);
