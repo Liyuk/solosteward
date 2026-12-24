@@ -70,9 +70,13 @@ export function examScorerScriptPath(packageRoot: string): string {
   return join(packageRoot, 'scripts/v2-exam-scorer.mjs');
 }
 
-/** Skip replacement when home would match every character or every slash. */
-function replaceHome(text: string, home: string): string {
-  if (home === '' || home === '/') return text;
+/**
+ * Skip replacement when home would match every character or every slash.
+ * `''` inserts `~` between characters; `/` and `\` rewrite every separator.
+ */
+export function redactHome(text: string, home: string): string {
+  if (typeof text !== 'string') return '';
+  if (typeof home !== 'string' || home === '' || home === '/' || home === '\\') return text;
   return text.replaceAll(home, '~');
 }
 
@@ -171,7 +175,7 @@ export async function handleInit(ctx: CliContext): Promise<number> {
     if (checks.length) settings.merge.requiredChecks = checks;
     await writeFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
   }
-  stdout.write(`wrote ${replaceHome(settingsPath, home)}\n`);
+  stdout.write(`wrote ${redactHome(settingsPath, home)}\n`);
   return 0;
 }
 
@@ -288,7 +292,7 @@ export async function handleStatus(ctx: CliContext): Promise<number> {
     if (!supFlag.ok) return supFlag.code;
     const { formatRegistryStatus } = await import('../supervisor.ts');
     stdout.write(
-      replaceHome(
+      redactHome(
         await formatRegistryStatus(home, supFlag.supervisor ? { supervisor: supFlag.supervisor } : {}),
         home,
       ),
