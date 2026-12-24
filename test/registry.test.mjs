@@ -7,7 +7,9 @@ import test from 'node:test';
 
 import { DEFAULT_LANES } from '../runtime/project-config.ts';
 import {
+  addProject,
   addSupervisor,
+  appendProjectLog,
   dataRoot,
   emptyState,
   findProject,
@@ -485,6 +487,66 @@ test('readPendingPin rejects malformed, blank, non-string, and invalid issue val
       'utf8',
     );
     assert.deepEqual(await readPendingPin(home), { sha: 'abc123', slug: 'acme__demo', issue: 42 });
+  });
+});
+
+test('appendProjectLog replaces CR and LF with spaces and skips non-string lines', async () => {
+  await withTmpHome(async (home) => {
+    const slug = 'acme__demo';
+    const logPath = join(projectDir(home, slug), 'logs', 'supervisor.log');
+
+    await appendProjectLog(home, slug, null);
+    await appendProjectLog(home, slug, undefined);
+    await appendProjectLog(home, slug, 7);
+    await appendProjectLog(home, slug, { forged: 'line' });
+    assert.equal(existsSync(logPath), false);
+
+    await appendProjectLog(home, slug, 'before\rforged line\r\nand\nmore');
+    const raw = readFileSync(logPath, 'utf8');
+    assert.equal(raw, 'before forged line and more\n');
+    assert.equal(raw.includes('\r'), false);
+    assert.equal(raw.endsWith('\n'), true);
+    assert.equal(raw.slice(0, -1).includes('\n'), false);
+  });
+});
+
+test('projectDir and addProject reject escaping slugs before any write', async () => {
+  await withTmpHome(async (home) => {
+    const unsafe = [
+      null,
+      undefined,
+      1,
+      '',
+      '   ',
+      '\t',
+      '.',
+      '..',
+      '.hidden',
+      '../x',
+      'a/b',
+      'a\\b',
+      'a..b',
+      'ok\0slug',
+      'has\nnewline',
+      ' has-space',
+      `${'a'.repeat(129)}`,
+    ];
+    for (const slug of unsafe) {
+      assert.throws(() => projectDir(home, slug), /invalid project slug/);
+      await assert.rejects(
+        () => addProject(home, { slug, owner: 'acme', repo: 'demo', checkout: '/tmp/acme' }),
+        /invalid project slug/,
+      );
+      await assert.rejects(() => loadState(home, slug), /invalid project slug/);
+      await assert.rejects(() => saveState(home, slug, emptyState()), /invalid project slug/);
+      await assert.rejects(() => appendProjectLog(home, slug, 'forged\rline'), /invalid project slug/);
+    }
+
+    assert.equal(existsSync(registryPath(home)), false);
+    assert.equal(existsSync(join(dataRoot(home), 'x')), false);
+    assert.equal(existsSync(join(dataRoot(home), 'projects')), false);
+    assert.equal(projectDir(home, 'acme__demo'), join(dataRoot(home), 'projects', 'acme__demo'));
+    assert.equal(projectDir(home, 'Liyuk__solosteward'), join(dataRoot(home), 'projects', 'Liyuk__solosteward'));
   });
 });
 
