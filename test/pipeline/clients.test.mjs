@@ -924,3 +924,183 @@ process.exit(1);
   await assert.rejects(() => forge.createIssue({ title: 'unsafe', body: 'b', labels: [] }), /did not return a number/);
 });
 
+test('listOpenIssues and listIssueCards tolerate null labels and skip nameless label entries', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+const labels = [
+  null,
+  'bug',
+  { name: '' },
+  { name: '   ' },
+  { name: 1 },
+  { nam: 'missing' },
+  { name: 'kept' },
+];
+if (args[0] === 'issue' && args[1] === 'list') {
+  const json = args.some((arg) => String(arg).includes('title'))
+    ? [{ number: 7, title: 'card', body: 'body', labels, createdAt: '2026-01-01T00:00:00Z', state: 'OPEN' }, { number: 8, title: 'bare', body: null, state: 'OPEN' }]
+    : [
+        { number: 1, body: 'null labels', labels: null },
+        { number: 2, body: 'missing labels' },
+        { number: 3, body: 'non-array labels', labels: 'bug' },
+        { number: 4, body: 'mixed labels', labels },
+      ];
+  writeFileSync(1, JSON.stringify(json));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  const issues = await forge.listOpenIssues();
+  assert.deepEqual(issues, [
+    { number: 1, body: 'null labels', labels: [] },
+    { number: 2, body: 'missing labels', labels: [] },
+    { number: 3, body: 'non-array labels', labels: [] },
+    { number: 4, body: 'mixed labels', labels: ['   ', 'kept'] },
+  ]);
+  const cards = await forge.listIssueCards();
+  assert.deepEqual(cards.map((card) => card.labels), [['   ', 'kept'], []]);
+  assert.equal(cards[1].title, 'bare');
+  assert.equal(cards[1].body, '');
+});
+
+test('listOpenIssues and listIssueCards throw TypeError when the issue list payload is not an array', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'issue' && args[1] === 'list') {
+  writeFileSync(1, JSON.stringify({ issues: [] }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  await assert.rejects(() => forge.listOpenIssues(), TypeError);
+  await assert.rejects(() => forge.listIssueCards(), TypeError);
+});
+
+test('listCheckRuns stops when check_runs is missing and encodes the commit path segment', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && args[1].includes('/check-runs')) {
+  writeFileSync(1, JSON.stringify({ total_count: 1 }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.deepEqual(await forge.listCheckRuns('sha/with space#1'), []);
+  const pages = readLog(ghLog).filter((row) => row[0] === 'api' && String(row[1]).includes('check-runs'));
+  assert.equal(pages.length, 1);
+  assert.match(pages[0][1], /commits\/sha%2Fwith%20space%231\/check-runs/);
+});
+
+test('listCheckRuns caps pagination when every check_runs page is full', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'api' && args[1].includes('/check-runs')) {
+  const page = Number(/[?&]page=(\\d+)/.exec(args[1])?.[1] ?? '1');
+  const runs = [];
+  for (let i = 0; i < 100; i += 1) {
+    runs.push({ name: 'ci-' + page + '-' + i, status: 'completed', conclusion: 'success', id: page * 1000 + i, started_at: '2026-01-01T00:00:00Z' });
+  }
+  writeFileSync(1, JSON.stringify({ check_runs: runs }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  const checks = await forge.listCheckRuns('headsha');
+  assert.equal(checks.length, 2000);
+  const pages = readLog(ghLog).filter((row) => row[0] === 'api' && String(row[1]).includes('check-runs'));
+  assert.equal(pages.length, 20);
+  assert.match(pages[0][1], /commits\/headsha\/check-runs/);
+  assert.ok(pages.some((row) => String(row[1]).includes('page=20')));
+  assert.equal(pages.some((row) => String(row[1]).includes('page=21')), false);
+});
+
+test('listPullRequestFiles returns [] for a missing files field and skips non-string paths', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'pr' && args[1] === 'view') {
+  const number = args[2];
+  if (number === '1') { writeFileSync(1, JSON.stringify({})); process.exit(0); }
+  if (number === '2') { writeFileSync(1, JSON.stringify({ files: null })); process.exit(0); }
+  if (number === '3') {
+    writeFileSync(1, JSON.stringify({ files: [{ path: 'ok.ts' }, { path: '' }, { path: 1 }, null, 'nope', { path: 'also.ts' }] }));
+    process.exit(0);
+  }
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.deepEqual(await forge.listPullRequestFiles(1), []);
+  assert.deepEqual(await forge.listPullRequestFiles(2), []);
+  assert.deepEqual(await forge.listPullRequestFiles(3), ['ok.ts', 'also.ts']);
+});
+
+test('listComments treats a non-array comments field as []', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'issue' && args[1] === 'view') {
+  const number = args[2];
+  if (number === '1') { writeFileSync(1, JSON.stringify({ comments: { body: 'nope' } })); process.exit(0); }
+  if (number === '2') { writeFileSync(1, JSON.stringify({ comments: null })); process.exit(0); }
+  if (number === '3') { writeFileSync(1, JSON.stringify({})); process.exit(0); }
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.deepEqual(await forge.listComments(1), []);
+  assert.deepEqual(await forge.listComments(2), []);
+  assert.deepEqual(await forge.listComments(3), []);
+});
+
+test('listChildIssues returns [] when searchIssues payload is not an array', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'issue' && args[1] === 'list') {
+  writeFileSync(1, JSON.stringify({ items: [] }));
+  process.exit(0);
+}
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.deepEqual(await forge.listChildIssues(1), []);
+});
+

@@ -175,8 +175,24 @@ async function ghJson<T>(args: string[], opts: ForgeGitHubOptions, cwd?: string)
   return JSON.parse(await gh(args, opts, cwd)) as T;
 }
 
+function labelNames(labels: unknown): string[] {
+  if (!Array.isArray(labels)) return [];
+  const names: string[] = [];
+  for (const label of labels) {
+    if (!label || typeof label !== 'object') continue;
+    const name = (label as { name?: unknown }).name;
+    if (typeof name === 'string' && name.length > 0) names.push(name);
+  }
+  return names;
+}
+
 function mapIssue(raw: GhIssue): ForgeIssue {
-  return { number: raw.number, body: raw.body, labels: raw.labels.map((l) => l.name) };
+  return { number: raw.number, body: raw.body, labels: labelNames(raw.labels) };
+}
+
+function assertIssueList(rows: unknown): GhIssue[] {
+  if (!Array.isArray(rows)) throw new TypeError('GitHub issue list payload is not an array');
+  return rows as GhIssue[];
 }
 
 function mapPr(raw: GhPr): ForgePullRequest {
@@ -240,22 +256,27 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
 
   const fetchAllCheckRuns = async (headSha: string): Promise<RawCheckRun[]> => {
     const runs: RawCheckRun[] = [];
-    const base = await apiPath(`commits/${headSha}/check-runs`);
-    for (let page = 1; ; page += 1) {
+    const base = await apiPath(`commits/${encodeURIComponent(headSha)}/check-runs`);
+    const pageCap = 20;
+    for (let page = 1; page <= pageCap; page += 1) {
       const path = `${base}?per_page=100&page=${page}`;
-      const raw = await ghJson<{ check_runs: RawCheckRun[] }>(['api', path, '--method', 'GET'], opts);
-      runs.push(...raw.check_runs);
-      if (raw.check_runs.length < 100) break;
+      const raw = await ghJson<unknown>(['api', path, '--method', 'GET'], opts);
+      const pageRuns = raw && typeof raw === 'object' && Array.isArray((raw as { check_runs?: unknown }).check_runs)
+        ? (raw as { check_runs: RawCheckRun[] }).check_runs
+        : [];
+      runs.push(...pageRuns);
+      if (pageRuns.length < 100) break;
     }
     return runs;
   };
 
-  const searchIssues = async (search: string): Promise<Array<{ number: number; body: string; state: string }>> => (
-    ghJson(
+  const searchIssues = async (search: string): Promise<Array<{ number: number; body: string; state: string }>> => {
+    const rows = await ghJson<unknown>(
       ['issue', 'list', '--state', 'all', '--search', search, '--json', 'number,body,state', '--limit', '1000'],
       opts,
-    )
-  );
+    );
+    return Array.isArray(rows) ? rows as Array<{ number: number; body: string; state: string }> : [];
+  };
 
   const findPullByHead = async (head: string): Promise<{ number: number; headSha: string } | null> => {
     const rows = await ghJson<Array<{ number: number; headRefOid: string }>>(
@@ -276,10 +297,10 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
 
   return {
     async listOpenIssues() {
-      const rows = await ghJson<GhIssue[]>(
+      const rows = assertIssueList(await ghJson<unknown>(
         ['issue', 'list', '--state', 'open', '--json', 'number,body,labels', '--limit', '200'],
         opts,
-      );
+      ));
       return rows.map(mapIssue);
     },
 
@@ -341,11 +362,18 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async listPullRequestFiles(number: number) {
-      const row = await ghJson<{ files: Array<{ path: string }> }>(
+      const row = await ghJson<unknown>(
         ['pr', 'view', String(number), '--json', 'files'],
         opts,
       );
-      return row.files.map((f) => f.path);
+      const files = row && typeof row === 'object' ? (row as { files?: unknown }).files : undefined;
+      if (!Array.isArray(files)) return [];
+      const paths: string[] = [];
+      for (const file of files) {
+        const path = file && typeof file === 'object' ? (file as { path?: unknown }).path : undefined;
+        if (typeof path === 'string' && path.length > 0) paths.push(path);
+      }
+      return paths;
     },
 
     async listCheckRuns(headSha: string) {
@@ -551,28 +579,31 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async listIssueCards() {
-      const rows = await ghJson<Array<GhIssue & { title?: string; createdAt?: string; state?: string }>>(
+      const rows = assertIssueList(await ghJson<unknown>(
         ['issue', 'list', '--state', 'open', '--json', 'number,title,body,labels,createdAt,state', '--limit', '200'],
         opts,
-      );
+      )) as Array<GhIssue & { title?: string; createdAt?: string; state?: string }>;
       return rows.map((row) => ({
         number: row.number,
         title: row.title ?? '',
         body: row.body ?? '',
-        labels: row.labels.map((label) => label.name),
+        labels: labelNames(row?.labels),
         state: row.state?.toLowerCase() === 'closed' ? 'closed' as const : 'open' as const,
         createdAt: row.createdAt ?? '',
       }));
     },
 
     async listComments(number: number) {
-      const row = await ghJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
+      const row = await ghJson<unknown>(
         ['issue', 'view', String(number), '--json', 'comments'],
         opts,
       );
-      return (row.comments ?? []).map((comment) => ({
-        body: comment.body ?? '',
-        createdAt: comment.createdAt ?? '',
+      const comments = row && typeof row === 'object' && Array.isArray((row as { comments?: unknown }).comments)
+        ? (row as { comments: Array<{ body?: string; createdAt?: string }> }).comments
+        : [];
+      return comments.map((comment) => ({
+        body: comment?.body ?? '',
+        createdAt: comment?.createdAt ?? '',
       }));
     },
 
