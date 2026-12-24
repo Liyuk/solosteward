@@ -256,13 +256,11 @@ test('readWeeklyUsage normalizes non-finite and negative ctx.usagePercent result
   assert.equal(validSnap.percent, 33.3);
 });
 
-test('isoWeekKey falls back to current date for invalid Date inputs', () => {
-  const expected = isoWeekKey(new Date());
-  assert.match(expected, /^\d{4}-W\d{2}$/);
-  assert.equal(isoWeekKey(new Date('invalid')), expected);
-  assert.equal(isoWeekKey(/** @type {any} */ (null)), expected);
-  assert.equal(isoWeekKey(/** @type {any} */ ('2026-01-15')), expected);
+test('isoWeekKey rejects non-Date and invalid Date inputs', () => {
   assert.equal(isoWeekKey(new Date('2026-01-15T12:00:00Z')), '2026-W03');
+  for (const bad of [new Date('invalid'), new Date(Number.NaN), null, undefined, '2026-01-15', 0, Number.NaN]) {
+    assert.throws(() => isoWeekKey(/** @type {any} */ (bad)), TypeError);
+  }
 });
 
 test('weeklyUsagePauseReason guards invalid percent and non-finite threshold', () => {
@@ -279,74 +277,67 @@ test('weeklyUsagePauseReason guards invalid percent and non-finite threshold', (
   }
 });
 
-test('parseWeeklyUsageResetKey and readWeeklyUsage sanitize multiline keys and blank overrides', async (t) => {
-  assert.equal(parseWeeklyUsageResetKey({ resetsAt: ' 2026-06-01\r\nT00:00Z\n ' }), '2026-06-01 T00:00Z');
-  assert.equal(
-    parseWeeklyUsageResetKey({ plan: { weeklyLimit: { resetAt: '  line1\r\n\nline2  ' } } }),
-    'line1 line2',
-  );
-  assert.equal(parseWeeklyUsageResetKey({ resetsAt: ' \r\n\t ' }), null);
-
+test('parseWeeklyUsageResetKey rejects control-character and whitespace-only keys', () => {
+  assert.equal(parseWeeklyUsageResetKey(null), null);
+  assert.equal(parseWeeklyUsageResetKey('2026-06-01'), null);
+  assert.equal(parseWeeklyUsageResetKey(1), null);
+  assert.equal(parseWeeklyUsageResetKey({ resetsAt: '  2026-06-01  ' }), '2026-06-01');
+  assert.equal(parseWeeklyUsageResetKey({ resetsAt: '   ' }), null);
+  for (const bad of ['\n', ' \r\n ', '2026\u0000', 'ok\u007f', '\t', '  win\r\nkey ']) {
+    assert.equal(parseWeeklyUsageResetKey({ resetsAt: bad }), null);
+    assert.equal(parseWeeklyUsageResetKey({ plan: { weeklyLimit: { resetAt: bad } } }), null);
+    assert.equal(parseWeeklyUsageResetKey({ weeklyResetAt: bad, plan: { weeklyLimit: { resetAt: '2026-08-01' } } }), '2026-08-01');
+  }
   const at = new Date('2026-01-15T12:00:00Z');
   assert.equal(weeklyUsagePauseWindowKey({ resetsAt: '  \n  ' }, at), '2026-W03');
-
-  const layout = pinLayout(t);
-  const blankOverrideWithPercent = await readWeeklyUsage({
-    ...layout,
-    usagePauseAt: at,
-    usagePauseWindowKey: '  \r\n  ',
-    usagePercent: async () => 10,
-  });
-  assert.equal(blankOverrideWithPercent.windowKey, '2026-W03');
-
-  const multilineOverride = await readWeeklyUsage({
-    ...layout,
-    usagePauseAt: at,
-    usagePauseWindowKey: '  win\r\nkey\n ',
-    usagePercent: async () => 10,
-  });
-  assert.equal(multilineOverride.windowKey, 'win key');
-
-  const blankOverrideWithSpawn = await readWeeklyUsage({
-    ...layout,
-    usagePauseAt: at,
-    usagePauseWindowKey: '   ',
-    usageSpawn: usageSpawnFromJson(JSON.stringify({ usedPercent: 25, resetsAt: ' 2026-02-01\nUTC ' })),
-  });
-  assert.equal(blankOverrideWithSpawn.percent, 25);
-  assert.equal(blankOverrideWithSpawn.windowKey, '2026-02-01 UTC');
+  assert.equal(weeklyUsagePauseWindowKey({ resetsAt: '  2026-06-01  ' }, at), '2026-06-01');
 });
 
-test('syncUsagePauseJournal falls back on blank windowKey, collapses newlines, and writes null for invalid percent', (t) => {
+test('syncUsagePauseJournal rejects invalid windowKey and nulls invalid percent', (t) => {
   const layout = pinLayout(t);
-  const expectedKey = isoWeekKey(new Date());
+  for (const bad of [null, undefined, 1, '', '   ', '\n', 'bad\rkey', 'a\u0000b', ' \t ', { toString: () => '2026-03-01' }]) {
+    assert.throws(
+      () => syncUsagePauseJournal(layout.workspace, /** @type {any} */ (bad), true, 10),
+      TypeError,
+    );
+  }
+  assert.equal(openInbox(layout.workspace).rows().length, 0);
 
-  syncUsagePauseJournal(layout.workspace, '  \r\n  ', true, Number.NaN);
-  assert.equal(openInbox(layout.workspace).row('usage_pause:'), undefined);
-  const fallbackRow = openInbox(layout.workspace).row(usagePauseJournalId(expectedKey));
-  assert.ok(fallbackRow);
-  assert.deepEqual(fallbackRow.body, { percent: null, window: expectedKey });
+  syncUsagePauseJournal(layout.workspace, '  2026-03-01  ', true, Number.NaN);
+  const row = openInbox(layout.workspace).row(usagePauseJournalId('2026-03-01'));
+  assert.ok(row);
+  assert.deepEqual(row.body, { percent: null, window: '2026-03-01' });
 
-  syncUsagePauseJournal(layout.workspace, ' 2026-03-01\r\nnext ', true, -5);
-  const cleanRow = openInbox(layout.workspace).row(usagePauseJournalId('2026-03-01 next'));
-  assert.ok(cleanRow);
-  assert.deepEqual(cleanRow.body, { percent: null, window: '2026-03-01 next' });
-
-  syncUsagePauseJournal(layout.workspace, '2026-03-01 next', false, Number.POSITIVE_INFINITY);
-  const resumeRow = openInbox(layout.workspace).row(usageResumeJournalId('2026-03-01 next'));
+  syncUsagePauseJournal(layout.workspace, '2026-03-01', false, Number.POSITIVE_INFINITY);
+  const resumeRow = openInbox(layout.workspace).row(usageResumeJournalId('2026-03-01'));
   assert.ok(resumeRow);
-  assert.deepEqual(resumeRow.body, { percent: null, window: '2026-03-01 next' });
+  assert.deepEqual(resumeRow.body, { percent: null, window: '2026-03-01' });
 });
 
-test('formatPollCycleLine guards invalid Date, eligibleCount, and claimedIssue', () => {
+test('formatPollCycleLine rejects invalid Date and tolerates malformed usage', () => {
   const usage = { percent: 15, windowKey: '2026-W03' };
-  const invalidDateLine = formatPollCycleLine(new Date('invalid'), 1, 5, usage, false, 90);
-  assert.match(invalidDateLine, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z eligible=1 claim=5 usage=15%$/);
-
-  const nullDateLine = formatPollCycleLine(/** @type {any} */ (null), 1, 5, usage, false, 90);
-  assert.match(nullDateLine, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z eligible=1 claim=5 usage=15%$/);
-
   const at = new Date('2026-01-15T12:00:00.000Z');
+  for (const bad of [new Date('invalid'), new Date(Number.NaN), null, undefined, '2026-01-15', 0]) {
+    assert.throws(
+      () => formatPollCycleLine(/** @type {any} */ (bad), 1, 5, usage, false, 90),
+      TypeError,
+    );
+  }
+  for (const malformed of [null, undefined, 'usage', 4, [], { windowKey: 'w' }, { percent: Number.NaN }, { percent: Number.POSITIVE_INFINITY }]) {
+    assert.equal(
+      formatPollCycleLine(at, 1, null, /** @type {any} */ (malformed), false, 90),
+      '2026-01-15T12:00:00.000Z eligible=1 claim=idle usage=unknown',
+    );
+    assert.equal(
+      formatPollCycleLine(at, 1, null, /** @type {any} */ (malformed), true, Number.NaN),
+      '2026-01-15T12:00:00.000Z eligible=1 claim=idle usage=paused (weekly limit unknown)',
+    );
+    assert.doesNotMatch(
+      formatPollCycleLine(at, 1, null, /** @type {any} */ (malformed), true, Number.POSITIVE_INFINITY),
+      /NaN|Infinity/,
+    );
+  }
+
   for (const badCount of [-3, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
     assert.equal(
       formatPollCycleLine(at, badCount, 42, usage, false, 90),
@@ -363,5 +354,71 @@ test('formatPollCycleLine guards invalid Date, eligibleCount, and claimedIssue',
       formatPollCycleLine(at, 1, badClaim, usage, false, 90),
       '2026-01-15T12:00:00.000Z eligible=1 claim=idle usage=15%',
     );
+  }
+});
+
+test('readWeeklyUsage rejects non-plain context and ignores invalid pause window keys', async (t) => {
+  for (const bad of [null, undefined, 'ctx', 1, [], new Date(), Object.create({ usagePercent: async () => 1 })]) {
+    await assert.rejects(() => readWeeklyUsage(/** @type {any} */ (bad)), TypeError);
+  }
+
+  const at = new Date('2026-01-15T12:00:00Z');
+  const nullProto = Object.create(null);
+  nullProto.usagePercent = async () => 7;
+  nullProto.usagePauseAt = at;
+  const nullProtoSnap = await readWeeklyUsage(nullProto);
+  assert.equal(nullProtoSnap.percent, 7);
+  assert.equal(nullProtoSnap.windowKey, '2026-W03');
+
+  const layout = pinLayout(t);
+  for (const bad of ['10', {}, true, undefined, Number.NaN, -2]) {
+    const snap = await readWeeklyUsage({
+      ...layout,
+      usagePauseAt: at,
+      usagePercent: async () => bad,
+    });
+    assert.equal(snap.percent, null);
+  }
+
+  for (const badKey of ['', '   ', '\n', 'win\u0000dow', 'a\u007f', '\tkey', 12]) {
+    const snap = await readWeeklyUsage({
+      ...layout,
+      usagePauseAt: at,
+      usagePauseWindowKey: /** @type {any} */ (badKey),
+      usagePercent: async () => 10,
+    });
+    assert.equal(snap.percent, 10);
+    assert.equal(snap.windowKey, '2026-W03');
+  }
+
+  const trimmed = await readWeeklyUsage({
+    ...layout,
+    usagePauseAt: at,
+    usagePauseWindowKey: '  2026-custom  ',
+    usagePercent: async () => 10,
+  });
+  assert.equal(trimmed.windowKey, '2026-custom');
+});
+
+test('readWeeklyUsage treats non-function usageSpawn as missing and nullish child as spawn failure', async (t) => {
+  const layout = pinLayout(t);
+  const stderr = captureStream();
+  const missing = await readWeeklyUsage({
+    ...layout,
+    stderr: stderr.stream,
+    usageSpawn: /** @type {any} */ ({}),
+  });
+  assert.equal(missing.percent, null);
+  assert.match(stderr.text(), /no grok usage spawn configured/);
+
+  for (const child of [null, undefined, 1, 'child']) {
+    const err = captureStream();
+    const snap = await readWeeklyUsage({
+      ...layout,
+      stderr: err.stream,
+      usageSpawn: () => child,
+    });
+    assert.equal(snap.percent, null);
+    assert.match(err.text(), /grok usage spawn failed/);
   }
 });

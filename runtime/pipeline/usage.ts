@@ -1,5 +1,5 @@
 import { openInbox } from '../inbox.ts';
-import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn } from '../types.ts';
+import { CAPTURE_STDIO, closeChildStdin, type ProcessSpawn, type SpawnHandle } from '../types.ts';
 import { executableOnPath, splitPath } from './env.ts';
 import type { RunContext } from './types.ts';
 
@@ -8,8 +8,10 @@ export function usagePauseJournalId(windowKey: string): string {
 }
 
 export function isoWeekKey(at: Date): string {
-  const safe = at instanceof Date && Number.isFinite(at.getTime()) ? at : new Date();
-  const d = new Date(Date.UTC(safe.getFullYear(), safe.getMonth(), safe.getDate()));
+  if (!(at instanceof Date) || !Number.isFinite(at.getTime())) {
+    throw new TypeError('isoWeekKey requires a valid Date');
+  }
+  const d = new Date(Date.UTC(at.getFullYear(), at.getMonth(), at.getDate()));
   const dayNum = d.getUTCDay() || 7;
   d.setUTCDate(d.getUTCDate() + 4 - dayNum);
   const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
@@ -35,10 +37,20 @@ function isValidPercent(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
 function normalizeWindowKey(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const cleaned = value.replace(/[\r\n]+/g, ' ').trim();
+  if (typeof value !== 'string' || CONTROL_CHARS.test(value)) return null;
+  const cleaned = value.trim();
   return cleaned.length > 0 ? cleaned : null;
+}
+
+function requireWindowKey(value: unknown): string {
+  const cleaned = normalizeWindowKey(value);
+  if (!cleaned) {
+    throw new TypeError('windowKey must be a non-empty string without control characters');
+  }
+  return cleaned;
 }
 
 function readUsageResetFromRecord(record: Record<string, unknown>): string | null {
@@ -100,16 +112,25 @@ export function usageShouldPause(percent: number | null, threshold: number): boo
   return percent >= threshold;
 }
 
+function isSpawnChild(value: unknown): value is SpawnHandle {
+  return !!value && typeof value === 'object' && typeof (value as { on?: unknown }).on === 'function';
+}
+
 async function readGrokUsageStdout(
   spawn: ProcessSpawn,
   grokCommand: string,
   cwd: string,
 ): Promise<string> {
+  const child: unknown = spawn(grokCommand, ['usage', '--json'], { cwd, stdio: CAPTURE_STDIO });
+  if (!isSpawnChild(child)) {
+    throw new TypeError('usage spawn returned an invalid child');
+  }
   return new Promise((resolve) => {
     let stdout = '';
-    const child = spawn(grokCommand, ['usage', '--json'], { cwd, stdio: CAPTURE_STDIO });
     closeChildStdin(child);
-    child.stdout?.on('data', (chunk) => { stdout += chunk.toString(); });
+    if (child.stdout && typeof child.stdout.on === 'function') {
+      child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    }
     child.on('error', () => resolve(''));
     child.on('close', (code) => resolve(code === 0 ? stdout : ''));
   });
@@ -142,7 +163,7 @@ function finishWeeklyUsageRead(
   windowKey: string,
   unknownReason?: WeeklyUsageUnknownReason,
 ): WeeklyUsageSnapshot {
-  if (percent === null && unknownReason && !ctx.usagePercent) {
+  if (percent === null && unknownReason && typeof ctx.usagePercent !== 'function') {
     const errStream = ctx.stderr ?? process.stderr;
     errStream.write(`solosteward: ${describeWeeklyUsageUnknown(unknownReason)}\n`);
   }
@@ -150,10 +171,13 @@ function finishWeeklyUsageRead(
 }
 
 export async function readWeeklyUsage(ctx: RunContext): Promise<WeeklyUsageSnapshot> {
+  if (!isPlainRecord(ctx)) {
+    throw new TypeError('readWeeklyUsage context must be a plain object');
+  }
   const at = ctx.usagePauseAt ?? new Date();
   const windowOverride = normalizeWindowKey(ctx.usagePauseWindowKey);
   const windowFromAt = windowOverride ?? weeklyUsagePauseWindowKey(null, at);
-  if (ctx.usagePercent) {
+  if (typeof ctx.usagePercent === 'function') {
     const raw = await ctx.usagePercent();
     return {
       percent: isValidPercent(raw) ? raw : null,
@@ -161,7 +185,7 @@ export async function readWeeklyUsage(ctx: RunContext): Promise<WeeklyUsageSnaps
     };
   }
   const spawn = ctx.usageSpawn;
-  if (!spawn) {
+  if (typeof spawn !== 'function') {
     return finishWeeklyUsageRead(ctx, null, windowFromAt, 'missing_spawn');
   }
   const pathDirs = ctx.pathEntries ?? splitPath(process.env.PATH);
@@ -206,7 +230,7 @@ export function syncUsagePauseJournal(
   paused: boolean,
   percent: number | null,
 ): void {
-  const safeWindowKey = normalizeWindowKey(windowKey) ?? isoWeekKey(new Date());
+  const safeWindowKey = requireWindowKey(windowKey);
   const safePercent = isValidPercent(percent) ? percent : null;
   const inbox = openInbox(workspace);
   const pauseId = usagePauseJournalId(safeWindowKey);
@@ -235,11 +259,15 @@ export function formatPollCycleLine(
   paused: boolean,
   threshold: number,
 ): string {
-  const safeAt = at instanceof Date && Number.isFinite(at.getTime()) ? at : new Date();
+  if (!(at instanceof Date) || !Number.isFinite(at.getTime())) {
+    throw new TypeError('formatPollCycleLine requires a valid Date');
+  }
   const safeEligible = Number.isFinite(eligibleCount) && eligibleCount >= 0 ? Math.floor(eligibleCount) : 0;
   const claim = Number.isSafeInteger(claimedIssue) && (claimedIssue as number) > 0
     ? String(claimedIssue)
     : 'idle';
-  const usageText = weeklyUsagePauseReason(usage.percent, threshold, paused);
-  return `${safeAt.toISOString()} eligible=${safeEligible} claim=${claim} usage=${usageText}`;
+  const rawUsage: unknown = usage;
+  const rawPercent = isPlainRecord(rawUsage) && Object.hasOwn(rawUsage, 'percent') ? rawUsage.percent : null;
+  const usageText = weeklyUsagePauseReason(typeof rawPercent === 'number' ? rawPercent : null, threshold, paused);
+  return `${at.toISOString()} eligible=${safeEligible} claim=${claim} usage=${usageText}`;
 }
