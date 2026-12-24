@@ -845,7 +845,7 @@ test('assertDispatchTarget rejects malformed settings, roles, attempts, and row 
 });
 
 test('clipRedacted rejects non-string text and non-numeric max without throwing', () => {
-  for (const text of [null, undefined, 1, Symbol('x'), Object.create(null), Buffer.from('secret'), ['token=abc']]) {
+  for (const text of [null, undefined, 1, Symbol('x'), Object.create(null), Buffer.from('not-text'), ['not-a-string']]) {
     assert.equal(clipRedacted(text, 10), '');
     assert.doesNotThrow(() => clipRedacted(text, 0));
   }
