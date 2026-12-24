@@ -14,14 +14,19 @@ export function extractDependenciesSection(body = ''): string {
   return '';
 }
 
+function positiveSafeIssue(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 /** Parse local `#N` dependency issue numbers from `Depends on` / `Blocked by` lines and the Dependencies section. */
 export function parseDependencyIssues(body = '', selfIssue?: number): number[] {
   if (typeof body !== 'string') return [];
+  const excluded = positiveSafeIssue(selfIssue);
   const found = new Set<number>();
   const collectRefs = (text: string) => {
     for (const match of text.matchAll(/(?<![\w./-])#(\d+)/g)) {
-      const num = Number(match[1]);
-      if (Number.isSafeInteger(num) && num > 0 && num !== selfIssue) found.add(num);
+      const num = positiveSafeIssue(Number(match[1]));
+      if (num !== undefined && num !== excluded) found.add(num);
     }
   };
   for (const line of body.split(/\r?\n/)) {
@@ -63,11 +68,22 @@ export function parseUnpassedOperatorOrExamPrerequisites(body = ''): string[] {
   return [...candidates].filter((line) => !lineRecordsPass(line, false));
 }
 
+function commentBody(comment: unknown): string | undefined {
+  if (!comment || typeof comment !== 'object') return undefined;
+  try {
+    const body = (comment as { body?: unknown }).body;
+    return typeof body === 'string' ? body : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function commentsRecordOperatorExamPass(comments: Array<{ body?: unknown }> | null | undefined): boolean {
   if (!Array.isArray(comments)) return false;
   for (const comment of comments) {
-    if (!comment || typeof comment !== 'object' || typeof comment.body !== 'string') continue;
-    for (const line of comment.body.split(/\r?\n/)) {
+    const body = commentBody(comment);
+    if (body === undefined) continue;
+    for (const line of body.split(/\r?\n/)) {
       if (lineRecordsPass(line, true)) return true;
     }
   }
