@@ -706,3 +706,205 @@ test('formatHeartbeatBody sanitizes pin, handles invalid Date, validates claimed
     assert.match(body, /^claim: idle$/m);
   }
 });
+
+test('countStartsLastHour returns 0 for blank or non-string workspace and trims padded workspace', async (t) => {
+  const layout = makeLayout(t);
+  const nowMs = Date.parse('2026-12-08T11:00:00.000Z');
+  writeFileSync(
+    join(layout.workspace, '.roundtable', 'state', 'starts.jsonl'),
+    `${nowMs - 1_000}\n${nowMs - 2_000}\n`,
+  );
+
+  for (const workspace of ['', '   ', '\t\n', null, undefined, 12, {}, []]) {
+    assert.equal(
+      await countStartsLastHour(workspace, nowMs),
+      0,
+      `expected 0 for workspace=${JSON.stringify(workspace)}`,
+    );
+  }
+
+  assert.equal(await countStartsLastHour(`  ${layout.workspace}  `, nowMs), 2);
+  assert.equal(await countStartsLastHour(`\n${layout.workspace}\t`, nowMs), 2);
+});
+
+test('formatHeartbeatBody handles null or missing usage without throwing', () => {
+  const base = {
+    pin: 'deadbeef',
+    at: new Date('2026-12-08T11:00:00.000Z'),
+    eligibleCount: 1,
+    claimedIssue: 4,
+    paused: false,
+    usagePausePercent: 90,
+    startsLastHour: 1,
+  };
+  assert.equal(
+    formatHeartbeatBody({ ...base, usage: null }),
+    [
+      'pin: deadbeef',
+      'last_poll: 2026-12-08T11:00:00.000Z',
+      'eligible: 1',
+      'claim: 4',
+      'usage: unknown',
+      'starts_last_hour: 1',
+    ].join('\n'),
+  );
+  assert.equal(
+    formatHeartbeatBody(base),
+    [
+      'pin: deadbeef',
+      'last_poll: 2026-12-08T11:00:00.000Z',
+      'eligible: 1',
+      'claim: 4',
+      'usage: unknown',
+      'starts_last_hour: 1',
+    ].join('\n'),
+  );
+  assert.match(
+    formatHeartbeatBody({ ...base, usage: undefined, paused: true }),
+    /^usage: paused \(weekly limit unknown\)$/m,
+  );
+});
+
+test('maybeWriteHeartbeat trims workspace and shares a path-resolved seenWorkspaces key', async (t) => {
+  const layout = makeLayout(t);
+  const nowMs = Date.parse('2026-12-08T12:00:00.000Z');
+  writeFileSync(
+    join(layout.workspace, '.roundtable', 'state', 'starts.jsonl'),
+    `${nowMs - 5_000}\n`,
+  );
+  const forge = makeForge();
+  const settings = baseSettings({ heartbeat: { issue: 41 } });
+  const cycle = {
+    at: new Date(nowMs),
+    eligibleCount: 2,
+    claimedIssue: 9,
+    usage: { percent: 10 },
+    paused: false,
+  };
+  const stderr = captureStream();
+  await maybeWriteHeartbeat(
+    {
+      workspace: `  ${layout.workspace}  `,
+      entryPath: layout.entryPath,
+      settings,
+      forge,
+      stderr: stderr.stream,
+    },
+    cycle,
+  );
+  assert.equal(stderr.text(), '');
+  assert.equal(forge.updates.length, 1);
+  assert.match(forge.updates[0].body, /starts_last_hour: 1/);
+  assert.equal(
+    JSON.parse(readFileSync(join(layout.workspace, '.roundtable', 'state', 'heartbeat.json'), 'utf8')).timestamp,
+    cycle.at.toISOString(),
+  );
+
+  await maybeWriteHeartbeat(
+    {
+      workspace: `${layout.workspace}/`,
+      entryPath: layout.entryPath,
+      settings,
+      forge,
+      stderr: stderr.stream,
+    },
+    { ...cycle, at: new Date(nowMs + 60_000) },
+  );
+  assert.equal(forge.updates.length, 1);
+  assert.equal(stderr.text(), '');
+  assert.equal(
+    JSON.parse(readFileSync(join(layout.workspace, '.roundtable', 'state', 'heartbeat.json'), 'utf8')).timestamp,
+    cycle.at.toISOString(),
+  );
+});
+
+test('maybeWriteHeartbeat ignores whitespace-only or non-string entryPath and trims a padded entryPath', async (t) => {
+  const layout = makeLayout(t);
+  await writeActiveSha(layout.releases, 'cafebabe');
+  const cycle = {
+    at: new Date('2026-12-08T13:00:00.000Z'),
+    eligibleCount: 0,
+    claimedIssue: null,
+    usage: { percent: 10 },
+    paused: false,
+  };
+
+  for (const entryPath of ['', '   ', '\t\n', null, undefined, 0, 123, false]) {
+    const forge = makeForge();
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath,
+        settings: baseSettings({ heartbeat: { issue: 42 } }),
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      cycle,
+    );
+    assert.equal(stderr.text(), '', `unexpected stderr for entryPath=${JSON.stringify(entryPath)}`);
+    assert.equal(forge.updates.length, 1);
+    assert.match(forge.updates[0].body, /^pin: none$/m);
+  }
+
+  const forge = makeForge();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: `  ${layout.entryPath}  `,
+      settings: baseSettings({ heartbeat: { issue: 43 } }),
+      forge,
+      heartbeatFirstCycle: true,
+      stderr: captureStream().stream,
+    },
+    cycle,
+  );
+  assert.match(forge.updates[0].body, /^pin: cafebabe$/m);
+});
+
+test('maybeWriteHeartbeat falls back to 90 when usagePausePercent is not finite', async (t) => {
+  const layout = makeLayout(t);
+  const cycle = {
+    at: new Date('2026-12-08T14:00:00.000Z'),
+    eligibleCount: 0,
+    claimedIssue: null,
+    usage: { percent: 95 },
+    paused: true,
+  };
+
+  for (const usagePausePercent of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '90', null]) {
+    const forge = makeForge();
+    const settings = baseSettings({ heartbeat: { issue: 44 } });
+    settings.limits.usagePausePercent = usagePausePercent;
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings,
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: captureStream().stream,
+      },
+      cycle,
+    );
+    assert.equal(forge.updates.length, 1, `expected write for usagePausePercent=${String(usagePausePercent)}`);
+    assert.match(forge.updates[0].body, /usage: paused \(95% >= 90%\)/);
+  }
+
+  const finiteForge = makeForge();
+  const finiteSettings = baseSettings({ heartbeat: { issue: 45 } });
+  finiteSettings.limits.usagePausePercent = 80;
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: finiteSettings,
+      forge: finiteForge,
+      heartbeatFirstCycle: true,
+      stderr: captureStream().stream,
+    },
+    cycle,
+  );
+  assert.match(finiteForge.updates[0].body, /usage: paused \(95% >= 80%\)/);
+});
