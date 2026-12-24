@@ -256,3 +256,119 @@ test('parseSupervisorDirectives omits project, slug, and upgrade.checkout contai
     assert.equal('checkout' in parsed[idx], false);
   }
 });
+
+test('cleanMemoryNote returns empty string for non-string text before redaction', () => {
+  for (const text of [null, undefined, 1, 0, true, false, {}, [], Symbol('note')]) {
+    assert.equal(cleanMemoryNote(text), '');
+    assert.equal(cleanMemoryNote(text, 20), '');
+  }
+  assert.equal(cleanMemoryNote('  keep me  '), 'keep me');
+});
+
+test('parseSupervisorDirectives returns [] for non-string text', () => {
+  for (const text of [null, undefined, 1, 0, true, false, {}, [], Symbol('directives')]) {
+    assert.deepEqual(parseSupervisorDirectives(text), []);
+  }
+});
+
+test('create and split drop NUL file entries and dedupe sanitized files before the 8-file cap', () => {
+  const padded = ['a.ts', 'a.ts', 'b.ts', 'b.ts', 'c.ts', 'c.ts', 'd.ts', 'd.ts', 'e.ts', 'e.ts', 'f.ts', 'f.ts', 'g.ts', 'g.ts', 'h.ts', 'h.ts', 'i.ts'];
+  const expectedEight = ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts', 'f.ts', 'g.ts', 'h.ts'];
+  const arrayFiles = ['  src/a.ts  ', 'bad\0.ts', 'src/a.ts', 'src/a.ts\nextra', '  \n  ', 'src/b.ts', 'src/b.ts'];
+  const stringFiles = '  src/a.ts  , bad\0.ts, src/a.ts, src/a.ts\nextra,   , src/b.ts , src/b.ts ';
+  const expectedFiles = ['src/a.ts', 'src/a.ts extra', 'src/b.ts'];
+
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        {
+          type: 'create',
+          title: 'Array files',
+          body: 'Work',
+          files: arrayFiles,
+        },
+        {
+          type: 'create',
+          title: 'String files',
+          body: 'Work',
+          files: stringFiles,
+        },
+        {
+          type: 'create',
+          title: 'Dedupe before slice',
+          body: 'Work',
+          files: padded,
+        },
+        {
+          type: 'create',
+          title: 'String dedupe before slice',
+          body: 'Work',
+          files: `${padded.join(',')},bad\0.ts,i.ts`,
+        },
+        {
+          type: 'split',
+          issue: 7,
+          children: [
+            { title: 'Array child', body: 'Work', files: arrayFiles },
+            { title: 'String child', body: 'Work', files: stringFiles },
+            { title: 'Capped child', body: 'Work', files: padded },
+            { title: 'String capped child', body: 'Work', files: padded.join(',') },
+          ],
+        },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = parseSupervisorDirectives(fenced);
+  assert.deepEqual(parsed, [
+    { type: 'create', title: 'Array files', body: 'Work', files: expectedFiles },
+    { type: 'create', title: 'String files', body: 'Work', files: expectedFiles },
+    { type: 'create', title: 'Dedupe before slice', body: 'Work', files: expectedEight },
+    { type: 'create', title: 'String dedupe before slice', body: 'Work', files: expectedEight },
+    {
+      type: 'split',
+      issue: 7,
+      children: [
+        { title: 'Array child', body: 'Work', files: expectedFiles },
+        { title: 'String child', body: 'Work', files: expectedFiles },
+        { title: 'Capped child', body: 'Work', files: expectedEight },
+        { title: 'String capped child', body: 'Work', files: expectedEight },
+      ],
+    },
+  ]);
+});
+
+test('upgrade trims horizontal whitespace around sha and rejects CR, LF, or NUL', () => {
+  const valid = 'abcdef0';
+  const upper = 'ABCDEF0';
+  const longSha = 'a'.repeat(64);
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        { type: 'upgrade', sha: `  ${valid}  ` },
+        { type: 'upgrade', sha: `\t${upper}\t`, checkout: '  /tmp/repo  ' },
+        { type: 'upgrade', sha: `\u00A0${longSha}\u00A0` },
+        { type: 'upgrade', sha: `${valid}\n` },
+        { type: 'upgrade', sha: `\r${valid}` },
+        { type: 'upgrade', sha: `${valid}\0` },
+        { type: 'upgrade', sha: `  ${valid}\n` },
+        { type: 'upgrade', sha: `${valid.slice(0, 3)}\n${valid.slice(3)}` },
+        { type: 'upgrade', sha: `  ${valid} ` },
+        { type: 'upgrade', sha: 'abcde' },
+        { type: 'upgrade', sha: ` ${'g'.repeat(7)} ` },
+      ],
+    }),
+    '```',
+  ].join('\n');
+
+  const parsed = parseSupervisorDirectives(fenced);
+  assert.deepEqual(parsed, [
+    { type: 'upgrade', sha: valid },
+    { type: 'upgrade', sha: upper, checkout: '/tmp/repo' },
+    { type: 'upgrade', sha: longSha },
+    { type: 'upgrade', sha: valid },
+  ]);
+});
