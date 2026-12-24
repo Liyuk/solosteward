@@ -350,18 +350,25 @@ async function sameFailureReason(rt: object, fixRound: number, sig: string): Pro
   }
 }
 
+function isUnavailableWorktree(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.message === 'lane git.ensureWorktree failed'
+    || err.message === 'lane git.ensureWorktree is unavailable'
+    || err.message === 'lane git.ensureWorktree returned an invalid path'
+    || err.message === 'Invalid lane runtime'
+    || err.message.startsWith('Invalid lane issue');
+}
+
 async function safeWorktree(rt: LaneRuntime, lane: LaneState): Promise<string | null> {
+  const runtime = runtimeObject(rt);
+  const git = runtime ? childObject(runtime, 'git') : null;
+  if (!git || !readMethod(git, 'ensureWorktree')) return null;
   try {
     const worktree = await worktreeFor(rt, lane);
     if (typeof worktree !== 'string' || hasNul(worktree) || worktree.trim() === '') return null;
     return worktree;
   } catch (err) {
-    if (isPayloadError(err)) return null;
-    if (err instanceof Error && (
-      err.message === 'lane git.ensureWorktree failed'
-      || err.message === 'Invalid lane runtime'
-      || err.message.startsWith('Invalid lane issue')
-    )) return null;
+    if (isPayloadError(err) || isUnavailableWorktree(err)) return null;
     throw err;
   }
 }

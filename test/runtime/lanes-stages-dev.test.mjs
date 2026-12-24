@@ -666,3 +666,33 @@ test('fix guards malformed excerpts, outcomes, and missing runtime callbacks', a
   delete rt.safeHead;
   assert.equal(await assertNoPayloadThrow(() => fix(rt, makeLane({ stage: 'fix', fixRound: 1 }))), 'continue');
 });
+
+test('implement, localCheck, and fix stop when git is nullish or ensureWorktree is unusable', async () => {
+  const stages = [implement, localCheck, fix];
+  for (const git of [null, undefined, Symbol('git'), 'git', 0, [], Object.create(null), { ensureWorktree: 'nope' }]) {
+    for (const stage of stages) {
+      const { rt } = makeRuntime();
+      rt.git = git;
+      assert.equal(await assertNoPayloadThrow(() => stage(rt, makeLane())), 'stop');
+    }
+  }
+
+  for (const path of [null, undefined, '', '   ', 'bad\0path', Symbol('path'), 1, Object.create(null)]) {
+    for (const stage of stages) {
+      const { rt } = makeRuntime({
+        git: { ensureWorktree: async () => path },
+      });
+      assert.equal(await assertNoPayloadThrow(() => stage(rt, makeLane())), 'stop');
+    }
+  }
+
+  const operational = makeRuntime({
+    git: { ensureWorktree: async () => { throw new Error('git died'); } },
+  });
+  await assert.rejects(() => implement(operational.rt, makeLane()), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.equal(err instanceof RangeError, false);
+    assert.equal(err.message, 'git died');
+    return true;
+  });
+});
