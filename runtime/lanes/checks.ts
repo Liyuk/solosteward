@@ -4,12 +4,103 @@ import type { CheckCard, LaneForge, LaneGit } from './types.ts';
 
 export { detectWorktreeMutation };
 
-export async function snapshotWorktreeStatus(git: LaneGit, worktree: string): Promise<string[]> {
-  if (git.porcelainStatus) {
-    return git.porcelainStatus(worktree);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOwn(record: object, key: string): boolean {
+  try {
+    return Object.hasOwn(record, key);
+  } catch {
+    return false;
   }
-  if (git.status) {
-    return (await git.status(worktree)).dirty;
+}
+
+/** Own data properties only. Prototype keys and throwing getters are ignored. */
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function usableString(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.includes('\0') || value.trim() === '') return undefined;
+  return value;
+}
+
+function asArray(value: unknown): unknown[] {
+  if (!Array.isArray(value)) return [];
+  try {
+    return Array.from(value);
+  } catch {
+    return [];
+  }
+}
+
+function stringItems(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  try {
+    for (const item of value) {
+      if (typeof item === 'string' && !item.includes('\0')) out.push(item);
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+/** `null` means the list was unreadable. An empty array means nothing is required. */
+function activeRequiredNames(required: unknown): string[] | null {
+  if (!Array.isArray(required)) return [];
+  const out: string[] = [];
+  try {
+    for (const name of required) {
+      if (typeof name !== 'string' || name.includes('\0') || name.trim() === '') continue;
+      out.push(name);
+    }
+  } catch {
+    return null;
+  }
+  return out;
+}
+
+function isGuardedThrow(err: unknown): boolean {
+  return err instanceof TypeError || err instanceof RangeError || !(err instanceof Error);
+}
+
+async function invokeOwn(fn: unknown, thisArg: unknown, arg: string): Promise<unknown> {
+  if (typeof fn !== 'function') return undefined;
+  try {
+    return await fn.call(thisArg, arg);
+  } catch (err) {
+    if (isGuardedThrow(err)) return undefined;
+    throw err;
+  }
+}
+
+export async function snapshotWorktreeStatus(git: LaneGit, worktree: string): Promise<string[]> {
+  if (!isRecord(git)) return [];
+  const path = usableString(worktree);
+  if (!path) return [];
+
+  if (hasOwn(git, 'porcelainStatus')) {
+    const porcelain = readOwn(git, 'porcelainStatus');
+    if (typeof porcelain === 'function') {
+      return stringItems(await invokeOwn(porcelain, git, path));
+    }
+  }
+
+  if (hasOwn(git, 'status')) {
+    const status = readOwn(git, 'status');
+    if (typeof status === 'function') {
+      const payload = await invokeOwn(status, git, path);
+      if (!isRecord(payload)) return [];
+      return stringItems(readOwn(payload, 'dirty'));
+    }
   }
   return [];
 }
@@ -19,6 +110,8 @@ export const MAX_CI_RERUNS = 3;
 /** Exact name, or GitHub Actions matrix suffix (`check` ↔ `check (ubuntu-latest)`). */
 export function matchesRequiredCheck(checkName: string, required: string): boolean {
   if (typeof checkName !== 'string' || typeof required !== 'string') return false;
+  if (checkName.includes('\0') || required.includes('\0')) return false;
+  if (checkName.trim() === '') return false;
   const trimmed = required.trim();
   if (!trimmed) return false;
   return checkName === trimmed || checkName.startsWith(`${trimmed} (`);
@@ -26,35 +119,58 @@ export function matchesRequiredCheck(checkName: string, required: string): boole
 
 /** True when GitHub cancelled or failed a job before a hosted runner picked it up (empty runner name / 0 steps). */
 export function isUnassignedCancelled(check: CheckCard): boolean {
-  if (check.status !== 'completed') return false;
-  if (check.conclusion !== 'cancelled' && check.conclusion !== 'failure') return false;
-  const runnerName = typeof check.runnerName === 'string' ? check.runnerName.trim() : check.runnerName;
-  if (runnerName && runnerName.length > 0) return false;
-  if (check.stepsCount != null && check.stepsCount > 0) return false;
-  return runnerName === '' || runnerName === null || check.stepsCount === 0;
+  if (!isRecord(check)) return false;
+  if (readOwn(check, 'status') !== 'completed') return false;
+  const conclusion = readOwn(check, 'conclusion');
+  if (conclusion !== 'cancelled' && conclusion !== 'failure') return false;
+
+  const rawRunner = readOwn(check, 'runnerName');
+  const runnerName = typeof rawRunner === 'string'
+    ? (rawRunner.includes('\0') ? undefined : rawRunner.trim())
+    : rawRunner === null ? null : undefined;
+  if (typeof runnerName === 'string' && runnerName.length > 0) return false;
+
+  const steps = readOwn(check, 'stepsCount');
+  if (typeof steps === 'number' && steps > 0) return false;
+  return runnerName === '' || runnerName === null || steps === 0;
 }
 
 export function checksPhase(checks: CheckCard[], required: readonly string[]): 'pending' | 'red' | 'green' {
-  const activeRequired = Array.isArray(required)
-    ? required.filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
-    : [];
+  const activeRequired = activeRequiredNames(required);
+  if (activeRequired === null) return 'pending';
   if (!activeRequired.length) return 'green';
-  const checkList = Array.isArray(checks) ? checks : [];
+  const checkList = asArray(checks);
   let pending = false;
   for (const name of activeRequired) {
-    const hits = checkList.filter((check) => matchesRequiredCheck(check.name, name));
+    const hits = checkList.filter((check): check is Record<string, unknown> => (
+      isRecord(check) && matchesRequiredCheck(readOwn(check, 'name') as string, name)
+    ));
     if (!hits.length) {
       pending = true;
       continue;
     }
-    if (hits.some((check) => check.status === 'completed' && check.conclusion !== 'success' && !isUnassignedCancelled(check))) {
+    if (hits.some((check) => (
+      readOwn(check, 'status') === 'completed'
+      && readOwn(check, 'conclusion') !== 'success'
+      && !isUnassignedCancelled(check as CheckCard)
+    ))) {
       return 'red';
     }
-    if (hits.some((check) => check.status !== 'completed' || isUnassignedCancelled(check))) {
+    if (hits.some((check) => readOwn(check, 'status') !== 'completed' || isUnassignedCancelled(check as CheckCard))) {
       pending = true;
     }
   }
   return pending ? 'pending' : 'green';
+}
+
+function conclusionLabel(value: unknown): string {
+  if (typeof value !== 'string' || value.includes('\0')) return 'failed';
+  return value;
+}
+
+function checkLabelName(check: object): string {
+  const name = readOwn(check, 'name');
+  return typeof name === 'string' && name.trim() !== '' && !name.includes('\0') ? name : 'check';
 }
 
 export async function describeFailedChecks(
@@ -62,35 +178,40 @@ export async function describeFailedChecks(
   required: readonly string[],
   forge: LaneForge,
 ): Promise<{ summary: string; brief: string }> {
-  const activeRequired = Array.isArray(required)
-    ? required.filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
-    : [];
-  const checkList = Array.isArray(checks) ? checks : [];
-  const failing = checkList.filter((check) =>
-    activeRequired.some((req) => matchesRequiredCheck(check.name, req))
-    && check.status === 'completed'
-    && check.conclusion !== 'success'
-    && !isUnassignedCancelled(check),
+  const activeRequired = activeRequiredNames(required) ?? [];
+  const failing = asArray(checks).filter((check) =>
+    isRecord(check)
+    && activeRequired.some((req) => matchesRequiredCheck(readOwn(check, 'name') as string, req))
+    && readOwn(check, 'status') === 'completed'
+    && readOwn(check, 'conclusion') !== 'success'
+    && !isUnassignedCancelled(check as CheckCard),
   );
   if (!failing.length) return { summary: 'required CI failed', brief: 'required CI failed' };
+
+  const failedLog = isRecord(forge) && hasOwn(forge, 'failedLog') ? readOwn(forge, 'failedLog') : undefined;
   const entries: string[] = [];
   let firstExcerpt = '';
+  const names: string[] = [];
   for (const check of failing) {
+    if (!isRecord(check)) continue;
+    const labelName = checkLabelName(check);
+    names.push(labelName);
     let excerpt = '';
-    const runId = typeof check.runId === 'string' ? check.runId.trim() : '';
-    if (runId) {
+    const rawRunId = readOwn(check, 'runId');
+    const runId = typeof rawRunId === 'string' && !rawRunId.includes('\0') ? rawRunId.trim() : '';
+    if (runId && typeof failedLog === 'function') {
       try {
-        excerpt = clipRedacted(await forge.failedLog(runId));
+        const log = await failedLog.call(forge, runId);
+        excerpt = typeof log === 'string' ? clipRedacted(log) : '';
       } catch {
         excerpt = '';
       }
     }
     if (excerpt && !firstExcerpt) firstExcerpt = excerpt;
-    const label = `${check.name} (${check.conclusion ?? 'failed'})`;
+    const label = `${labelName} (${conclusionLabel(readOwn(check, 'conclusion'))})`;
     entries.push(excerpt ? `Check ${label}:\n${excerpt}` : `Check ${label}`);
   }
-  const names = failing.map((check) => check.name).join(', ');
-  const brief = firstExcerpt ? `${names}: ${oneLine(firstExcerpt, 160)}` : names;
+  const brief = firstExcerpt ? `${names.join(', ')}: ${oneLine(firstExcerpt, 160)}` : names.join(', ');
   return { summary: entries.join('\n\n'), brief };
 }
 
@@ -141,8 +262,17 @@ function unquoteGitPath(escaped: string): string {
   };
   const bytes: number[] = [];
   for (let i = 0; i < escaped.length; ) {
-    const cp = escaped.codePointAt(i)!;
-    const ch = String.fromCodePoint(cp);
+    const cp = escaped.codePointAt(i);
+    if (cp === undefined) break;
+    let ch: string;
+    try {
+      ch = String.fromCodePoint(cp);
+    } catch (err) {
+      if (!(err instanceof RangeError)) throw err;
+      bytes.push(0xef, 0xbf, 0xbd);
+      i += 1;
+      continue;
+    }
     const step = ch.length;
     if (ch !== '\\' || i + step >= escaped.length) {
       bytes.push(...Buffer.from(ch, 'utf8'));
@@ -153,12 +283,12 @@ function unquoteGitPath(escaped: string): string {
     if (next >= '0' && next <= '7') {
       const oct = escaped.slice(i + step, i + step + 3);
       if (/^[0-7]{3}$/.test(oct)) {
-        bytes.push(parseInt(oct, 8));
+        bytes.push(parseInt(oct, 8) & 0xff);
         i += step + 3;
         continue;
       }
     }
-    if (Object.hasOwn(simple, next)) {
+    if (typeof next === 'string' && Object.hasOwn(simple, next)) {
       bytes.push(simple[next]);
       i += step + 1;
     } else {
@@ -212,6 +342,16 @@ function extractDiffStatFile(headerLine: string | undefined): string {
 }
 
 export function summarizeDiffStat(diff: string): string {
+  if (typeof diff !== 'string' || !diff.trim()) return '0 files changed';
+  try {
+    return summarizeDiffStatText(diff);
+  } catch (err) {
+    if (err instanceof TypeError || err instanceof RangeError) return '0 files changed';
+    throw err;
+  }
+}
+
+function summarizeDiffStatText(diff: string): string {
   if (!diff.trim()) return '0 files changed';
   const blocks = diff.split(/(?=^diff --git )/m).filter((b) => b.startsWith('diff --git '));
   if (!blocks.length) return '0 files changed';
@@ -253,17 +393,34 @@ export function summarizeDiffStat(diff: string): string {
   return [...shown, summary].join('\n');
 }
 
+function resolveReviewDiffLimit(maxBytes: unknown): number | null {
+  const effectiveMax = typeof maxBytes === 'number' && Number.isFinite(maxBytes)
+    ? maxBytes
+    : MAX_REVIEW_DIFF_BYTES;
+  if (effectiveMax <= 0) return null;
+  const limit = Math.floor(effectiveMax);
+  if (!Number.isFinite(limit) || limit <= 0) return null;
+  return limit;
+}
+
 /**
  * Bound a PR diff for inline inclusion in the reviewer prompt so the spawned
  * harness CLI stays well below ARG_MAX. Collapses deleted-file hunks first and
  * truncates any remaining excess with a clear note pointing to `git diff`.
  */
 export function boundReviewDiff(diff: string, maxBytes = MAX_REVIEW_DIFF_BYTES): string {
-  const effectiveMax = Number.isFinite(maxBytes) ? maxBytes : MAX_REVIEW_DIFF_BYTES;
-  if (effectiveMax <= 0) return '';
-  const limit = Math.floor(effectiveMax);
-  if (limit <= 0) return '';
+  if (typeof diff !== 'string') return '';
+  const limit = resolveReviewDiffLimit(maxBytes);
+  if (limit === null) return '';
+  try {
+    return boundReviewDiffWithin(diff, limit);
+  } catch (err) {
+    if (err instanceof TypeError || err instanceof RangeError) return '';
+    throw err;
+  }
+}
 
+function boundReviewDiffWithin(diff: string, limit: number): string {
   const originalBytes = Buffer.byteLength(diff, 'utf8');
   if (originalBytes <= limit) return diff;
 
