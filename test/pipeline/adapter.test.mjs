@@ -500,6 +500,10 @@ test('owner unblock resets the fail count, reclaims once, and journals a redacte
     getIssue: async (n) => (n === 40 ? issue : n === 39 ? parent : null),
     addComment: async () => {},
     addLabels: async (_n, labels) => { issue.labels.push(...labels); },
+    findPullRequestForBranch: async () => null,
+    createPullRequest: async () => {
+      throw new Error('must not open a PR');
+    },
   };
   await poll({ workspace, forge });
   assert.equal(openInbox(workspace).row('implementer_reset:40:1'), undefined);

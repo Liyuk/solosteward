@@ -489,7 +489,7 @@ test('runImplementerPullRequest returns early for blank or non-string workspace'
     return null;
   };
 
-  for (const workspace of ['', '   ', '\t\n', null, undefined, 123]) {
+  for (const workspace of ['', '   ', '\t\n', '\0', 'has\0nul', '  \0  ', null, undefined, 123]) {
     await runImplementerPullRequest(
       {
         workspace,
@@ -559,7 +559,7 @@ test('runImplementerPullRequest returns early for invalid issueNumber', async (t
     parentEnv: harness.parentEnv,
   };
 
-  for (const badIssue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+  for (const badIssue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, null, '12', false]) {
     await runImplementerPullRequest(ctx, badIssue);
   }
 
@@ -568,24 +568,69 @@ test('runImplementerPullRequest returns early for invalid issueNumber', async (t
   assert.equal(harness.state.roleRuns, 0);
 });
 
-test('runImplementerPullRequest normalizes non-finite, <1, and float implementerAttempts caps', async (t) => {
-  for (const [idx, rawCap, expectedCap] of [
-    [0, Number.NaN, 3],
-    [1, Number.POSITIVE_INFINITY, 3],
-    [2, 0, 3],
-    [3, -1, 3],
-    [4, 2.9, 2],
-  ]) {
-    const issueNumber = 90 + idx;
-    const layout = pinLayout(t);
-    const harness = makeHarnessWithSpawn(layout, issueNumber, 89, async (ctx) => {
-      ctx.emitStdout('not-json');
-      return { code: 0 };
-    });
+test('runImplementerPullRequest fails closed for explicit invalid implementerAttempts without running or blocking', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 90, 89);
+  let getIssueCalls = 0;
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return harness.state.issues.get(90);
+  };
+  await primeClaim(layout.workspace, 90);
+  const badCaps = [
+    0,
+    -1,
+    2.9,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    null,
+    '3',
+    true,
+  ];
+  for (const rawCap of badCaps) {
     const settings = structuredClone(SETTINGS);
     settings.limits.implementerAttempts = rawCap;
-    await primeClaim(layout.workspace, issueNumber);
-    const ctx = {
+    await runImplementerPullRequest(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings,
+        forge: harness.forge,
+        git: harness.git,
+        spawn: harness.spawn,
+        native: { run: async () => validResult },
+        parentEnv: harness.parentEnv,
+      },
+      90,
+    );
+  }
+
+  assert.equal(harness.state.worktreeEnsures, 0);
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+  assert.equal(harness.state.issues.get(90).labels.includes('ss:blocked'), false);
+  assert.equal(openInbox(layout.workspace).row('block:implementer:90'), undefined);
+});
+
+test('runImplementerPullRequest defaults omitted implementerAttempts to the shipped cap', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 91;
+  const harness = makeHarnessWithSpawn(layout, issueNumber, 89, async (ctx) => {
+    ctx.emitStdout('not-json');
+    return { code: 0 };
+  });
+  const settings = structuredClone(SETTINGS);
+  delete settings.limits.implementerAttempts;
+  await primeClaim(layout.workspace, issueNumber);
+  const inbox = openInbox(layout.workspace);
+  inbox.append({ id: 'implementer:fail:91:1', kind: 'implementer_fail', body: { issue: issueNumber } });
+  inbox.append({ id: 'implementer:fail:91:2', kind: 'implementer_fail', body: { issue: issueNumber } });
+
+  await runImplementerPullRequest(
+    {
       workspace: layout.workspace,
       entryPath: layout.entryPath,
       settings,
@@ -594,22 +639,19 @@ test('runImplementerPullRequest normalizes non-finite, <1, and float implementer
       spawn: harness.spawn,
       native: { run: async () => validResult },
       parentEnv: harness.parentEnv,
-    };
+    },
+    issueNumber,
+  );
 
-    for (let attempt = 1; attempt <= expectedCap; attempt += 1) {
-      await runImplementerPullRequest(ctx, issueNumber);
-    }
-
-    const inbox = openInbox(layout.workspace);
-    const blockRow = inbox.row(`block:implementer:${issueNumber}`);
-    assert.ok(blockRow, `expected block row for cap=${String(rawCap)}`);
-    assert.equal(blockRow.body.cap, expectedCap);
-    assert.equal(harness.state.issues.get(issueNumber).labels.includes('ss:blocked'), true);
-    assert.equal(
-      inbox.rows().filter((row) => row.kind === 'implementer_fail' && row.body.issue === issueNumber).length,
-      expectedCap,
-    );
-  }
+  const after = openInbox(layout.workspace);
+  const blockRow = after.row('block:implementer:91');
+  assert.ok(blockRow);
+  assert.equal(blockRow.body.cap, 3);
+  assert.equal(
+    after.rows().filter((row) => row.kind === 'implementer_fail' && row.body.issue === issueNumber).length,
+    3,
+  );
+  assert.equal(harness.state.issues.get(issueNumber).labels.includes('ss:blocked'), true);
 });
 
 test('runImplementerPullRequest returns early when ensureWorktree returns blank', async (t) => {
@@ -646,46 +688,51 @@ test('runImplementerPullRequest returns early when ensureWorktree returns blank'
   assert.equal(harness.state.pushes, 0);
 });
 
-test('runImplementerPullRequest trims worktreePath and preserves it when resetToDefaultHead returns blank', async (t) => {
+test('runImplementerPullRequest fails closed when resetToDefaultHead returns an invalid worktree path', async (t) => {
   const layout = pinLayout(t);
   const harness = makeHarness(layout, 97, 96);
   const inbox = openInbox(layout.workspace);
   inbox.append({ id: 'claim:issue:97', kind: 'claim', body: { issue: 97 } });
   inbox.append({ id: 'implementer:reset:97:1', kind: 'implementer_reset', body: { issue: 97, generation: 1 } });
 
-  const pushedWorktrees = [];
+  const badPaths = ['', '   ', '\0', 'wt\0', null, 1, [], {}];
+  let resets = 0;
+  let getIssueCalls = 0;
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return harness.state.issues.get(97);
+  };
   harness.git.ensureWorktree = async () => {
     harness.state.worktreeEnsures += 1;
     mkdirSync(harness.state.worktree, { recursive: true });
     return `  ${harness.state.worktree}  `;
   };
-  harness.git.resetToDefaultHead = async () => '   ';
-  harness.git.pushBranch = async (b, wt) => {
-    assert.equal(b, harness.branch);
-    pushedWorktrees.push(wt);
-    harness.state.pushes += 1;
-  };
-  harness.git.checkoutHead = async (_wt, headSha) => {
-    harness.state.checkedOutHead = headSha;
+  harness.git.resetToDefaultHead = async () => {
+    const value = badPaths[resets];
+    resets += 1;
+    return value;
   };
 
-  await runImplementerPullRequest(
-    {
-      workspace: layout.workspace,
-      entryPath: layout.entryPath,
-      settings: SETTINGS,
-      forge: harness.forge,
-      git: harness.git,
-      spawn: harness.spawn,
-      native: { run: async () => validResult },
-      parentEnv: harness.parentEnv,
-    },
-    97,
-  );
+  const ctx = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: SETTINGS,
+    forge: harness.forge,
+    git: harness.git,
+    spawn: harness.spawn,
+    native: { run: async () => validResult },
+    parentEnv: harness.parentEnv,
+  };
+  for (let i = 0; i < badPaths.length; i += 1) {
+    await runImplementerPullRequest(ctx, 97);
+  }
 
-  assert.equal(harness.state.pushes, 1);
-  assert.deepEqual(pushedWorktrees, [harness.state.worktree]);
-  assert.equal(openInbox(layout.workspace).applied('worktree:reset:97:1'), true);
+  assert.equal(resets, badPaths.length);
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+  assert.equal(harness.state.pullRequests.length, 0);
+  assert.equal(openInbox(layout.workspace).applied('worktree:reset:97:1'), false);
 });
 
 test('runImplementerPullRequest updates worktreePath with trimmed non-blank resetToDefaultHead return', async (t) => {
@@ -721,4 +768,274 @@ test('runImplementerPullRequest updates worktreePath with trimmed non-blank rese
 
   assert.equal(harness.state.pushes, 1);
   assert.deepEqual(pushedWorktrees, [resetWorktree]);
+});
+
+test('runImplementerPullRequest fails closed for nullish or non-plain ctx', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 121, 120);
+  class Box {}
+  const boxed = new Box();
+  boxed.workspace = layout.workspace;
+  boxed.settings = SETTINGS;
+  boxed.forge = harness.forge;
+  boxed.git = harness.git;
+  boxed.spawn = harness.spawn;
+
+  for (const ctx of [null, undefined, 0, 'ctx', [], boxed]) {
+    await runImplementerPullRequest(ctx, 121);
+  }
+
+  assert.equal(harness.state.worktreeEnsures, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+});
+
+test('runImplementerPullRequest fails closed when forge, git, or settings are missing', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 122, 121);
+  let getIssueCalls = 0;
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return harness.state.issues.get(122);
+  };
+  const settingsNoLimits = structuredClone(SETTINGS);
+  delete settingsNoLimits.limits;
+  const base = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: SETTINGS,
+    forge: harness.forge,
+    git: harness.git,
+    spawn: harness.spawn,
+    native: { run: async () => validResult },
+    parentEnv: harness.parentEnv,
+  };
+  const cases = [
+    { ...base, forge: undefined },
+    { ...base, forge: null },
+    { ...base, forge: [] },
+    { ...base, forge: { getIssue: harness.forge.getIssue } },
+    {
+      ...base,
+      forge: {
+        getIssue: harness.forge.getIssue,
+        findPullRequestForBranch: harness.forge.findPullRequestForBranch,
+      },
+    },
+    { ...base, git: undefined },
+    { ...base, git: null },
+    { ...base, git: [] },
+    { ...base, git: { ensureWorktree: harness.git.ensureWorktree } },
+    { ...base, settings: undefined },
+    { ...base, settings: null },
+    { ...base, settings: [] },
+    { ...base, settings: settingsNoLimits },
+    { ...base, settings: { ...SETTINGS, limits: null } },
+    { ...base, settings: { ...SETTINGS, limits: [] } },
+  ];
+
+  for (const ctx of cases) {
+    await runImplementerPullRequest(ctx, 122);
+  }
+
+  assert.equal(harness.state.worktreeEnsures, 0);
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+});
+
+test('runImplementerPullRequest fails closed for non-positive cycleDeadlineMs or maxTurns before running', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 123, 122);
+  let getIssueCalls = 0;
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return harness.state.issues.get(123);
+  };
+  await primeClaim(layout.workspace, 123);
+  const ctx = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    forge: harness.forge,
+    git: harness.git,
+    spawn: harness.spawn,
+    native: { run: async () => validResult },
+    parentEnv: harness.parentEnv,
+  };
+  const badValues = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '8', null, undefined];
+  for (const bad of badValues) {
+    for (const key of ['cycleDeadlineMs', 'maxTurns']) {
+      const settings = structuredClone(SETTINGS);
+      settings.limits[key] = bad;
+      await runImplementerPullRequest({ ...ctx, settings }, 123);
+    }
+  }
+
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+  assert.equal(harness.state.pullRequests.length, 0);
+
+  const resume = makeHarness(layout, 124, 122);
+  const branch = resume.branch;
+  const inbox = openInbox(layout.workspace);
+  inbox.append({ id: 'claim:issue:124', kind: 'claim', body: { issue: 124 } });
+  inbox.append({ id: 'worktree:issue:124', kind: 'worktree', body: { issue: 124, branch } });
+  inbox.markApplied('worktree:issue:124');
+  inbox.append({ id: 'implementer:issue:124', kind: 'implementer', body: { issue: 124, branch } });
+  inbox.markApplied('implementer:issue:124');
+  inbox.append({ id: `push:${branch}`, kind: 'push', body: { branch, issue: 124 } });
+  inbox.markApplied(`push:${branch}`);
+  const resumeSettings = structuredClone(SETTINGS);
+  resumeSettings.limits.maxTurns = Number.NaN;
+  resumeSettings.limits.cycleDeadlineMs = 0;
+  await runImplementerPullRequest(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: resumeSettings,
+      forge: resume.forge,
+      git: resume.git,
+      spawn: resume.spawn,
+      native: { run: async () => { throw new Error('model must not run'); } },
+      parentEnv: resume.parentEnv,
+    },
+    124,
+  );
+  assert.equal(resume.state.pullRequests.length, 1);
+  assert.equal(resume.state.pushes, 0);
+});
+
+test('runImplementerPullRequest fails closed when ensureWorktree returns a non-path', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 125, 124);
+  const bad = [null, 0, false, [], {}, '\0', '  \0  ', 'ok\0no'];
+  let calls = 0;
+  let getIssueCalls = 0;
+  harness.git.ensureWorktree = async () => {
+    calls += 1;
+    return bad[Math.floor((calls - 1) / 2)];
+  };
+  harness.forge.getIssue = async () => {
+    getIssueCalls += 1;
+    return harness.state.issues.get(125);
+  };
+  const ctx = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: SETTINGS,
+    forge: harness.forge,
+    git: harness.git,
+    spawn: harness.spawn,
+    native: { run: async () => validResult },
+    parentEnv: harness.parentEnv,
+  };
+  for (let i = 0; i < bad.length; i += 1) {
+    await runImplementerPullRequest(ctx, 200 + i);
+  }
+
+  assert.equal(calls, bad.length * 2);
+  assert.equal(getIssueCalls, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+});
+
+test('runImplementerPullRequest ignores a non-function resetToDefaultHead', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 126, 125);
+  const inbox = openInbox(layout.workspace);
+  inbox.append({ id: 'claim:issue:126', kind: 'claim', body: { issue: 126 } });
+  inbox.append({ id: 'implementer:reset:126:1', kind: 'implementer_reset', body: { issue: 126, generation: 1 } });
+  harness.git.resetToDefaultHead = 'not-a-function';
+
+  await runImplementerPullRequest(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: SETTINGS,
+      forge: harness.forge,
+      git: harness.git,
+      spawn: harness.spawn,
+      native: { run: async () => validResult },
+      parentEnv: harness.parentEnv,
+    },
+    126,
+  );
+
+  assert.equal(harness.state.pushes, 1);
+  assert.equal(harness.state.pullRequests.length, 1);
+});
+
+test('runImplementerPullRequest fails closed for non-object getIssue results', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 127, 126);
+  const badIssues = [null, undefined, 0, '', 'issue', 1, true, []];
+  let calls = 0;
+  harness.forge.getIssue = async () => {
+    const value = badIssues[calls];
+    calls += 1;
+    return value;
+  };
+  await primeClaim(layout.workspace, 127);
+
+  for (let i = 0; i < badIssues.length; i += 1) {
+    await runImplementerPullRequest(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: SETTINGS,
+        forge: harness.forge,
+        git: harness.git,
+        spawn: harness.spawn,
+        native: { run: async () => validResult },
+        parentEnv: harness.parentEnv,
+      },
+      127,
+    );
+  }
+
+  assert.equal(calls, badIssues.length);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+  assert.equal(harness.state.pullRequests.length, 0);
+});
+
+test('runImplementerPullRequest records a failure when adapter.run returns a non-object', async (t) => {
+  const layout = pinLayout(t);
+  const badResults = [null, undefined, 0, 'ok', true, [], () => {}];
+  for (const [index, bad] of badResults.entries()) {
+    const issueNumber = 140 + index;
+    const harness = makeHarness(layout, issueNumber, 139);
+    const settings = structuredClone(SETTINGS);
+    settings.roles.implementer.mode = 'native';
+    let runs = 0;
+    await primeClaim(layout.workspace, issueNumber);
+    await runImplementerPullRequest(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings,
+        forge: harness.forge,
+        git: harness.git,
+        spawn: harness.spawn,
+        native: {
+          run: async () => {
+            runs += 1;
+            return bad;
+          },
+        },
+        parentEnv: harness.parentEnv,
+      },
+      issueNumber,
+    );
+    assert.equal(runs, 1, `adapter.run calls for ${String(bad)}`);
+    const failRow = openInbox(layout.workspace)
+      .rows()
+      .find((row) => row.kind === INBOX_KIND.implementerFail && row.body.issue === issueNumber);
+    assert.ok(failRow, `failure row for ${String(bad)}`);
+    assert.equal(failRow.body.status, 'error');
+    assert.equal(failRow.body.usage, null);
+    assert.equal(harness.state.pushes, 0);
+    assert.equal(harness.state.pullRequests.length, 0);
+  }
 });
