@@ -256,7 +256,8 @@ function parsePort(raw: unknown): number | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (!trimmed) return undefined;
+    // Decimal digits only: reject hex (0x50), scientific (1e2), signed (+80), and 80.0.
+    if (!/^\d+$/.test(trimmed)) return undefined;
     const num = Number(trimmed);
     return Number.isInteger(num) && num >= 0 && num <= 65535 ? num : undefined;
   }
@@ -264,6 +265,20 @@ function parsePort(raw: unknown): number | undefined {
     return Number.isInteger(raw) && raw >= 0 && raw <= 65535 ? raw : undefined;
   }
   return undefined;
+}
+
+function resolvePositiveMs(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function resolveNonNegativeMs(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function resolveNowMs(now: (() => number) | undefined): number {
+  if (!now) return Date.now();
+  const value = now();
+  return typeof value === 'number' && Number.isFinite(value) ? value : Date.now();
 }
 
 export async function loadInboundWebhookConfig(
@@ -544,11 +559,11 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
     }
   }
   const sleepController = createSleepController(deps.sleep);
-  const cycleMs = deps.cycleMs ?? DEFAULT_CYCLE_MS;
-  const ciPollMs = deps.ciPollMs ?? DEFAULT_CI_POLL_MS;
-  const heartbeatMs = deps.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
-  const retryBaseMs = deps.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
-  const retryMaxMs = deps.retryMaxMs ?? DEFAULT_RETRY_MAX_MS;
+  const cycleMs = resolvePositiveMs(deps.cycleMs, DEFAULT_CYCLE_MS);
+  const ciPollMs = resolveNonNegativeMs(deps.ciPollMs, DEFAULT_CI_POLL_MS);
+  const heartbeatMs = resolvePositiveMs(deps.heartbeatMs, DEFAULT_HEARTBEAT_MS);
+  const retryBaseMs = resolvePositiveMs(deps.retryBaseMs, DEFAULT_RETRY_BASE_MS);
+  const retryMaxMs = Math.max(resolvePositiveMs(deps.retryMaxMs, DEFAULT_RETRY_MAX_MS), retryBaseMs);
   const gapThresholdMs = Math.max(cycleMs * 2, 120_000);
   const startBy: 'unit' | 'watchdog' | 'manual' = deps.startBy
     ?? (supervisorKind === 'launchd' ? 'unit' : 'manual');
@@ -557,7 +572,9 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
   const lastTickBySlug = new Map<string, number>();
   const sessionCache = new Map<string, SupervisorSession>();
   const getSession = (supervisor: string): SupervisorSession => {
-    if (deps.sessions?.[supervisor]) return deps.sessions[supervisor];
+    if (deps.sessions && Object.hasOwn(deps.sessions, supervisor) && deps.sessions[supervisor]) {
+      return deps.sessions[supervisor];
+    }
     if (deps.createSession) {
       let cached = sessionCache.get(supervisor);
       if (!cached) {
@@ -665,7 +682,7 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
             };
             trackers.set(sup, tracker);
           }
-          const nowMs = deps.now?.() ?? Date.now();
+          const nowMs = resolveNowMs(deps.now);
           tracker.lastCheckedAt = nowMs;
           try {
             const consumed = await ensureCursor(sup);
@@ -922,7 +939,7 @@ async function applyPinUpgrade(
 async function appendSupervisorLog(home: string, line: string, supervisor = DEFAULT_SUPERVISOR): Promise<void> {
   const dir = join(supervisorDir(home, supervisor), 'logs');
   await mkdir(dir, { recursive: true });
-  await appendFile(join(dir, 'supervisor.log'), `${line.replace(/\n/g, ' ')}\n`);
+  await appendFile(join(dir, 'supervisor.log'), `${line.replace(/[\r\n]+/g, ' ')}\n`);
 }
 
 function requireSpawn(spawn: ProcessSpawn | undefined): ProcessSpawn {
@@ -973,7 +990,7 @@ export async function rollbackPending(deps: SuperviseDeps, home: string, startsA
     await deps.onRollback(pending);
   } else if (pending) {
     try {
-      await labelBlocked(home, pending);
+      await labelBlocked(home, pending, deps.env);
     } catch (err) {
       const line = oneLine(err instanceof Error ? err.message : String(err));
       await appendSupervisorLog(home, line);
@@ -984,12 +1001,16 @@ export async function rollbackPending(deps: SuperviseDeps, home: string, startsA
   return UPGRADE_RESTART_EXIT;
 }
 
-async function labelBlocked(home: string, pending: { slug: string; issue: number }): Promise<void> {
+async function labelBlocked(
+  home: string,
+  pending: { slug: string; issue: number },
+  env?: NodeJS.ProcessEnv,
+): Promise<void> {
   const registry = await loadRegistry(home);
   const project = registry.projects.find((row) => row.slug === pending.slug);
   if (!project) return;
   const { createLaneServices } = await import('./lane-host.ts');
-  const services = await createLaneServices(project.checkout, join(projectDir(home, project.slug), 'worktrees'));
+  const services = await createLaneServices(project.checkout, join(projectDir(home, project.slug), 'worktrees'), env);
   await services.forge.addLabels(pending.issue, ['ss:blocked']);
   await services.forge.comment(pending.issue, '<!-- ss:note -->\nThe new pin failed to start and was rolled back.\n');
 }
