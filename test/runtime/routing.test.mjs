@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  ROLES, RoutingError, activeWindow, createModelRouter, escalationAttemptBudget, formatRoutingFacts, loadRouting, resolveProfileRole, resolveRole, routingFacts, selectLaneProfile, validateRouting,
+  ROLES, RoutingError, activeWindow, canonicalizeRoles, createModelRouter, escalationAttemptBudget, formatRoutingFacts, loadRouting, renderRolePrompt, resolveProfileRole, resolveRole, routingFacts, selectLaneProfile, validateRouting,
 } from '../../runtime/routing.ts';
 
 
@@ -336,4 +336,217 @@ test('createModelRouter trims route env values consistently with RT_ALLOWED_MODE
 
   assert.throws(() => createModelRouter({ ...env, RT_DECIDER_MODEL: '   ' }), /RT_DECIDER_MODEL/);
   assert.throws(() => createModelRouter({ ...env, RT_CROSSCHECK_MODEL: '\t\n' }), /RT_CROSSCHECK_MODEL/);
+});
+
+const routingError = (error) => error instanceof RoutingError && error.code === 'ROUTING_INVALID' && !(error instanceof TypeError);
+
+test('selectLaneProfile returns standard for nullish or non-object input and ignores non-array labels', () => {
+  for (const input of [null, undefined, 0, 1, false, true, 'ss:complex', Symbol('input'), () => {}]) {
+    assert.equal(selectLaneProfile(input), 'standard');
+  }
+  assert.equal(selectLaneProfile({ labels: 'ss:complex' }), 'standard');
+  assert.equal(selectLaneProfile({ labels: { some() { return true; }, length: 1 } }), 'standard');
+  assert.equal(selectLaneProfile({ labels: ['other'], failedRounds: '2' }), 'standard');
+  assert.equal(selectLaneProfile(Object.assign(Object.create(null), { labels: ['ss:complex'] })), 'deep');
+  assert.equal(selectLaneProfile({ labels: ['rt:complex'] }), 'deep');
+  assert.equal(selectLaneProfile({ currentProfile: 'deep' }), 'deep');
+});
+
+test('resolveProfileRole rejects malformed config and ignores prototype profile or role keys', () => {
+  const base = { harness: 'base-harness', model: 'base-model', effort: 'low', command: 'base-cmd' };
+  for (const config of [null, undefined, 0, 1, false, true, 'config', Symbol('config'), [], () => {}]) {
+    assert.throws(() => resolveProfileRole(config, 'implementer'), (error) => (
+      error instanceof TypeError && /config must be an object/.test(error.message)
+    ));
+  }
+  for (const roles of [null, undefined, 'roles', 1, [], () => {}]) {
+    assert.throws(() => resolveProfileRole({ roles }, 'implementer'), (error) => (
+      error instanceof TypeError && /config\.roles must be an object/.test(error.message)
+    ));
+  }
+  assert.throws(() => resolveProfileRole({ roles: { reviewer: base } }, 'implementer'), (error) => (
+    error instanceof TypeError && /missing role/.test(error.message) && /implementer/.test(error.message)
+  ));
+  assert.throws(() => resolveProfileRole({ roles: Object.create({ implementer: base }) }, 'implementer'), TypeError);
+  assert.throws(() => resolveProfileRole({ roles: { implementer: 'not-a-role' } }, 'implementer'), TypeError);
+  assert.throws(() => resolveProfileRole({ roles: { implementer: base } }, Symbol('implementer')), (error) => (
+    error instanceof TypeError && !/Cannot convert/.test(error.message)
+  ));
+
+  const profiles = Object.create({
+    toString: { harness: 'evil-harness', model: 'evil-model' },
+    constructor: { harness: 'evil-harness', model: 'evil-model' },
+    deep: { harness: 'proto-harness', model: 'proto-model' },
+  });
+  const config = { roles: { implementer: base }, profiles };
+  assert.deepEqual(resolveProfileRole(config, 'implementer', 'toString'), { ...base });
+  assert.deepEqual(resolveProfileRole(config, 'implementer', 'constructor'), { ...base });
+  assert.deepEqual(resolveProfileRole(config, 'implementer', 'deep'), { ...base });
+
+  const roleProto = Object.create({
+    implementer: { harness: 'evil-harness', model: 'evil-model', effort: 'evil' },
+    constructor: { harness: 'evil-harness', model: 'evil-model' },
+  });
+  assert.deepEqual(resolveProfileRole({
+    roles: { implementer: base },
+    profiles: { deep: { harness: 'top-harness', model: 'top-model', roles: roleProto } },
+  }, 'implementer', 'deep'), {
+    harness: 'top-harness',
+    model: 'top-model',
+    effort: 'low',
+    command: 'base-cmd',
+  });
+
+  const nullProfiles = Object.create(null);
+  nullProfiles.deep = Object.create(null);
+  nullProfiles.deep.harness = 'null-harness';
+  nullProfiles.deep.model = 'null-model';
+  nullProfiles.deep.roles = Object.create(null);
+  nullProfiles.deep.roles.implementer = { effort: 'max' };
+  assert.deepEqual(resolveProfileRole({ roles: { implementer: base }, profiles: nullProfiles }, 'implementer', 'deep'), {
+    harness: 'null-harness',
+    model: 'null-model',
+    effort: 'max',
+    command: 'base-cmd',
+  });
+});
+
+test('resolveRole and canonicalizeRoles reject non-strings, nullish values, primitives, and arrays', () => {
+  for (const name of [null, undefined, 1, false, Symbol('fixer'), Object.create(null), { toString() { return 'fixer'; } }, ['fixer']]) {
+    assert.throws(() => resolveRole(name), (error) => (
+      routingError(error) && /unknown role/.test(error.message) && !/Cannot convert/.test(error.message)
+    ));
+  }
+  for (const roles of [null, undefined, 1, 'roles', false, Symbol('roles'), ['fixer'], () => {}]) {
+    assert.throws(() => canonicalizeRoles(roles, 'window "t"'), (error) => (
+      routingError(error) && /roles must be an object/.test(error.message)
+    ));
+  }
+  const empty = Object.create(null);
+  assert.equal(canonicalizeRoles(empty, 'window "t"'), empty);
+  const duplicated = Object.create(null);
+  duplicated.fixer = { harness: 'h' };
+  duplicated['opus-fix'] = { harness: 'other' };
+  assert.throws(() => canonicalizeRoles(duplicated, 'window "t"'), (error) => (
+    routingError(error) && /fixer/.test(error.message)
+  ));
+});
+
+test('loadRouting rejects non-string, blank, and NUL paths and formats read failures', async () => {
+  for (const file of [null, undefined, 1, false, Symbol('file'), Object.create(null), '', '   ', '\0', 'bad\0path', '\n\t']) {
+    await assert.rejects(() => loadRouting(file), (error) => (
+      routingError(error) && /path must be a non-empty string without NUL/.test(error.message)
+    ));
+  }
+  await assert.rejects(() => loadRouting(join(process.cwd(), 'missing-routing-1736.json')), (error) => (
+    routingError(error) && /cannot read/.test(error.message) && !/Cannot convert/.test(error.message)
+  ));
+  const root = await mkdtemp(join(process.cwd(), 'rt1736-routing-'));
+  try {
+    const file = join(root, 'bad.json');
+    await writeFile(file, '{');
+    await assert.rejects(() => loadRouting(file), (error) => (
+      routingError(error) && /invalid JSON/.test(error.message) && error.message.includes(file)
+    ));
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('activeWindow rejects malformed config and unsafe timestamps', () => {
+  const validated = validateRouting(table());
+  for (const config of [null, undefined, 0, 'config', true, Symbol('config'), [], () => {}]) {
+    assert.throws(() => activeWindow(config, NOW), (error) => (
+      routingError(error) && /configuration must be an object/.test(error.message)
+    ));
+  }
+  for (const windows of [null, undefined, {}, 'windows', 1, Symbol('windows')]) {
+    assert.throws(() => activeWindow({ windows }, NOW), (error) => (
+      routingError(error) && /windows must be an array/.test(error.message)
+    ));
+  }
+  assert.throws(() => activeWindow(Object.create(null), NOW), (error) => (
+    routingError(error) && /windows must be an array/.test(error.message)
+  ));
+  for (const now of [Symbol('now'), Object.create(null), Number.NaN, 'not-a-date', new Date('invalid'), 1n]) {
+    assert.throws(() => activeWindow(validated, now), (error) => (
+      routingError(error) && /invalid timestamp/.test(error.message) && !/Cannot convert/.test(error.message)
+    ));
+  }
+});
+
+test('formatRoutingFacts and renderRolePrompt reject malformed facts and non-string prompts', () => {
+  for (const facts of [null, undefined, 1, 'facts', [], Symbol('facts'), Object.create(null)]) {
+    assert.throws(() => formatRoutingFacts(facts), routingError);
+  }
+  const facts = routingFacts(validateRouting(table()), NOW);
+  assert.throws(() => formatRoutingFacts({ ...facts, roles: null }), routingError);
+  assert.throws(() => formatRoutingFacts({ ...facts, roles: [] }), routingError);
+  const inherited = Object.create({ chief: facts.roles.chief });
+  for (const role of ROLES) if (role !== 'chief') inherited[role] = facts.roles[role];
+  assert.throws(() => formatRoutingFacts({ window: facts.window, roles: inherited }), (error) => (
+    routingError(error) && /chief/.test(error.message)
+  ));
+  const broken = { window: facts.window, roles: { ...facts.roles, developer: { harness: Symbol('h'), model: 'm', tier: 'standard' } } };
+  assert.throws(() => formatRoutingFacts(broken), (error) => (
+    routingError(error) && /developer/.test(error.message) && !/Cannot convert/.test(error.message)
+  ));
+  const nullFacts = Object.create(null);
+  nullFacts.window = facts.window;
+  nullFacts.roles = Object.assign(Object.create(null), facts.roles);
+  assert.match(formatRoutingFacts(nullFacts), /model-dev/);
+
+  for (const promptText of [null, undefined, 1, false, Symbol('prompt'), Object.create(null), { trimEnd() { return 'nope'; } }]) {
+    assert.throws(() => renderRolePrompt(promptText, facts), (error) => (
+      error instanceof TypeError && /promptText must be a string/.test(error.message)
+    ));
+  }
+  assert.match(renderRolePrompt('Hello  ', facts), /^Hello\n\n## Routing for this run\n/);
+});
+
+test('escalationAttemptBudget and createModelRouter guard env values and unsafe work types', () => {
+  assert.equal(escalationAttemptBudget(null), 2);
+  assert.equal(escalationAttemptBudget(1), 2);
+  assert.equal(escalationAttemptBudget('env'), 2);
+  assert.equal(escalationAttemptBudget(Symbol('env')), 2);
+  assert.equal(escalationAttemptBudget([]), 2);
+  assert.equal(escalationAttemptBudget(Object.create({ RT_DECIDE_MAX: '9' })), 2);
+  const nullBudget = Object.create(null);
+  nullBudget.RT_DECIDE_MAX = '4';
+  assert.equal(escalationAttemptBudget(nullBudget), 4);
+  for (const value of [true, false, null, 3, { n: 2 }, [], Symbol('max'), Object.create(null)]) {
+    assert.throws(() => escalationAttemptBudget({ RT_DECIDE_MAX: value }), (error) => (
+      error instanceof TypeError && error.message === 'RT_DECIDE_MAX must be a positive integer'
+    ));
+  }
+
+  for (const badEnv of [null, 1, 'env', true, Symbol('env'), [], new Date()]) {
+    assert.throws(() => createModelRouter(badEnv), (error) => (
+      error instanceof TypeError && error.message === 'RT_ALLOWED_MODELS must contain valid model identifiers'
+    ));
+  }
+  for (const value of [true, false, null, 1, { length: 1 }, [], Symbol('models'), Object.create(null)]) {
+    assert.throws(() => createModelRouter({ ...env, RT_ALLOWED_MODELS: value }), (error) => (
+      error instanceof TypeError && error.message === 'RT_ALLOWED_MODELS must contain valid model identifiers'
+    ));
+  }
+  const inherited = Object.create({
+    RT_ALLOWED_MODELS: env.RT_ALLOWED_MODELS,
+    RT_MODEL: env.RT_MODEL,
+    RT_REVIEWER_MODEL: env.RT_REVIEWER_MODEL,
+    RT_DECIDER_MODEL: env.RT_DECIDER_MODEL,
+    RT_CROSSCHECK_MODEL: env.RT_CROSSCHECK_MODEL,
+  });
+  assert.throws(() => createModelRouter(inherited), /RT_ALLOWED_MODELS must contain valid model identifiers/);
+  const nullEnv = Object.create(null);
+  Object.assign(nullEnv, env);
+  const route = createModelRouter(nullEnv);
+  assert.equal(route('chief'), 'vendor/standard-7');
+  assert.throws(() => route(Symbol('deployment')), (error) => (
+    error instanceof TypeError && error.message === 'Unknown work type: Symbol(deployment)'
+  ));
+  assert.throws(() => route(Object.create(null)), (error) => (
+    error instanceof TypeError && error.message === 'Unknown work type: [object Object]' && !/Cannot convert/.test(error.message)
+  ));
+  assert.throws(() => route({ toString() { return 'chief'; } }), (error) => (
+    error instanceof TypeError && /Unknown work type:/.test(error.message)
+  ));
 });
