@@ -14,18 +14,77 @@ import {
 } from './types.ts';
 
 const TRANSCRIPT_LIMIT = 12;
+const HOME_ERROR = 'home must be a non-empty string without NUL';
+const SUPERVISOR_ERROR = 'supervisor must be a string without NUL';
+const ATOMIC_PATH_ERROR = 'atomicWriteFile path must be a non-empty string without NUL';
+const ATOMIC_CONTENT_ERROR = 'atomicWriteFile content must be a string';
+const ATOMIC_OPS_ERROR = 'atomicWriteFile ops must be an object with callable writeFile, rename, and rm';
 
 type MemoryFeedbackEntry = {
   reason: string;
   rejected: string;
 };
 
-function transcriptPath(home: string, supervisor?: string): string {
-  return join(supervisorSessionDir(home, supervisor), 'transcript.jsonl');
+type CompactionSets = {
+  activeIssues: unknown;
+  activePrs: unknown;
+  openBlockerIssues: unknown;
+  openIssues: unknown;
+  closedIssues: unknown;
+  closedIssueTitles: unknown;
+  allProjectsListed: boolean;
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function sessionDir(home: unknown, supervisor?: unknown): string {
+  if (typeof home !== 'string' || home.includes('\0') || home.trim() === '') {
+    throw new TypeError(HOME_ERROR);
+  }
+  if (supervisor !== undefined && (typeof supervisor !== 'string' || supervisor.includes('\0'))) {
+    throw new TypeError(SUPERVISOR_ERROR);
+  }
+  return supervisorSessionDir(home.trim(), supervisor as string | undefined);
+}
+
+function trySessionDir(home: unknown, supervisor?: unknown): string | null {
+  try {
+    return sessionDir(home, supervisor);
+  } catch (err) {
+    if (err instanceof TypeError) return null;
+    throw err;
+  }
 }
 
 function resolveTimestamp(now?: (() => number) | number): number {
-  const raw = typeof now === 'function' ? now() : typeof now === 'number' ? now : Date.now();
+  let raw: unknown = Date.now();
+  try {
+    if (typeof now === 'function') raw = now();
+    else if (typeof now === 'number') raw = now;
+  } catch {
+    return Date.now();
+  }
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return Date.now();
   return Number.isNaN(new Date(raw).getTime()) ? Date.now() : raw;
 }
@@ -42,23 +101,59 @@ type AtomicWriteOps = {
   rm: typeof rm;
 };
 
+function readCallable(ops: object, key: string): ((...args: never[]) => unknown) | null {
+  try {
+    const value = (ops as Record<string, unknown>)[key];
+    return typeof value === 'function' ? value as (...args: never[]) => unknown : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAtomicOps(ops: unknown): AtomicWriteOps {
+  const source = ops === undefined ? { writeFile, rename, rm } : ops;
+  if (source === null || typeof source !== 'object') throw new TypeError(ATOMIC_OPS_ERROR);
+  const write = readCallable(source, 'writeFile');
+  const move = readCallable(source, 'rename');
+  const remove = readCallable(source, 'rm');
+  if (!write || !move || !remove) throw new TypeError(ATOMIC_OPS_ERROR);
+  return {
+    writeFile: write as AtomicWriteOps['writeFile'],
+    rename: move as AtomicWriteOps['rename'],
+    rm: remove as AtomicWriteOps['rm'],
+  };
+}
+
+async function cleanupTemp(remove: AtomicWriteOps['rm'], tmpPath: string): Promise<void> {
+  try {
+    await remove(tmpPath, { force: true });
+  } catch {
+    // Sync throws and rejected cleanups must not mask or replace the original write error.
+  }
+}
+
 export async function atomicWriteFile(
   path: string,
   content: string,
-  ops: AtomicWriteOps = { writeFile, rename, rm },
+  ops?: AtomicWriteOps,
 ): Promise<void> {
+  if (typeof path !== 'string' || path.trim() === '' || path.includes('\0')) {
+    throw new TypeError(ATOMIC_PATH_ERROR);
+  }
+  if (typeof content !== 'string') throw new TypeError(ATOMIC_CONTENT_ERROR);
+  const resolved = resolveAtomicOps(ops);
   const tmpPath = `${path}.tmp-${process.pid}-${randomUUID()}`;
   try {
-    await ops.writeFile(tmpPath, content, 'utf8');
-    await ops.rename(tmpPath, path);
+    await resolved.writeFile(tmpPath, content, 'utf8');
+    await resolved.rename(tmpPath, path);
   } catch (err) {
-    await ops.rm(tmpPath, { force: true }).catch(() => undefined);
+    await cleanupTemp(resolved.rm, tmpPath);
     throw err;
   }
 }
 
 export function supervisorMemoryPath(home: string, supervisor?: string): string {
-  return join(supervisorSessionDir(home, supervisor), 'memory.md');
+  return join(sessionDir(home, supervisor), 'memory.md');
 }
 
 export function supervisorMemoryBackupPath(home: string, supervisor?: string): string {
@@ -70,8 +165,10 @@ export function supervisorMemoryFeedbackPath(home: string, supervisor?: string):
 }
 
 export async function readSupervisorMemory(home: string, supervisor?: string): Promise<string> {
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return '';
   try {
-    return (await readFile(supervisorMemoryPath(home, supervisor), 'utf8')).trim();
+    return (await readFile(join(dir, 'memory.md'), 'utf8')).trim();
   } catch {
     return '';
   }
@@ -86,7 +183,9 @@ export async function appendSupervisorMemory(
   if (typeof note !== 'string') return { ok: true };
   const cleaned = cleanMemoryNote(note);
   if (!cleaned) return { ok: true };
-  const path = supervisorMemoryPath(home, supervisor);
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return { ok: true };
+  const path = join(dir, 'memory.md');
   await mkdir(dirname(path), { recursive: true });
   let existing = '';
   try {
@@ -124,7 +223,9 @@ export async function replaceSupervisorMemory(
   now?: (() => number) | number,
   supervisor?: string,
 ): Promise<MemoryWriteResult> {
-  const path = supervisorMemoryPath(home, supervisor);
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return { ok: true };
+  const path = join(dir, 'memory.md');
   await mkdir(dirname(path), { recursive: true });
   let existing = '';
   let existed = false;
@@ -172,28 +273,42 @@ export async function replaceSupervisorMemory(
     };
   }
   if (existed) {
-    await atomicWriteFile(supervisorMemoryBackupPath(home, supervisor), existing);
+    await atomicWriteFile(join(dir, 'memory.md.bak'), existing);
   }
   await atomicWriteFile(path, nextContent);
   return { ok: true };
 }
 
-export async function readSupervisorMemoryFeedback(home: string, supervisor?: string): Promise<string> {
+function feedbackEntry(item: unknown): MemoryFeedbackEntry | null {
+  if (!isPlainObject(item)) return null;
   try {
-    const raw = await readFile(supervisorMemoryFeedbackPath(home, supervisor), 'utf8');
+    if (!Object.hasOwn(item, 'reason')) return null;
+    const reasonRaw = item.reason;
+    if (typeof reasonRaw !== 'string') return null;
+    const reason = redactSecrets(reasonRaw).trim();
+    if (!reason) return null;
+    let rejected = '';
+    if (Object.hasOwn(item, 'rejected') && typeof item.rejected === 'string') {
+      rejected = redactSecrets(item.rejected).trim();
+    }
+    return { reason, rejected };
+  } catch {
+    return null;
+  }
+}
+
+export async function readSupervisorMemoryFeedback(home: string, supervisor?: string): Promise<string> {
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return '';
+  try {
+    const raw = await readFile(join(dir, 'memory-feedback.json'), 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return '';
     const lines: string[] = [];
     for (const item of parsed) {
-      if (!item || typeof item !== 'object') continue;
-      const reason = typeof (item as MemoryFeedbackEntry).reason === 'string'
-        ? redactSecrets((item as MemoryFeedbackEntry).reason).trim()
-        : '';
-      const rejected = typeof (item as MemoryFeedbackEntry).rejected === 'string'
-        ? redactSecrets((item as MemoryFeedbackEntry).rejected).trim()
-        : '';
-      if (!reason) continue;
-      lines.push(rejected ? `${reason}\nRejected: ${rejected}` : reason);
+      const entry = feedbackEntry(item);
+      if (!entry) continue;
+      lines.push(entry.rejected ? `${entry.reason}\nRejected: ${entry.rejected}` : entry.reason);
     }
     return lines.join('\n\n');
   } catch {
@@ -210,16 +325,18 @@ export async function appendSupervisorMemoryFeedback(
   const cleanedReason = typeof reason === 'string' ? redactSecrets(reason).trim() : '';
   if (!cleanedReason) return;
   const cleanedRejected = typeof rejected === 'string' ? redactSecrets(rejected).trim() : '';
-  const path = supervisorMemoryFeedbackPath(home, supervisor);
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return;
+  const path = join(dir, 'memory-feedback.json');
   await mkdir(dirname(path), { recursive: true });
   let entries: MemoryFeedbackEntry[] = [];
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8')) as unknown;
     if (Array.isArray(parsed)) {
-      entries = parsed.filter(
-        (item): item is MemoryFeedbackEntry =>
-          Boolean(item) && typeof item === 'object' && !Array.isArray(item),
-      );
+      entries = parsed.flatMap((item) => {
+        const entry = feedbackEntry(item);
+        return entry ? [entry] : [];
+      });
     }
   } catch {
     entries = [];
@@ -232,7 +349,13 @@ export async function appendSupervisorMemoryFeedback(
 }
 
 export async function clearSupervisorMemoryFeedback(home: string, supervisor?: string): Promise<void> {
-  await rm(supervisorMemoryFeedbackPath(home, supervisor), { force: true }).catch(() => undefined);
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return;
+  try {
+    await rm(join(dir, 'memory-feedback.json'), { force: true });
+  } catch {
+    // Missing files and non-Error rm failures are a successful clear.
+  }
 }
 
 const COMPACTED_CLOSED_RE = /^#(\d+)\s+\[closed\](?:\s+(.*))?$/i;
@@ -240,28 +363,79 @@ const NON_ISSUE_PREFIX_RE = /\b(?:discussion|step|item|lane|phase|rule|section|c
 const ISSUE_REF_RE = /(?:^|[\s(\[,;:])(?:(issue|pr|pull(?:\s+request)?)\s+)?#(\d+)\b/gi;
 const CLOSED_SUMMARY_MAX_CHARS = 120;
 
-function lookupClosedTitle(num: number, context: MemoryCompactionContext): string | undefined {
-  const titles = context.closedIssueTitles;
-  if (!titles) return undefined;
-  const raw = titles instanceof Map
-    ? titles.get(num)
-    : Object.hasOwn(titles, num)
-      ? (titles as Record<number, string>)[num]
-      : undefined;
+function cleanTitle(raw: unknown): string | undefined {
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
-function isClosedRef(num: number, context: MemoryCompactionContext): boolean {
+function compactionSets(context: unknown): CompactionSets {
+  const empty: CompactionSets = {
+    activeIssues: undefined,
+    activePrs: undefined,
+    openBlockerIssues: undefined,
+    openIssues: undefined,
+    closedIssues: undefined,
+    closedIssueTitles: undefined,
+    allProjectsListed: false,
+  };
+  if (context === null || typeof context !== 'object') return empty;
+  return {
+    activeIssues: readOwn(context, 'activeIssues'),
+    activePrs: readOwn(context, 'activePrs'),
+    openBlockerIssues: readOwn(context, 'openBlockerIssues'),
+    openIssues: readOwn(context, 'openIssues'),
+    closedIssues: readOwn(context, 'closedIssues'),
+    closedIssueTitles: readOwn(context, 'closedIssueTitles'),
+    allProjectsListed: readOwn(context, 'allProjectsListed') === true,
+  };
+}
+
+function setHas(set: unknown, num: number): boolean {
+  if (set == null || (typeof set !== 'object' && typeof set !== 'function')) return false;
+  try {
+    const has = (set as { has?: unknown }).has;
+    if (typeof has !== 'function') return false;
+    return has.call(set, num) === true;
+  } catch {
+    return false;
+  }
+}
+
+function isSetLike(set: unknown): boolean {
+  if (set == null || (typeof set !== 'object' && typeof set !== 'function')) return false;
+  try {
+    return typeof (set as { has?: unknown }).has === 'function';
+  } catch {
+    return false;
+  }
+}
+
+function lookupClosedTitle(num: number, context: CompactionSets): string | undefined {
+  const titles = context.closedIssueTitles;
+  if (titles == null || typeof titles !== 'object') return undefined;
+  try {
+    if (titles instanceof Map) return cleanTitle(titles.get(num));
+  } catch {
+    return undefined;
+  }
+  try {
+    if (!Object.hasOwn(titles, num)) return undefined;
+    return cleanTitle((titles as Record<number, unknown>)[num]);
+  } catch {
+    return undefined;
+  }
+}
+
+function isClosedRef(num: number, context: CompactionSets): boolean {
   if (
-    context.activeIssues?.has(num)
-    || context.activePrs?.has(num)
-    || context.openBlockerIssues?.has(num)
-    || context.openIssues?.has(num)
+    setHas(context.activeIssues, num)
+    || setHas(context.activePrs, num)
+    || setHas(context.openBlockerIssues, num)
+    || setHas(context.openIssues, num)
   ) {
     return false;
   }
-  if (context.closedIssues?.has(num)) return true;
-  if (context.allProjectsListed === true && context.openIssues !== undefined) return true;
+  if (setHas(context.closedIssues, num)) return true;
+  if (context.allProjectsListed && isSetLike(context.openIssues)) return true;
   return false;
 }
 
@@ -285,7 +459,7 @@ function extractIssueRefs(body: string): Array<{ num: number; isPr: boolean }> {
   return refs;
 }
 
-function deriveClosedSummary(num: number, body: string, context: MemoryCompactionContext): string {
+function deriveClosedSummary(num: number, body: string, context: CompactionSets): string {
   const title = lookupClosedTitle(num, context);
   if (title) {
     return oneLine(redactSecrets(title), CLOSED_SUMMARY_MAX_CHARS) || 'closed';
@@ -305,6 +479,7 @@ export function compactSupervisorMemoryContent(
   if (typeof content !== 'string' || !content.trim()) {
     return { changed: false, compactedCount: 0, content: '' };
   }
+  const sets = compactionSets(context);
   const defaultDate = formatLocalDate(resolveTimestamp(now));
 
   type OutputEntry =
@@ -354,12 +529,12 @@ export function compactSupervisorMemoryContent(
     }
 
     const refs = extractIssueRefs(body);
-    if (refs.length > 0 && refs.every((ref) => isClosedRef(ref.num, context))) {
+    if (refs.length > 0 && refs.every((ref) => isClosedRef(ref.num, sets))) {
       const primary =
-        refs.find((ref) => lookupClosedTitle(ref.num, context) !== undefined)
+        refs.find((ref) => lookupClosedTitle(ref.num, sets) !== undefined)
         ?? refs.find((ref) => !ref.isPr)
         ?? refs[0]!;
-      const summary = deriveClosedSummary(primary.num, body, context);
+      const summary = deriveClosedSummary(primary.num, body, sets);
       const existingIdx = closedIndexByNum.get(primary.num);
       compactedCount += 1;
       if (existingIdx !== undefined) {
@@ -409,7 +584,9 @@ export async function compactSupervisorMemory(
   now?: (() => number) | number,
   supervisor?: string,
 ): Promise<MemoryCompactionResult> {
-  const path = supervisorMemoryPath(home, supervisor);
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return { changed: false, compactedCount: 0, content: '' };
+  const path = join(dir, 'memory.md');
   let existing = '';
   try {
     existing = await readFile(path, 'utf8');
@@ -423,27 +600,51 @@ export async function compactSupervisorMemory(
   if (!result.changed) {
     return result;
   }
-  await atomicWriteFile(supervisorMemoryBackupPath(home, supervisor), existing);
+  await atomicWriteFile(join(dir, 'memory.md.bak'), existing);
   await atomicWriteFile(path, result.content);
   return result;
 }
 
-export async function readTranscript(home: string, supervisor?: string): Promise<TranscriptLine[]> {
+function normalizeTranscriptLine(entry: unknown): TranscriptLine | null {
+  if (!isRecord(entry)) return null;
   try {
-    const text = await readFile(transcriptPath(home, supervisor), 'utf8');
+    const role = readOwn(entry, 'role');
+    const text = readOwn(entry, 'text');
+    if ((role !== 'owner' && role !== 'supervisor') || typeof text !== 'string') return null;
+    const atRaw = readOwn(entry, 'at');
+    const at = typeof atRaw === 'string' ? atRaw.trim() : '';
+    return {
+      ...(at ? { at } : {}),
+      role,
+      text,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeTranscriptLines(lines: unknown): TranscriptLine[] {
+  if (!Array.isArray(lines)) return [];
+  const out: TranscriptLine[] = [];
+  for (const entry of lines) {
+    const line = normalizeTranscriptLine(entry);
+    if (line) out.push(line);
+  }
+  return out;
+}
+
+export async function readTranscript(home: string, supervisor?: string): Promise<TranscriptLine[]> {
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return [];
+  try {
+    const text = await readFile(join(dir, 'transcript.jsonl'), 'utf8');
+    if (typeof text !== 'string') return [];
     const lines: TranscriptLine[] = [];
     for (const line of text.split('\n')) {
       if (!line.trim()) continue;
       try {
-        const parsed = JSON.parse(line) as TranscriptLine;
-        if ((parsed.role === 'owner' || parsed.role === 'supervisor') && typeof parsed.text === 'string') {
-          const at = typeof parsed.at === 'string' ? parsed.at.trim() : '';
-          lines.push({
-            ...(at ? { at } : {}),
-            role: parsed.role,
-            text: parsed.text,
-          });
-        }
+        const parsed = normalizeTranscriptLine(JSON.parse(line) as unknown);
+        if (parsed) lines.push(parsed);
       } catch {
         // torn or foreign line: skip, the journal is append-only
       }
@@ -460,27 +661,36 @@ export async function appendTranscript(
   text: string,
   supervisor?: string,
 ): Promise<void> {
-  const path = transcriptPath(home, supervisor);
+  if (role !== 'owner' && role !== 'supervisor') return;
+  if (typeof text !== 'string') return;
+  const dir = trySessionDir(home, supervisor);
+  if (!dir) return;
+  const path = join(dir, 'transcript.jsonl');
   await mkdir(dirname(path), { recursive: true });
   await appendFile(path, `${JSON.stringify({ at: new Date().toISOString(), role, text: oneLine(text, 2000) })}\n`);
 }
 
 export function formatTranscript(lines: TranscriptLine[]): string[] {
-  return lines.slice(-TRANSCRIPT_LIMIT).map((line) => `${line.role}: ${oneLine(line.text, 500)}`);
+  return normalizeTranscriptLines(lines)
+    .slice(-TRANSCRIPT_LIMIT)
+    .map((line) => `${line.role}: ${oneLine(line.text, 500)}`);
 }
 
-function formatLocalTimestamp(at?: string): string {
-  if (!at) return '-';
-  const d = new Date(at);
-  if (Number.isNaN(d.getTime())) return oneLine(at) || '-';
+function formatLocalTimestamp(at: unknown): string {
+  if (typeof at !== 'string') return '-';
+  const trimmed = at.trim();
+  if (!trimmed) return '-';
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return oneLine(trimmed) || '-';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 export function formatChatHistory(lines: TranscriptLine[]): string {
-  if (!lines.length) return '';
+  const normalized = normalizeTranscriptLines(lines);
+  if (!normalized.length) return '';
   let lastValidMs = 0;
-  const indexed = lines.map((line, index) => {
+  const indexed = normalized.map((line, index) => {
     const parsed = line.at ? Date.parse(line.at) : Number.NaN;
     const sortMs = Number.isFinite(parsed) ? parsed : lastValidMs;
     if (Number.isFinite(parsed)) lastValidMs = parsed;
