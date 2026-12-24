@@ -852,3 +852,199 @@ test('createWebhookAdapter does not duplicate content-type header when opts.head
   assert.equal(defaultHeaders['content-type'], 'application/json');
   assert.equal(defaultHeaders['X-Trace'], '2');
 });
+
+test('openOutbox rejects non-string, blank, NUL paths and non-plain-object options', async () => {
+  for (const badPath of [0, 1, false, true, {}, [], new Date(), new Map(), Symbol('p')]) {
+    assert.throws(() => openOutbox(badPath), TypeError);
+    assert.throws(() => openOutbox(badPath, {}), TypeError);
+  }
+  for (const badPath of ['', ' ', '\t', '\n', '  \n\t ', '\0', 'a\0b', ' \0 ']) {
+    assert.throws(() => openOutbox(badPath), TypeError, `expected TypeError for path ${JSON.stringify(badPath)}`);
+  }
+
+  class Opts {}
+  for (const badOpts of [null, 1, 'opts', [], new Date(), new Map(), new Set(), /re/, new Opts()]) {
+    assert.throws(() => openOutbox(null, badOpts), TypeError);
+  }
+
+  const nullProto = openOutbox(null, Object.create(null));
+  assert.equal(nullProto.path, null);
+  const entry = nullProto.enqueue({
+    id: 'null-proto',
+    channel: 'slack',
+    kind: 'notify',
+    payload: Object.assign(Object.create(null), { ok: true }),
+  });
+  assert.equal(entry.payload.ok, true);
+
+  await withTmpDir(async (dir) => {
+    const file = join(dir, 'outbox.jsonl');
+    const outbox = openOutbox(file, { home: dir });
+    assert.equal(outbox.path, file);
+    assert.equal(openOutbox(undefined, { home: dir }).path, outboxPath(dir));
+  });
+});
+
+test('enqueue rejects Date, RegExp, Map, and Set input or payload, and non-string createdAt', () => {
+  const outbox = openOutbox(null);
+  const exotic = [new Date(), /re/, new Map(), new Set()];
+  for (const value of exotic) {
+    assert.throws(() => outbox.enqueue(value), TypeError);
+    assert.throws(
+      () => outbox.enqueue({ id: 'x', channel: 'slack', kind: 'notify', payload: value }),
+      TypeError,
+    );
+    assert.throws(
+      () => outbox.enqueue({ id: 'x', channel: 'slack', kind: 'notify', payload: {}, createdAt: value }),
+      TypeError,
+    );
+  }
+  assert.throws(
+    () => outbox.enqueue({ id: 'x', channel: 'slack', kind: 'notify', payload: {}, createdAt: '' }),
+    TypeError,
+  );
+  assert.equal(outbox.list().length, 0);
+});
+
+test('non-function now callbacks and non-finite timestamps fall back without RangeError', async () => {
+  const before = Date.now();
+  for (const badNow of [NaN, Infinity, -Infinity, 1, 'now', null, {}, () => NaN, () => Infinity, () => -Infinity]) {
+    const outbox = openOutbox(null, { now: badNow });
+    const entry = outbox.enqueue({ id: 'n-1', channel: 'slack', kind: 'notify', payload: {} });
+    const createdMs = Date.parse(entry.createdAt);
+    assert.ok(Number.isFinite(createdMs), `createdAt not finite for now=${String(badNow)}`);
+    assert.ok(createdMs >= before);
+
+    const res = await outbox.flush(
+      { slack: { send: async () => ({ ok: false, error: 'fail' }) } },
+      { now: badNow, baseBackoffMs: 25 },
+    );
+    assert.deepEqual(res.retried, ['n-1']);
+    const updated = outbox.get('n-1');
+    assert.ok(Number.isFinite(Date.parse(updated.lastAttemptAt)));
+    assert.ok(Number.isFinite(Date.parse(updated.nextAttemptAt)));
+  }
+});
+
+test('list and flush tolerate nullish or non-object filter and flush options', async () => {
+  const outbox = openOutbox(null);
+  outbox.enqueue({ id: 'keep', channel: 'slack', kind: 'notify', payload: { n: 1 } });
+
+  for (const filter of [null, undefined, 0, 1, 'pending', false, true]) {
+    assert.equal(outbox.list(filter).length, 1);
+    assert.equal(outbox.list(filter)[0].id, 'keep');
+  }
+  assert.deepEqual(outbox.list({ status: 'delivered' }), []);
+  assert.equal(outbox.list({ status: 'pending' })[0].id, 'keep');
+
+  const adapter = { send: async () => ({ ok: true, externalId: 'ok' }) };
+  for (const flushOpts of [null, undefined, 0, 1, 'opts', false]) {
+    const fresh = openOutbox(null);
+    fresh.enqueue({ id: 'keep', channel: 'slack', kind: 'notify', payload: {} });
+    const res = await fresh.flush({ slack: adapter }, flushOpts);
+    assert.deepEqual(res.delivered, ['keep']);
+  }
+});
+
+test('flush skips non-object adapter maps and adapters without a send function', async () => {
+  const outbox = openOutbox(null);
+  outbox.enqueue({ id: 'a-1', channel: 'slack', kind: 'notify', payload: {} });
+  outbox.enqueue({ id: 'a-2', channel: 'other', kind: 'notify', payload: {} });
+
+  for (const adapters of [null, undefined, 0, 1, 'slack', false, true]) {
+    const res = await outbox.flush(adapters);
+    assert.deepEqual(res.skipped, ['a-1', 'a-2']);
+    assert.equal(outbox.get('a-1')?.attempts, 0);
+  }
+
+  const malformed = await outbox.flush({
+    slack: { send: 'nope' },
+    other: null,
+    extra: { send: 1 },
+    fn: () => ({ ok: true }),
+  });
+  assert.deepEqual(malformed.skipped, ['a-1', 'a-2']);
+  assert.equal(outbox.get('a-1')?.status, 'pending');
+
+  const nullProto = Object.create(null);
+  nullProto.slack = { send: async () => ({ ok: true, externalId: 'np' }) };
+  const delivered = await outbox.flush(nullProto);
+  assert.deepEqual(delivered.delivered, ['a-1']);
+  assert.deepEqual(delivered.skipped, ['a-2']);
+
+  const exotic = openOutbox(null, { maxAttempts: 2, baseBackoffMs: 1 });
+  exotic.enqueue({ id: 'ex-1', channel: 'slack', kind: 'notify', payload: {} });
+  const badResponses = [new Date(), /re/, new Map(), new Set()];
+  let i = 0;
+  const first = await exotic.flush({
+    slack: {
+      async send() {
+        return badResponses[i++];
+      },
+    },
+  });
+  assert.deepEqual(first.retried, ['ex-1']);
+  assert.equal(exotic.get('ex-1')?.lastError, 'invalid adapter response');
+});
+
+test('createWebhookAdapter rejects non-plain options and unsafe URLs, and sanitizes method and headers', async () => {
+  for (const badUrl of [null, undefined, 1, {}, [], ' ', '\t', '\n', '\0', 'https://example.test/\0hook', ' \0 ']) {
+    assert.throws(() => createWebhookAdapter(badUrl), TypeError);
+  }
+  class Opts {}
+  for (const badOpts of [null, 1, 'opts', [], new Date(), new Map(), new Set(), /re/, new Opts()]) {
+    assert.throws(() => createWebhookAdapter('https://example.test/hook', badOpts), TypeError);
+  }
+
+  const entry = {
+    id: 'wh-safe',
+    channel: 'slack',
+    kind: 'notify',
+    payload: { ok: true },
+    status: 'pending',
+    attempts: 0,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+  const cases = [
+    { method: null, headers: null },
+    { method: 1, headers: [] },
+    { method: '', headers: 'nope' },
+    { method: '   ', headers: new Date() },
+    { method: '\0POST', headers: new Map([['X-A', '1']]) },
+    { method: ' PUT ', headers: { 'X-N': 1, 'X-Ok': 'yes', 'content-type': 2 } },
+  ];
+  for (const opts of cases) {
+    let seen;
+    const adapter = createWebhookAdapter('https://example.test/hook', {
+      ...opts,
+      fetch: async (_url, init) => {
+        seen = init;
+        return { ok: true, status: 200 };
+      },
+    });
+    const res = await adapter.send(entry);
+    assert.deepEqual(res, { ok: true });
+    assert.equal(typeof seen.method, 'string');
+    assert.ok(seen.method.trim().length > 0);
+    assert.equal(seen.method.includes('\0'), false);
+    assert.equal(typeof seen.headers['content-type'], 'string');
+    for (const value of Object.values(seen.headers)) {
+      assert.equal(typeof value, 'string');
+    }
+  }
+
+  let putInit;
+  const putAdapter = createWebhookAdapter('https://example.test/hook', {
+    method: ' PUT ',
+    headers: { 'X-N': 1, 'X-Ok': 'yes' },
+    fetch: async (_url, init) => {
+      putInit = init;
+      return { ok: true, status: 200 };
+    },
+  });
+  await putAdapter.send(entry);
+  assert.equal(putInit.method, 'PUT');
+  assert.equal(putInit.headers['content-type'], 'application/json');
+  assert.equal(putInit.headers['X-Ok'], 'yes');
+  assert.equal(putInit.headers['X-N'], undefined);
+});
