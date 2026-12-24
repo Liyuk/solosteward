@@ -70,6 +70,12 @@ export function examScorerScriptPath(packageRoot: string): string {
   return join(packageRoot, 'scripts/v2-exam-scorer.mjs');
 }
 
+/** Skip replacement when home would match every character or every slash. */
+function replaceHome(text: string, home: string): string {
+  if (home === '' || home === '/') return text;
+  return text.replaceAll(home, '~');
+}
+
 export function resolvePackageRoot(entryPath: string): string {
   const installRoot = dirname(dirname(entryPath));
   try {
@@ -165,7 +171,7 @@ export async function handleInit(ctx: CliContext): Promise<number> {
     if (checks.length) settings.merge.requiredChecks = checks;
     await writeFile(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
   }
-  stdout.write(`wrote ${settingsPath.replaceAll(home, '~')}\n`);
+  stdout.write(`wrote ${replaceHome(settingsPath, home)}\n`);
   return 0;
 }
 
@@ -282,7 +288,10 @@ export async function handleStatus(ctx: CliContext): Promise<number> {
     if (!supFlag.ok) return supFlag.code;
     const { formatRegistryStatus } = await import('../supervisor.ts');
     stdout.write(
-      (await formatRegistryStatus(home, supFlag.supervisor ? { supervisor: supFlag.supervisor } : {})).replaceAll(home, '~'),
+      replaceHome(
+        await formatRegistryStatus(home, supFlag.supervisor ? { supervisor: supFlag.supervisor } : {}),
+        home,
+      ),
     );
     return 0;
   }
