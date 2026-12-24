@@ -244,6 +244,10 @@ export async function runImplementerPullRequest(ctx: RunContext, issueNumber: nu
     });
   });
 
+  // Fixer and reviewer both pass these caps into adapter.run. An already-applied
+  // implementer must still fail closed instead of throwing on a non-positive cap.
+  if (!isPositiveFinite(limits.cycleDeadlineMs) || !isPositiveFinite(limits.maxTurns)) return;
+
   const fixerOutcome = await runFixerForRedHead(runCtx, issueNumber, worktreePath);
   if (fixerOutcome === 'blocked' || fixerOutcome === 'failed') return;
 
