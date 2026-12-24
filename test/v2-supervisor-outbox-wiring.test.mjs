@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { main } from '../runtime/cli.ts';
 import { openOutbox, outboxPath } from '../runtime/outbox.ts';
@@ -783,6 +785,329 @@ test('onNote messages for invalid webhook labels and delivery failures are sanit
     }
     assert.ok(notes.some((n) => n.includes('channel bad chan name')));
     assert.ok(notes.some((n) => n.includes('id-1 line2 -> ch-1 line2') && n.includes('line1 line2 line3')));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function assertHomeTypeError(err) {
+  assert.equal(err instanceof TypeError, true);
+  assert.match(err.message, /home must be a non-empty string without NUL/);
+  return true;
+}
+
+function assertOptionsTypeError(err) {
+  assert.equal(err instanceof TypeError, true);
+  assert.match(err.message, /options must be a plain object/);
+  return true;
+}
+
+test('loadWebhookAdapters and createDefaultOutboxSink reject bad home and trim padded home', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-home-guard-'));
+  const padded = `  ${home}  `;
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({ channels: { slack: 'https://hooks.example.com/slack' } }),
+    );
+
+    for (const bad of [undefined, null, 1, false, '', '   ', '\t\n', '\0', ' \0 ', `ok\0`, [], {}, new Date()]) {
+      await assert.rejects(() => loadWebhookAdapters(bad, {}, {}), assertHomeTypeError);
+      assert.throws(() => createDefaultOutboxSink(bad, {}), assertHomeTypeError);
+    }
+
+    const adapters = await loadWebhookAdapters(padded, {}, {});
+    assert.ok(adapters.slack);
+    assert.equal(existsSync(supervisorConfigPath(padded)), false);
+
+    const sink = createDefaultOutboxSink(padded, {
+      now: () => 1_700_000_000_000,
+      fetch: async () => ({ ok: true, status: 200 }),
+    });
+    sink.enqueue({ id: 'n-padded', channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+    assert.equal(openOutbox(outboxPath(home)).get('n-padded')?.status, 'pending');
+    assert.equal(existsSync(outboxPath(padded)), false);
+    const res = await sink.flush();
+    assert.deepEqual(res.delivered, ['n-padded']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadWebhookAdapters and createDefaultOutboxSink reject null and non-plain options', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-options-guard-'));
+  try {
+    const badOptions = [null, 1, 'opts', true, [], new Date(), /re/, new Map(), new Set(), () => {}];
+    for (const options of badOptions) {
+      await assert.rejects(() => loadWebhookAdapters(home, {}, options), assertOptionsTypeError);
+      assert.throws(() => createDefaultOutboxSink(home, options), assertOptionsTypeError);
+      assert.equal(existsSync(outboxPath(home)), false);
+    }
+
+    const nullProto = Object.create(null);
+    nullProto.timeoutMs = 50;
+    const adapters = await loadWebhookAdapters(home, {}, nullProto);
+    assert.deepEqual(adapters, Object.create(null));
+    const sink = createDefaultOutboxSink(home, Object.assign(Object.create(null), {
+      now: () => 1_700_000_000_000,
+    }));
+    sink.enqueue({ id: 'n-null-proto', channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+    assert.equal(openOutbox(outboxPath(home)).get('n-null-proto')?.id, 'n-null-proto');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadWebhookAdapters treats bad env as empty, ignores inherited urls, and defaults undefined to process.env', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-env-guard-'));
+  const soloKey = 'SOLOSTEWARD_WEBHOOK_URL';
+  const roundKey = 'ROUNDTABLE_WEBHOOK_URL';
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    const calls = [];
+    const fetch = async (url) => {
+      calls.push(url);
+      return { ok: true, status: 200 };
+    };
+    const entry = {
+      id: 'e1',
+      channel: 'default',
+      kind: 'ask',
+      payload: {},
+      status: 'pending',
+      attempts: 0,
+      createdAt: new Date(0).toISOString(),
+    };
+
+    for (const env of [null, 1, 'env', true, [], new Date(), /re/, new Map(), new Set()]) {
+      const adapters = await loadWebhookAdapters(home, env, { fetch });
+      assert.equal(adapters.default, undefined);
+    }
+    const inherited = Object.create({ [soloKey]: 'https://hooks.example.com/inherited' });
+    inherited[roundKey] = 'https://hooks.example.com/should-not-read-non-plain';
+    const inheritedAdapters = await loadWebhookAdapters(home, inherited, { fetch });
+    assert.equal(inheritedAdapters.default, undefined);
+
+    const nullProto = Object.create(null);
+    nullProto[soloKey] = '  https://hooks.example.com/null-proto  ';
+    nullProto[roundKey] = 'https://hooks.example.com/ignored-roundtable';
+    const nullProtoAdapters = await loadWebhookAdapters(home, nullProto, { fetch });
+    await nullProtoAdapters.default.send(entry);
+    assert.equal(calls.at(-1), 'https://hooks.example.com/null-proto');
+
+    const ownRound = { [soloKey]: 12, [roundKey]: '  https://hooks.example.com/round  ' };
+    const roundAdapters = await loadWebhookAdapters(home, ownRound, { fetch });
+    await roundAdapters.default.send({ ...entry, id: 'e2' });
+    assert.equal(calls.at(-1), 'https://hooks.example.com/round');
+
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, '../runtime/supervisor-outbox.ts')).href;
+    const code = `
+import { loadWebhookAdapters } from ${JSON.stringify(moduleUrl)};
+process.env.SOLOSTEWARD_WEBHOOK_URL = 'https://hooks.example.com/from-process';
+delete process.env.ROUNDTABLE_WEBHOOK_URL;
+const calls = [];
+const fetch = async (url) => {
+  calls.push(url);
+  return { ok: true, status: 200 };
+};
+const entry = {
+  id: 'e3',
+  channel: 'default',
+  kind: 'ask',
+  payload: {},
+  status: 'pending',
+  attempts: 0,
+  createdAt: new Date(0).toISOString(),
+};
+const fromDefault = await loadWebhookAdapters(${JSON.stringify(home)}, undefined, { fetch });
+await fromDefault.default.send(entry);
+const fromOmitted = await loadWebhookAdapters(${JSON.stringify(home)});
+if (calls.at(-1) !== 'https://hooks.example.com/from-process' || !fromOmitted.default) {
+  console.error('process.env default was not read', calls);
+  process.exit(1);
+}
+const polluted = {};
+Object.defineProperty(Object.prototype, 'SOLOSTEWARD_WEBHOOK_URL', {
+  value: 'https://hooks.example.com/inherited',
+  configurable: true,
+});
+try {
+  delete process.env.SOLOSTEWARD_WEBHOOK_URL;
+  const inheritedOnly = await loadWebhookAdapters(${JSON.stringify(home)}, polluted, { fetch });
+  if (inheritedOnly.default) {
+    console.error('inherited webhook URL was injected');
+    process.exit(1);
+  }
+} finally {
+  delete Object.prototype.SOLOSTEWARD_WEBHOOK_URL;
+}
+console.log('ok');
+`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadWebhookAdapters drops NUL header keys and values and ignores non-plain header objects', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-nul-headers-'));
+  const sent = [];
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          clean: {
+            url: 'https://hooks.example.com/clean',
+            headers: {
+              'x-good': 'kept',
+              'x-nul-key\u0000': 'nope',
+              'x-nul-val': 'bad\u0000value',
+              ' \u0000 ': 'padded-nul-key',
+              'x-ok-trim': ' still-kept ',
+            },
+          },
+          arrayHeaders: {
+            url: 'https://hooks.example.com/array',
+            headers: ['not', 'a', 'map'],
+          },
+        },
+      }),
+    );
+
+    const adapters = await loadWebhookAdapters(home, {}, {
+      fetch: async (url, init) => {
+        sent.push({ url, headers: init.headers });
+        return { ok: true, status: 200 };
+      },
+    });
+    const baseEntry = {
+      id: 'h1',
+      channel: 'clean',
+      kind: 'ask',
+      payload: {},
+      status: 'pending',
+      attempts: 0,
+      createdAt: new Date(0).toISOString(),
+    };
+    await adapters.clean.send(baseEntry);
+    await adapters.arrayHeaders.send({ ...baseEntry, id: 'h2', channel: 'arrayHeaders' });
+
+    assert.equal(sent[0].headers['x-good'], 'kept');
+    assert.equal(sent[0].headers['x-ok-trim'], ' still-kept ');
+    assert.equal(sent[0].headers['x-nul-key\u0000'], undefined);
+    assert.equal(sent[0].headers['x-nul-val'], undefined);
+    assert.equal(Object.keys(sent[0].headers).some((key) => key.includes('\0')), false);
+    assert.equal(Object.values(sent[0].headers).some((value) => String(value).includes('\0')), false);
+    assert.equal(sent[1].headers['0'], undefined);
+    assert.equal(sent[1].headers['content-type'], 'application/json');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('non-function fetch is rejected eagerly and non-function onNote is ignored', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-fetch-onnote-'));
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          slack: 'https://hooks.example.com/slack',
+          broken: 'not-a-valid-url',
+        },
+      }),
+    );
+
+    for (const fetch of [null, 1, 'fetch', {}, [], new Date()]) {
+      const notes = [];
+      await assert.rejects(
+        () => loadWebhookAdapters(home, {}, { fetch, onNote: (line) => notes.push(line) }),
+        (err) => {
+          assert.equal(err instanceof TypeError, true);
+          assert.match(err.message, /options\.fetch must be a function/);
+          assert.doesNotMatch(err.message, /webhook/);
+          return true;
+        },
+      );
+      assert.deepEqual(notes, []);
+      assert.throws(() => createDefaultOutboxSink(home, { fetch }), (err) => {
+        assert.equal(err instanceof TypeError, true);
+        assert.match(err.message, /options\.fetch must be a function/);
+        return true;
+      });
+    }
+
+    const adapters = await loadWebhookAdapters(home, {}, { onNote: 'not-a-function', fetch: undefined });
+    assert.ok(adapters.slack);
+    assert.equal(adapters.broken, undefined);
+
+    const sink = createDefaultOutboxSink(home, {
+      now: () => 1_700_000_000_000,
+      onNote: { call: true },
+      fetch: async () => ({ ok: true, status: 200 }),
+    });
+    sink.enqueue({ id: 'n-note', channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+    const res = await sink.flush();
+    assert.deepEqual(res.delivered, ['n-note']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('tryBuildWebhookAdapter formats Symbol and Object.create(null) throws without throwing', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-thrown-'));
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          sym: 'https://hooks.example.com/symbol-throw',
+          nil: 'https://hooks.example.com/nullproto-throw',
+        },
+      }),
+    );
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, '../runtime/supervisor-outbox.ts')).href;
+    const code = `
+import { loadWebhookAdapters } from ${JSON.stringify(moduleUrl)};
+const Original = globalThis.URL;
+globalThis.URL = class extends Original {
+  constructor(input, base) {
+    const value = String(input);
+    if (value.includes('symbol-throw')) throw Symbol('boom');
+    if (value.includes('nullproto-throw')) throw Object.create(null);
+    super(input, base);
+  }
+};
+const notes = [];
+const adapters = await loadWebhookAdapters(${JSON.stringify(home)}, {}, {
+  onNote(line) { notes.push(line); },
+});
+if (adapters.sym || adapters.nil) {
+  console.error('expected invalid adapters to be skipped');
+  process.exit(1);
+}
+if (!notes.some((line) => line.includes('channel sym') && line.includes('Symbol(boom)'))) {
+  console.error('missing symbol note', JSON.stringify(notes));
+  process.exit(1);
+}
+if (!notes.some((line) => line.includes('channel nil') && line.includes('[object Object]'))) {
+  console.error('missing null-prototype note', JSON.stringify(notes));
+  process.exit(1);
+}
+if (notes.some((line) => /[\\r\\n]/.test(line))) {
+  console.error('note was not one line');
+  process.exit(1);
+}
+console.log('ok');
+`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
