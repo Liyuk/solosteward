@@ -24,6 +24,7 @@ import {
   resolveBudgetLimits,
   safetyFiles,
   sumLaneTokens,
+  tokenCount,
   utcDateString,
 } from '../runtime/safety.ts';
 import { openSupervisorInbox } from '../runtime/supervisor-inbox.ts';
@@ -731,4 +732,71 @@ test('sumLaneTokens, checkBudgetLimits, and detectWorktreeMutation handle malfor
   assert.equal(blankToTrimmedHead.mutated, true);
   assert.equal(blankToTrimmedHead.headChanged, true);
   assert.equal(blankToTrimmedHead.summary, 'HEAD changed (null -> def456)');
+});
+
+test('budget and worktree helpers ignore malformed objects, arrays, and out-of-range timestamps', () => {
+  const defaults = defaultBudgetLimits();
+  const arrayConfig = [];
+  arrayConfig.maxLaneInvocations = 3;
+  arrayConfig.maxDailyTokens = 9;
+  for (const badConfig of [undefined, null, arrayConfig, 'limits', 12, true]) {
+    assert.deepEqual(resolveBudgetLimits(badConfig), defaults);
+  }
+
+  const arrayTokens = [];
+  arrayTokens.total = 99;
+  arrayTokens.input = 10;
+  for (const badTokens of [undefined, null, arrayTokens, 'tokens', 12, true]) {
+    assert.equal(tokenCount(badTokens), 0);
+  }
+  assert.equal(tokenCount({ total: 40, input: 1, output: 1, thinking: 0, cacheRead: 0 }), 40);
+  assert.equal(sumLaneTokens(undefined), 0);
+  assert.equal(sumLaneTokens(null), 0);
+  assert.equal(sumLaneTokens({ total: 10 }), 0);
+  assert.equal(sumLaneTokens([arrayTokens, null, 'x', { total: 7 }]), 7);
+
+  const t0 = Date.parse('2026-12-22T05:00:00.000Z');
+  const config = { maxDailyInvocations: 2, maxDailyTokens: 100, maxLaneInvocations: 2, maxLaneTokens: 50 };
+  for (const badState of [undefined, null, 'state', 1, [], { dailyBudget: null }, { dailyBudget: 'x' }, { dailyBudget: [] }]) {
+    assert.equal(checkDailyBudgetExhausted(badState, config, t0), null);
+    assert.equal(checkDailyBudgetExhausted(badState, arrayConfig, t0), null);
+    assert.deepEqual(
+      checkBudgetLimits({
+        lane: { id: 0, issue: 1, tokens: 'not-an-array' },
+        state: badState,
+        config,
+        nowMs: t0,
+      }),
+      { tripped: false },
+    );
+  }
+
+  const laneTrip = checkBudgetLimits({
+    lane: { id: 3, issue: 9, tokens: [{ total: 60 }] },
+    state: null,
+    config,
+    nowMs: t0,
+  });
+  assert.equal(laneTrip.tripped, true);
+  if (laneTrip.tripped) {
+    assert.equal(laneTrip.scope, 'lane');
+    assert.equal(laneTrip.metric, 'tokens');
+    assert.equal(laneTrip.used, 60);
+  }
+
+  const nullSnapshots = detectWorktreeMutation(null, undefined);
+  assert.equal(nullSnapshots.mutated, false);
+  assert.deepEqual(nullSnapshots.changedPaths, []);
+
+  for (const badMs of [1e20, -1e20, 8.64e15, -8.64e15, Number.NaN]) {
+    assert.doesNotThrow(() => utcDateString(badMs));
+    assert.doesNotThrow(() => nextUtcMidnightIso(badMs));
+    assert.match(utcDateString(badMs), /^\d{4}-\d{2}-\d{2}$/);
+    const midnight = nextUtcMidnightIso(badMs);
+    assert.match(midnight, /^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/);
+    assert.ok(Date.parse(midnight) > Date.now());
+  }
+
+  assert.equal(utcDateString(t0), '2026-12-22');
+  assert.equal(nextUtcMidnightIso(t0), '2026-12-23T00:00:00.000Z');
 });
