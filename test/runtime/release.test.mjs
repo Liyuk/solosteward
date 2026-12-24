@@ -65,6 +65,15 @@ test('a missing current is rejected', async () => {
   } finally { await cleanup(); }
 });
 
+test('resolveCurrentRelease fails closed on non-ENOENT lstat errors', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'rt-release-file-'));
+  try {
+    const fileBase = join(base, 'not-a-dir');
+    await writeFile(fileBase, 'regular file');
+    await rejectsRelease(resolveCurrentRelease(fileBase), /cannot inspect current.*ENOTDIR/);
+  } finally { await rm(base, { recursive: true, force: true }); }
+});
+
 test('a malformed sha directory name is rejected', async () => {
   const { rtd, cleanup } = await setup();
   try {
@@ -80,6 +89,34 @@ test('empty, whitespace-only, or non-string baseDir is a TypeError', async () =>
     await assert.rejects(assertCurrentReplaceable(invalid), TypeError);
     await assert.rejects(replaceCurrentLink(invalid, 'abc1234'), TypeError);
   }
+});
+
+test('baseDir containing NUL is a TypeError before any filesystem access', async () => {
+  for (const invalid of ['bad\0dir', '\0', '  \0  ', `\0${process.cwd()}`]) {
+    await assert.rejects(resolveCurrentRelease(invalid), (err) => {
+      assert.ok(err instanceof TypeError);
+      assert.match(err.message, /baseDir/);
+      return true;
+    });
+    await assert.rejects(assertCurrentReplaceable(invalid), TypeError);
+    await assert.rejects(replaceCurrentLink(invalid, 'abc1234'), TypeError);
+  }
+});
+
+test('whitespace-padded baseDir resolves to the intended directory', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    const padded = `  ${rtd}  `;
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    await assertCurrentReplaceable(padded);
+    const linked = await replaceCurrentLink(padded, 'abc1234');
+    assert.equal(linked.sha, 'abc1234');
+    assert.equal(linked.path, await realpath(join(rtd, 'releases', 'abc1234')));
+    const got = await resolveCurrentRelease(padded);
+    assert.equal(got.sha, 'abc1234');
+    assert.equal(got.path, linked.path);
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
 });
 
 test('resolveCurrentRelease rejects non-directory release target', async () => {
@@ -157,6 +194,18 @@ test('replaceCurrentLink rejects malformed sha without clobbering existing curre
 
     const current = await resolveCurrentRelease(rtd);
     assert.equal(current.sha, 'abc1234');
+    await assertNoTempLinks(rtd);
+  } finally { await cleanup(); }
+});
+
+test('replaceCurrentLink rejects non-string sha without touching the filesystem', async () => {
+  const { rtd, cleanup } = await setup();
+  try {
+    await mkdir(join(rtd, 'releases', 'abc1234'));
+    for (const sha of [null, undefined, 0, 42, 1.5, { sha: 'abc1234' }, ['abc1234']]) {
+      await rejectsRelease(replaceCurrentLink(rtd, sha), /malformed/);
+    }
+    await assert.equal((await readdir(rtd)).includes('current'), false);
     await assertNoTempLinks(rtd);
   } finally { await cleanup(); }
 });
