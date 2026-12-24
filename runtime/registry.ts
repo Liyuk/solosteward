@@ -20,9 +20,17 @@ import {
 export const DEFAULT_SUPERVISOR = 'default';
 
 const SAFE_SUPERVISOR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SAFE_PROJECT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 function isSafeSupervisorName(value: unknown): value is string {
   return typeof value === 'string' && SAFE_SUPERVISOR_RE.test(value) && !value.includes('..');
+}
+
+function assertSafeProjectSlug(slug: unknown): string {
+  if (typeof slug !== 'string' || !SAFE_PROJECT_SLUG_RE.test(slug) || slug.includes('..')) {
+    throw new Error(`invalid project slug: ${typeof slug === 'string' ? slug : typeof slug}`);
+  }
+  return slug;
 }
 
 export function assertSafeSupervisorName(name: string): string {
@@ -237,7 +245,7 @@ export function registryPath(home: string): string {
 }
 
 export function projectDir(home: string, slug: string): string {
-  return join(dataRoot(home), 'projects', slug);
+  return join(dataRoot(home), 'projects', assertSafeProjectSlug(slug));
 }
 
 export function pendingPinPath(home: string): string {
@@ -418,13 +426,14 @@ export async function saveRegistry(home: string, registry: RegistryFile): Promis
 }
 
 export async function addProject(home: string, record: Omit<ProjectRecord, 'addedAt'> & { addedAt?: string }): Promise<ProjectRecord> {
+  const slug = assertSafeProjectSlug(record.slug);
   const registry = await loadRegistry(home);
-  const existing = registry.projects.find((row) => row.slug === record.slug);
+  const existing = registry.projects.find((row) => row.slug === slug);
   const supervisor = record.supervisor !== undefined
     ? assertSafeSupervisorName(record.supervisor)
     : existing?.supervisor;
   const saved: ProjectRecord = {
-    slug: record.slug,
+    slug,
     owner: record.owner,
     repo: record.repo,
     checkout: record.checkout,
@@ -581,9 +590,10 @@ export async function saveState(home: string, slug: string, state: ProjectState)
 }
 
 export async function appendProjectLog(home: string, slug: string, line: string): Promise<void> {
-  const path = join(projectDir(home, slug), 'logs', 'supervisor.log');
-  await mkdir(join(projectDir(home, slug), 'logs'), { recursive: true });
-  await appendFile(path, `${line.replace(/\n/g, ' ')}\n`);
+  if (typeof line !== 'string') return;
+  const dir = join(projectDir(home, slug), 'logs');
+  await mkdir(dir, { recursive: true });
+  await appendFile(join(dir, 'supervisor.log'), `${line.replace(/[\r\n]+/g, ' ')}\n`);
 }
 
 export async function appendRunReceipt(home: string, slug: string, receipt: RunReceipt): Promise<void> {
