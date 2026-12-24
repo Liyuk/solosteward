@@ -12,6 +12,7 @@ import {
   laneBranch,
   legacyLaneBranch,
   runLaneCycle,
+  runProjectCycle,
 } from '../runtime/lanes.ts';
 import { adoptOrphans, applyQuota, block, claimFree, release } from '../runtime/lanes/claim.ts';
 import { reconcile, tryRecoverGreenPull } from '../runtime/lanes/reconcile.ts';
@@ -1144,4 +1145,197 @@ test('tryRecoverGreenPull() leaves lane.pr and lane.head unchanged when recovery
   assert.equal(laneGreen.head, 'sha-pr-new');
   assert.equal(laneGreen.stage, 'review');
   assert.equal(laneGreen.lastLog, 'recovered green PR #99');
+});
+
+function freshUsage(state) {
+  state.usageCheckedAt = new Date().toISOString();
+  state.usageCache = null;
+  return state;
+}
+
+function idleForge(issues = []) {
+  return {
+    async listIssues() { return issues; },
+    async listComments() { return []; },
+    async addLabels() {},
+    async removeLabels() {},
+    async comment() {},
+    async findPull() { return null; },
+  };
+}
+
+test('runLaneCycle skips claims when checkCommand is whitespace-only', async () => {
+  const config = makeConfig();
+  config.checkCommand = ' \n\t ';
+  const state = freshUsage(emptyState(1));
+  const logs = [];
+  let addLabels = 0;
+  const issue = { number: 1675, title: 'Do not claim', body: '', labels: ['ss:go'], state: 'open' };
+
+  await runLaneCycle({
+    config,
+    state,
+    log(line) { logs.push(line); },
+    save: async () => {},
+    forge: {
+      async listIssues() { return [issue]; },
+      async addLabels() { addLabels += 1; },
+    },
+    git: {},
+  });
+
+  assert.equal(addLabels, 0);
+  assert.equal(state.lanes[0].issue, null);
+  assert.equal(logs.includes('skipping claims: check command is empty'), true);
+});
+
+test('runLaneCycle falls back to Date.now() when deps.now() is non-finite', async () => {
+  const config = makeConfig();
+  const state = freshUsage(emptyState(1));
+  const issue = { number: 1676, title: 'Clock', body: '', labels: ['ss:go'], state: 'open' };
+  const before = Date.now();
+
+  await runLaneCycle({
+    config,
+    state,
+    now: () => Number.NaN,
+    save: async () => {},
+    forge: {
+      async listIssues() { return [issue]; },
+      async addLabels(_n, labels) {
+        for (const label of labels) if (!issue.labels.includes(label)) issue.labels.push(label);
+      },
+    },
+    git: {},
+  });
+
+  const started = Date.parse(state.lanes[0].startedAt);
+  assert.equal(Number.isFinite(started), true);
+  assert.equal(started >= before, true);
+  assert.equal(started <= Date.now(), true);
+  assert.equal(state.lanes[0].issue, 1676);
+
+  const stateInf = freshUsage(emptyState(1));
+  const beforeInf = Date.now();
+  await runLaneCycle({
+    config,
+    state: stateInf,
+    now: () => Number.POSITIVE_INFINITY,
+    save: async () => {},
+    forge: {
+      async listIssues() { return [{ ...issue, labels: ['ss:go'] }]; },
+      async addLabels() {},
+    },
+    git: {},
+  });
+  const startedInf = Date.parse(stateInf.lanes[0].startedAt);
+  assert.equal(Number.isFinite(startedInf), true);
+  assert.equal(startedInf >= beforeInf, true);
+});
+
+test('runLaneCycle ignores whitespace-only pendingPin and clears pendingPinIssue after installing a trimmed pin', async () => {
+  const config = makeConfig();
+  config.pinAfterMerge = true;
+  const state = freshUsage(emptyState(1));
+  state.pendingPin = '   ';
+  state.pendingPinIssue = 77;
+  const installed = [];
+  const logs = [];
+  const deps = {
+    config,
+    save: async () => {},
+    log(line) { logs.push(line); },
+    forge: idleForge(),
+    git: {},
+    installPin: async (sha) => { installed.push(sha); },
+  };
+
+  const skipped = await runLaneCycle({ ...deps, state });
+  assert.deepEqual(skipped, { restart: false });
+  assert.deepEqual(installed, []);
+  assert.equal(state.pendingPin, '   ');
+  assert.equal(state.pendingPinIssue, 77);
+
+  state.pendingPin = '  abcdef  ';
+  const installedPin = await runLaneCycle({ ...deps, state });
+  assert.deepEqual(installedPin, { restart: true });
+  assert.deepEqual(installed, ['abcdef']);
+  assert.equal(state.pendingPin, null);
+  assert.equal(state.pendingPinIssue, null);
+  assert.equal(logs.includes('installed pin abcdef'), true);
+});
+
+test('runProjectCycle uses deps.createHarness and falls back to implementer on whitespace-only splitter harness', async () => {
+  const config = makeConfig();
+  config.roles.implementer = { harness: 'impl-harness', model: 'impl-model', command: 'impl-cmd', effort: 'low' };
+  config.roles.splitter = { harness: '   ', model: 'splitter-model', command: 'splitter-cmd', effort: 'high' };
+  const calls = [];
+  const state = freshUsage(emptyState(1));
+  const deps = {
+    config,
+    state,
+    checkout: '/tmp/ss-1675',
+    save: async () => {},
+    forge: idleForge(),
+    git: {},
+    spawn: makeSpawn(),
+    createHarness(input) {
+      calls.push(input.role);
+      return { name: 'fake', supportsJsonSchema: false, async run() { throw new Error('unused'); } };
+    },
+  };
+
+  await runProjectCycle(deps);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], config.roles.implementer);
+  assert.equal(calls[0].harness, 'impl-harness');
+
+  calls.length = 0;
+  config.roles.splitter = { harness: 'split-harness', model: 'splitter-model', command: 'splitter-cmd', effort: 'high' };
+  await runProjectCycle(deps);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], config.roles.splitter);
+  assert.equal(calls[0].harness, 'split-harness');
+});
+
+test('runProjectCycle falls back to Date.now() when deps.now() is non-finite and still settles expired asks', async () => {
+  const config = makeConfig();
+  const state = freshUsage(emptyState(1));
+  const issue = { number: 1677, title: 'Expired ask', body: '', labels: ['ss:ask'], state: 'open' };
+  const posted = [];
+  const removed = [];
+
+  await runProjectCycle({
+    config,
+    state,
+    checkout: '/tmp/ss-1675',
+    now: () => Number.NaN,
+    save: async () => {},
+    spawn: makeSpawn(),
+    createHarness() {
+      return { name: 'fake', supportsJsonSchema: false, async run() { throw new Error('unused'); } };
+    },
+    git: {},
+    forge: {
+      async listIssues() { return [issue]; },
+      async listComments() {
+        return [{
+          body: 'Question: Ship it?\nOptions: yes | no\nDefault: yes\nTimeout: 1s\n',
+          createdAt: '2020-01-01T00:00:00.000Z',
+        }];
+      },
+      async comment(_n, body) { posted.push(body); },
+      async removeLabels(_n, labels) {
+        removed.push(...labels);
+        issue.labels = issue.labels.filter((label) => !labels.includes(label));
+      },
+      async addLabels() {},
+    },
+  });
+
+  assert.equal(posted.length, 1);
+  assert.match(posted[0], /^Resolved: default\nyes$/);
+  assert.equal(removed.includes('ss:ask'), true);
+  assert.equal(issue.labels.includes('ss:ask'), false);
+  assert.equal(state.lanes[0].issue, null);
 });
