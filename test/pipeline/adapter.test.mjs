@@ -650,25 +650,24 @@ test('dispatchRole falls back to row.command when grokCommand is blank', async (
 
 test('dispatchRole rejects --worktree and --worktree-ref exact and prefix forms', async () => {
   const worktree = await makeWorktree();
-  const originalBuildArgs = HARNESS_ROWS.grok.buildArgs;
-  const adapter = createAdapter({
-    settings: BASE_SETTINGS,
-    native: { run: async () => validResult() },
-    spawn: mockSpawn(async () => ({ code: 0 })),
-    grokCommand: 'grok',
-  });
+  assert.throws(() => {
+    HARNESS_ROWS.grok.buildArgs = () => ['--worktree'];
+  }, TypeError);
 
-  try {
-    for (const badFlag of ['--worktree', '--worktree=/tmp/wt', '--worktree-ref', '--worktree-ref=HEAD']) {
-      HARNESS_ROWS.grok.buildArgs = (...args) => [...originalBuildArgs(...args), badFlag];
-      await assert.rejects(
-        () => adapter.run(defaultRequest(worktree)),
-        /worktree flags are not allowed/,
-        `expected rejection for ${badFlag}`,
-      );
-    }
-  } finally {
-    HARNESS_ROWS.grok.buildArgs = originalBuildArgs;
+  for (const badFlag of ['--worktree', '--worktree=/tmp/wt', '--worktree-ref', '--worktree-ref=HEAD']) {
+    const settings = structuredClone(BASE_SETTINGS);
+    settings.roles.implementer.model = badFlag;
+    const adapter = createAdapter({
+      settings,
+      native: { run: async () => validResult() },
+      spawn: mockSpawn(async () => ({ code: 0 })),
+      grokCommand: 'grok',
+    });
+    await assert.rejects(
+      () => adapter.run(defaultRequest(worktree)),
+      /worktree flags are not allowed/,
+      `expected rejection for ${badFlag}`,
+    );
   }
 });
 
