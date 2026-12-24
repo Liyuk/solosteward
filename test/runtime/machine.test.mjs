@@ -196,3 +196,83 @@ test('pickQueue safely handles missing/non-array labels and filters rt:proposed 
   ];
   assert.deepEqual(pickQueue(issues).map((i) => i.id), [5, 6, 7, 8, 9]);
 });
+
+test('decide rejects non-integer, unsafe, and non-number/non-string pr values', () => {
+  for (const pr of [1.5, 0.1, Number.MAX_SAFE_INTEGER + 2, true, false, {}, [], 42n, Symbol('pr'), () => 1]) {
+    assert.throws(
+      () => decide({ ...ready, pr }),
+      (e) => e instanceof IllegalTransitionError && e.code === 'DONE_NOT_READY',
+      `pr=${typeof pr === 'symbol' ? pr.toString() : String(pr)}`,
+    );
+  }
+  assert.deepEqual(decide({ ...ready, pr: 1 }), { decision: 'done', pr: 1, ciGreen: true, reviewAccepted: true });
+  assert.deepEqual(
+    decide({ ...ready, pr: Number.MAX_SAFE_INTEGER }),
+    { decision: 'done', pr: Number.MAX_SAFE_INTEGER, ciGreen: true, reviewAccepted: true },
+  );
+  assert.deepEqual(
+    decide({ ...ready, pr: '  https://github.com/org/repo/pull/7  ' }),
+    { decision: 'done', pr: '  https://github.com/org/repo/pull/7  ', ciGreen: true, reviewAccepted: true },
+  );
+});
+
+test('classifyPause tolerates null, non-object, and non-array inputs without throwing or coercing', () => {
+  const production = { decision: 'ask', category: 'production', rule: 'label:deploy' };
+  for (const input of [null, undefined, 1, 'deploy', true, false]) {
+    assert.deepEqual(classifyPause(input), { decision: 'continue' });
+    assert.deepEqual(classifyPause(input, null), { decision: 'continue' });
+    assert.deepEqual(classifyPause({ labels: ['deploy'] }, input), production);
+  }
+  for (const config of [null, undefined, 1, 'deploy', true, false]) {
+    assert.deepEqual(classifyPause({ labels: ['deploy'] }, config), production);
+  }
+
+  assert.equal(classifyPause({ labels: 'deploy', body: 1, diffPaths: 'live/app.yaml' }).decision, 'continue');
+  assert.equal(
+    classifyPause({ labels: [1, null, {}, 'deploy'], body: null, diffPaths: [1, null] }).rule,
+    'label:deploy',
+  );
+  assert.equal(
+    classifyPause({ labels: [null, 42], body: 123, diffPaths: ['live/app.yaml'] }, {
+      productionLabels: 'deploy',
+      bodyPatterns: '123',
+      diffPrefixes: 'live/',
+    }).decision,
+    'continue',
+  );
+  assert.equal(
+    classifyPause({ labels: ['bug'], body: null, diffPaths: [] }, { bodyPatterns: ['null'] }).decision,
+    'continue',
+  );
+  assert.equal(
+    classifyPause({ labels: ['bug'], body: true, diffPaths: [] }, { bodyPatterns: ['true'] }).decision,
+    'continue',
+  );
+  assert.equal(
+    classifyPause({ labels: ['deploy'] }, { productionLabels: null }).decision,
+    'continue',
+  );
+  assert.equal(
+    classifyPause({ labels: ['deploy'] }, { productionLabels: undefined }).rule,
+    'label:deploy',
+  );
+  assert.equal(
+    classifyPause({ labels: [], body: 'touching prod', diffPaths: 'live/app.yaml' }, {
+      bodyPatterns: ['\\bprod\\b'],
+      diffPrefixes: null,
+    }).rule,
+    'body:\\bprod\\b',
+  );
+});
+
+test('pickQueue returns [] for non-arrays and skips null, primitive, and array entries', () => {
+  for (const issues of [null, undefined, {}, 'issues', 1, true, { length: 1, 0: { id: 1 } }]) {
+    assert.deepEqual(pickQueue(issues), []);
+  }
+  const kept = { id: 2, labels: ['bug'] };
+  const proposed = { id: 3, labels: ['rt:proposed'] };
+  assert.deepEqual(
+    pickQueue([null, undefined, 1, 'issue', true, 9n, Symbol('issue'), [], ['rt:approved'], kept, proposed]).map((i) => i.id),
+    [2],
+  );
+});
