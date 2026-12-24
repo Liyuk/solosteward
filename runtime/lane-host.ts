@@ -65,12 +65,12 @@ function isDataObject(value: unknown): value is object {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** Plain data, or Node's process.env (its prototype is neither Object.prototype nor null). */
+/** Plain data, null-prototype dictionaries, or Node's process.env host object. */
 function isEnvBag(value: unknown): value is NodeJS.ProcessEnv {
   if (!isDataObject(value)) return false;
   try {
     const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === Object.getPrototypeOf(process.env);
+    return proto === Object.prototype || proto === null || proto === Object.getPrototypeOf(process.env);
   } catch {
     return false;
   }

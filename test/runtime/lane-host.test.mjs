@@ -132,6 +132,13 @@ describe('createLaneServices input guards', () => {
     assert.equal(seenMissing.forge.env, undefined);
     await createLaneServices(CHECKOUT, ROOT, null, depsFor(forgeClient(), gitClient(), seenMissing));
     assert.equal(seenMissing.forge.env, undefined);
+
+    const nullEnv = Object.create(null);
+    nullEnv.FOO = 'bar';
+    const seenNull = {};
+    await createLaneServices(CHECKOUT, ROOT, nullEnv, depsFor(forgeClient(), gitClient(), seenNull));
+    assert.equal(seenNull.forge.env, nullEnv);
+    assert.equal(seenNull.git.env, nullEnv);
   });
 
   test('rejects malformed checkout and worktreesRoot before calling factories', async () => {
@@ -147,7 +154,7 @@ describe('createLaneServices input guards', () => {
     assert.equal(called, 0);
   });
 
-  test('rejects non-plain env, arrays, symbols, and null-prototype objects', async () => {
+  test('rejects non-plain env, arrays, symbols, and class instances', async () => {
     let called = 0;
     const deps = {
       createForgeClient: async () => { called += 1; return forgeClient(); },
@@ -158,7 +165,6 @@ describe('createLaneServices input guards', () => {
       false,
       'env',
       Symbol('env'),
-      Object.create(null),
       [],
       ['PATH'],
       new Date(),
