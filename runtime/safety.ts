@@ -49,6 +49,10 @@ const FALLBACK_BUDGET_LIMITS: BudgetLimits = {
   maxDailyTokens: 10_000_000,
 };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function positiveIntOr(value: unknown, fallback: number): number {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
     return Math.floor(value);
@@ -72,7 +76,8 @@ export function defaultBudgetLimits(): BudgetLimits {
 
 export function resolveBudgetLimits(config?: Partial<Pick<ProjectConfig, keyof BudgetLimits>>): BudgetLimits {
   const base = defaultBudgetLimits();
-  if (!config) return base;
+  // Arrays and other non-objects must not be read as config (an array is truthy).
+  if (!isRecord(config)) return base;
   return {
     maxLaneInvocations: positiveIntOr(config.maxLaneInvocations, base.maxLaneInvocations),
     maxLaneTokens: positiveIntOr(config.maxLaneTokens, base.maxLaneTokens),
@@ -106,7 +111,8 @@ export class BudgetCircuitBreakerError extends Error {
 export function tokenCount(
   tokens: Pick<TokenUse, 'input' | 'output' | 'thinking' | 'cacheRead' | 'total'> | null | undefined,
 ): number {
-  if (!tokens) return 0;
+  // Arrays are objects but not token records; a stray `total` index must not count.
+  if (!isRecord(tokens)) return 0;
   if (typeof tokens.total === 'number' && Number.isFinite(tokens.total) && tokens.total > 0) {
     return tokens.total;
   }
@@ -131,13 +137,24 @@ function nonNegativeFinite(value: unknown): number {
   return 0;
 }
 
-const MAX_DATE_MS = 8.64e15;
-const DAY_MS = 86_400_000;
+function nextUtcMidnightDate(date: Date): Date {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1, 0, 0, 0, 0));
+}
 
+/** Finite timestamps can still be unusable: Date#toISOString throws, or the next UTC midnight does. */
 function finiteTimestampMs(nowMs: number): number {
-  return typeof nowMs === 'number' && Number.isFinite(nowMs) && Math.abs(nowMs) <= MAX_DATE_MS - DAY_MS
-    ? nowMs
-    : Date.now();
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return Date.now();
+  const date = new Date(nowMs);
+  if (Number.isNaN(date.getTime())) return Date.now();
+  const next = nextUtcMidnightDate(date);
+  if (Number.isNaN(next.getTime())) return Date.now();
+  // Expanded-year ISO (±8.64e15) is a valid Date but not a daily-budget key.
+  const iso = date.toISOString();
+  const nextIso = next.toISOString();
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(iso) || !/^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/.test(nextIso)) {
+    return Date.now();
+  }
+  return nowMs;
 }
 
 export function utcDateString(nowMs: number): string {
@@ -145,8 +162,7 @@ export function utcDateString(nowMs: number): string {
 }
 
 export function nextUtcMidnightIso(nowMs: number): string {
-  const d = new Date(finiteTimestampMs(nowMs));
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0)).toISOString();
+  return nextUtcMidnightDate(new Date(finiteTimestampMs(nowMs))).toISOString();
 }
 
 export type BudgetCheckResult =
@@ -160,6 +176,13 @@ export type BudgetCheckResult =
       reason: string;
     };
 
+function dailyBudgetForToday(state: unknown, today: string): { invocations?: unknown; tokens?: unknown } | null {
+  if (!isRecord(state)) return null;
+  const daily = state.dailyBudget;
+  if (!isRecord(daily) || daily.date !== today) return null;
+  return daily;
+}
+
 export function checkDailyBudgetExhausted(
   state: ProjectState,
   config: Partial<Pick<ProjectConfig, keyof BudgetLimits>>,
@@ -167,7 +190,7 @@ export function checkDailyBudgetExhausted(
 ): string | null {
   const limits = resolveBudgetLimits(config);
   const today = utcDateString(nowMs);
-  const daily = state.dailyBudget?.date === today ? state.dailyBudget : null;
+  const daily = dailyBudgetForToday(state, today);
   const invocations = nonNegativeFinite(daily?.invocations);
   const tokens = nonNegativeFinite(daily?.tokens);
   if (invocations >= limits.maxDailyInvocations) {
@@ -185,8 +208,10 @@ export function checkBudgetLimits(input: {
   config: Partial<Pick<ProjectConfig, keyof BudgetLimits>>;
   nowMs: number;
 }): BudgetCheckResult {
-  const limits = resolveBudgetLimits(input.config);
-  const tokens = Array.isArray(input.lane.tokens) ? input.lane.tokens : [];
+  const record = isRecord(input) ? input : {};
+  const limits = resolveBudgetLimits(record.config as Partial<Pick<ProjectConfig, keyof BudgetLimits>>);
+  const lane = isRecord(record.lane) ? record.lane : {};
+  const tokens = Array.isArray(lane.tokens) ? lane.tokens : [];
   const laneInvocations = tokens.length;
   if (laneInvocations >= limits.maxLaneInvocations) {
     return {
@@ -195,7 +220,7 @@ export function checkBudgetLimits(input: {
       metric: 'invocations',
       used: laneInvocations,
       limit: limits.maxLaneInvocations,
-      reason: `budget circuit breaker tripped for lane ${input.lane.id} (invocations ${laneInvocations}/${limits.maxLaneInvocations})`,
+      reason: `budget circuit breaker tripped for lane ${lane.id} (invocations ${laneInvocations}/${limits.maxLaneInvocations})`,
     };
   }
   const laneTokens = sumLaneTokens(tokens);
@@ -206,11 +231,11 @@ export function checkBudgetLimits(input: {
       metric: 'tokens',
       used: laneTokens,
       limit: limits.maxLaneTokens,
-      reason: `budget circuit breaker tripped for lane ${input.lane.id} (tokens ${laneTokens}/${limits.maxLaneTokens})`,
+      reason: `budget circuit breaker tripped for lane ${lane.id} (tokens ${laneTokens}/${limits.maxLaneTokens})`,
     };
   }
-  const today = utcDateString(input.nowMs);
-  const daily = input.state.dailyBudget?.date === today ? input.state.dailyBudget : null;
+  const today = utcDateString(record.nowMs as number);
+  const daily = dailyBudgetForToday(record.state, today);
   const dailyInvocations = nonNegativeFinite(daily?.invocations);
   const dailyTokens = nonNegativeFinite(daily?.tokens);
   if (dailyInvocations >= limits.maxDailyInvocations) {
@@ -242,7 +267,7 @@ export function recordDailyBudgetUsage(
   nowMs: number,
 ): void {
   const today = utcDateString(nowMs);
-  const prev = state.dailyBudget?.date === today ? state.dailyBudget : null;
+  const prev = dailyBudgetForToday(state, today);
   state.dailyBudget = {
     date: today,
     invocations: nonNegativeFinite(prev?.invocations) + 1,
@@ -285,11 +310,13 @@ function normalizeHead(head: unknown): string | null {
 }
 
 export function detectWorktreeMutation(before: WorktreeSnapshot, after: WorktreeSnapshot): WorktreeMutation {
-  const beforeHead = normalizeHead(before.head);
-  const afterHead = normalizeHead(after.head);
+  const beforeSnap = isRecord(before) ? before : {};
+  const afterSnap = isRecord(after) ? after : {};
+  const beforeHead = normalizeHead(beforeSnap.head);
+  const afterHead = normalizeHead(afterSnap.head);
   const headChanged = beforeHead !== afterHead;
-  const beforeLines = normalizeStatusLines(before.status);
-  const afterLines = normalizeStatusLines(after.status);
+  const beforeLines = normalizeStatusLines(beforeSnap.status as readonly string[]);
+  const afterLines = normalizeStatusLines(afterSnap.status as readonly string[]);
   const beforeSet = new Set(beforeLines);
   const afterSet = new Set(afterLines);
   const statusChanged =
