@@ -21,23 +21,30 @@ function fail(reason: string): never { throw new ReleaseError(`${reason}; no wor
 const SHA = /^[0-9a-f]{7,40}$/;
 
 const resolveBaseDir = (baseDir: string): string => {
-  if (typeof baseDir !== 'string' || baseDir.trim() === '') {
-    throw new TypeError('baseDir must be a non-empty string');
+  if (typeof baseDir !== 'string' || baseDir.includes('\0') || baseDir.trim() === '') {
+    throw new TypeError('baseDir must be a non-empty string without NUL');
   }
-  return resolve(baseDir);
+  return resolve(baseDir.trim());
 };
 
 /** Resolve `<baseDir>/current` to `releases/<sha>`, failing closed. */
 export async function resolveCurrentRelease(baseDir: string): Promise<ResolvedRelease> {
   const base = resolveBaseDir(baseDir);
   const current = join(base, 'current');
-  const link = await lstat(current).catch(() => null);
-  if (!link?.isSymbolicLink()) fail('current is missing or not a symlink');
+  let link;
+  try {
+    link = await lstat(current);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') fail('current is missing or not a symlink');
+    return fail(`cannot inspect current: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!link.isSymbolicLink()) fail('current is missing or not a symlink');
   const target = await realpath(current).catch(() => fail('current is dangling or unknown release'));
   const releases = await realpath(join(base, 'releases')).catch(() => fail('releases directory is missing'));
   const sha = relative(releases, target);
   if (!SHA.test(sha)) fail('current points outside releases or names a malformed sha');
-  if (!(await stat(target)).isDirectory()) fail('current release is not a directory');
+  const targetStat = await stat(target).catch(() => null);
+  if (!targetStat?.isDirectory()) fail('current release is not a directory');
   return { sha, path: target };
 }
 
@@ -62,7 +69,8 @@ export async function replaceCurrentLink(baseDir: string, sha: string): Promise<
   const releasePath = join(base, 'releases', sha);
   const target = await realpath(releasePath).catch(() => fail('target release is missing'));
   if (relative(releases, target) !== sha) fail('target release resolves outside releases');
-  if (!(await stat(target)).isDirectory()) fail('target release is not a directory');
+  const targetStat = await stat(target).catch(() => null);
+  if (!targetStat?.isDirectory()) fail('target release is not a directory');
   await assertCurrentReplaceable(base);
   const current = join(base, 'current');
   const tmp = join(base, `current.tmp-${process.pid}-${randomUUID()}`);
