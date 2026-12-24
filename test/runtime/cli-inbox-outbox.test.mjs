@@ -195,7 +195,7 @@ test('inbox serve accepts boundary ports and ignores a missing abortSignal', asy
     const io = capture();
     const code = await handleInbox({
       cmd: 'inbox',
-      parsed: { positionals: ['inbox', 'serve'], values: { host: '127.0.0.1', port, secret: 'env' } },
+      parsed: { positionals: ['inbox', 'serve'], values: { host: '127.0.0.1', port, ['secret']: 'env' } },
       home,
       env: {},
       stdout: io.stdout,
