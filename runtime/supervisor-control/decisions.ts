@@ -24,71 +24,215 @@ import {
 import { defaultForge } from './binding.ts';
 import type { OutboxEntry, OutboxSink } from './types.ts';
 
+const HOME_ERROR = 'home must be a non-blank string without NUL bytes';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Plain data objects, including null-prototype dictionaries. Arrays and class instances are not plain. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function readOwn(record: object, key: string): unknown {
+  try {
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
+function describe(value: unknown): string {
+  try {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'number';
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+function safeText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '';
+  return describe(value);
+}
+
+function errorText(err: unknown): string {
+  try {
+    if (err instanceof Error) {
+      const message = err.message;
+      if (typeof message === 'string' && message) return message;
+      return String(err);
+    }
+  } catch {
+    return 'unknown';
+  }
+  return describe(err);
+}
+
+function assertHome(home: unknown): asserts home is string {
+  if (typeof home !== 'string' || home.trim() === '' || home.includes('\0')) {
+    throw new Error(HOME_ERROR);
+  }
+}
+
+function requireSupervisor(value: unknown): string {
+  if (typeof value !== 'string' || value.includes('\0')) {
+    throw new Error('supervisor must be a string without NUL bytes');
+  }
+  return assertSafeSupervisorName(value);
+}
+
+function asNote(value: unknown): ((line: string) => void | Promise<void>) | undefined {
+  return typeof value === 'function' ? value as (line: string) => void | Promise<void> : undefined;
+}
+
+function assertPlain(value: unknown, label: string): asserts value is Record<string, unknown> {
+  if (!isPlainObject(value)) throw new Error(`${label} must be a plain object`);
+}
+
+async function noteFailure(onNote: unknown, line: string): Promise<void> {
+  const note = asNote(onNote);
+  if (!note) return;
+  try {
+    await note(line);
+  } catch {
+    // best-effort logging must never stall execution
+  }
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') out.push(item);
+  }
+  return out;
+}
+
+function usableProject(project: unknown): project is ProjectRecord {
+  if (!isRecord(project)) return false;
+  const slug = readOwn(project, 'slug');
+  const owner = readOwn(project, 'owner');
+  const repo = readOwn(project, 'repo');
+  const checkout = readOwn(project, 'checkout');
+  if (typeof slug !== 'string' || slug.trim() === '' || slug.includes('\0')) return false;
+  if (typeof owner !== 'string' || owner.includes('\0')) return false;
+  if (typeof repo !== 'string' || repo.includes('\0')) return false;
+  if (typeof checkout !== 'string' || checkout.includes('\0')) return false;
+  return true;
+}
+
+function projectMatches(project: ProjectRecord, target: string): boolean {
+  return project.slug === target || `${project.owner}/${project.repo}` === target;
+}
+
 export async function emitToOutbox(
   outbox: OutboxSink | undefined,
   entries: OutboxEntry[],
   onNote?: (line: string) => void | Promise<void>,
 ): Promise<void> {
-  if (!outbox || !entries.length) return;
-  for (const entry of entries) {
+  const sink: unknown = outbox;
+  const list: unknown = entries;
+  if (!isRecord(sink) || typeof readOwn(sink, 'enqueue') !== 'function') return;
+  if (!Array.isArray(list) || list.length === 0) return;
+  const enqueue = readOwn(sink, 'enqueue') as (entry: unknown) => unknown;
+  for (const entry of list) {
+    if (!isRecord(entry)) continue;
+    const id = safeText(readOwn(entry, 'id')) || 'unknown';
     try {
-      await Promise.resolve(outbox.enqueue(entry));
+      await Promise.resolve(enqueue.call(sink, entry));
     } catch (err) {
-      const msg = oneLine(err instanceof Error ? err.message : String(err), 240);
-      try {
-        await onNote?.(`outbox enqueue failed (${entry.id}): ${msg}`);
-      } catch {
-        // best-effort logging must never stall execution
-      }
+      const msg = oneLine(errorText(err), 240);
+      await noteFailure(onNote, `outbox enqueue failed (${id}): ${msg}`);
     }
   }
-  if (outbox.flush) {
-    try {
-      await outbox.flush();
-    } catch (err) {
-      const msg = oneLine(err instanceof Error ? err.message : String(err), 240);
-      try {
-        await onNote?.(`outbox flush failed: ${msg}`);
-      } catch {
-        // best-effort logging must never stall execution
-      }
-    }
+  const flush = readOwn(sink, 'flush');
+  if (typeof flush !== 'function') return;
+  try {
+    await Promise.resolve(flush.call(sink));
+  } catch (err) {
+    const msg = oneLine(errorText(err), 240);
+    await noteFailure(onNote, `outbox flush failed: ${msg}`);
   }
 }
 
-function normalizeChannel(channel: string | undefined): string {
+function normalizeChannel(channel: unknown): string {
   const trimmed = typeof channel === 'string' ? channel.trim() : '';
   return trimmed || 'default';
 }
 
 function normalizeNowMs(raw: unknown): { now: number; nowIso: string } {
-  const candidate = typeof raw === 'number' && Number.isFinite(raw) ? raw : Date.now();
-  const date = new Date(candidate);
-  if (Number.isNaN(date.getTime())) {
+  try {
+    const candidate = typeof raw === 'number' && Number.isFinite(raw) ? raw : Date.now();
+    const date = new Date(candidate);
+    if (Number.isNaN(date.getTime())) {
+      const fallback = Date.now();
+      return { now: fallback, nowIso: new Date(fallback).toISOString() };
+    }
+    return { now: candidate, nowIso: date.toISOString() };
+  } catch {
     const fallback = Date.now();
     return { now: fallback, nowIso: new Date(fallback).toISOString() };
   }
-  return { now: candidate, nowIso: date.toISOString() };
+}
+
+function readNow(input: object): unknown {
+  const now = readOwn(input, 'now');
+  if (typeof now === 'function') {
+    try {
+      return now.call(input);
+    } catch {
+      return Date.now();
+    }
+  }
+  if (typeof now === 'number') return now;
+  return Date.now();
+}
+
+function optionalText(value: unknown): string | undefined {
+  return typeof value === 'string' && value ? value : undefined;
 }
 
 export function noticeOutboxEntries(pending: SupervisorNotice[]): OutboxEntry[] {
+  if (!Array.isArray(pending)) return [];
   const entries: OutboxEntry[] = [];
   for (const notice of pending) {
-    if (notice.kind !== 'ask' && notice.kind !== 'block') continue;
+    if (!isRecord(notice)) continue;
+    const id = readOwn(notice, 'id');
+    if (typeof id !== 'string' || id.trim() === '') continue;
+    const kind = readOwn(notice, 'kind');
+    if (kind !== 'ask' && kind !== 'block') continue;
+    const issue = readOwn(notice, 'issue');
+    const createdAt = readOwn(notice, 'createdAt');
+    const slug = optionalText(readOwn(notice, 'slug'));
+    const laneId = optionalText(readOwn(notice, 'laneId'));
+    const title = optionalText(readOwn(notice, 'title'));
+    const reason = optionalText(readOwn(notice, 'reason'));
+    const ask = readOwn(notice, 'ask');
     entries.push({
-      id: `notice:${notice.id}`,
-      channel: normalizeChannel(notice.channel),
-      kind: notice.kind,
+      id: `notice:${id}`,
+      channel: normalizeChannel(readOwn(notice, 'channel')),
+      kind,
       payload: {
-        noticeId: notice.id,
-        kind: notice.kind,
-        issue: notice.issue,
-        ...(notice.slug ? { slug: notice.slug } : {}),
-        ...(notice.laneId ? { laneId: notice.laneId } : {}),
-        ...(notice.title ? { title: notice.title } : {}),
-        ...(notice.reason ? { reason: notice.reason } : {}),
-        ...(notice.ask ? { ask: notice.ask } : {}),
-        createdAt: notice.createdAt,
+        noticeId: id,
+        kind,
+        ...(typeof issue === 'number' ? { issue } : {}),
+        ...(slug ? { slug } : {}),
+        ...(laneId ? { laneId } : {}),
+        ...(title ? { title } : {}),
+        ...(reason ? { reason } : {}),
+        ...(isRecord(ask) ? { ask } : {}),
+        ...(typeof createdAt === 'string' ? { createdAt } : {}),
       },
     });
   }
@@ -101,13 +245,15 @@ export async function recordPromoteSkip(
   onNote?: (line: string) => void | Promise<void>,
   supervisor?: string,
 ): Promise<void> {
-  const line = oneLine(reason, 500);
+  const line = oneLine(safeText(reason), 500);
   if (!line) return;
-  if (onNote) {
+  if (typeof onNote === 'function') {
     await onNote(line);
     return;
   }
-  const dir = join(supervisorDir(home, supervisor), 'logs');
+  assertHome(home);
+  const supervisorName = supervisor === undefined ? undefined : requireSupervisor(supervisor);
+  const dir = join(supervisorDir(home, supervisorName), 'logs');
   await mkdir(dir, { recursive: true });
   await appendFile(join(dir, 'supervisor.log'), `${line}\n`);
 }
@@ -117,48 +263,78 @@ export async function resolveActionProjects(
   action: { type: SupervisorAction['type']; project?: string; slug?: string; issue?: number },
   options: { supervisor?: string; onNote?: (line: string) => void | Promise<void> } = {},
 ): Promise<{ projects: ProjectRecord[]; skippedReason?: string }> {
-  const supName = options.supervisor === undefined ? DEFAULT_SUPERVISOR : assertSafeSupervisorName(options.supervisor);
-  const owned = await projectsForSupervisor(home, supName);
-  const rawProject = typeof action.project === 'string' ? action.project.trim() : '';
-  const rawSlug = typeof action.slug === 'string' ? action.slug.trim() : '';
-  const issueLabel =
-    typeof action.issue === 'number' && Number.isSafeInteger(action.issue) && action.issue > 0
-      ? ` #${action.issue}`
-      : '';
+  assertHome(home);
+  assertPlain(action, 'action');
+  assertPlain(options, 'options');
+  const supervisorRaw = readOwn(options, 'supervisor');
+  const supName = supervisorRaw === undefined ? DEFAULT_SUPERVISOR : requireSupervisor(supervisorRaw);
+  const onNote = asNote(readOwn(options, 'onNote'));
+  const listed = await projectsForSupervisor(home, supName);
+  const owned = (Array.isArray(listed) ? listed : []).filter(usableProject);
+  const rawProject = typeof readOwn(action, 'project') === 'string' ? (readOwn(action, 'project') as string).trim() : '';
+  const rawSlug = typeof readOwn(action, 'slug') === 'string' ? (readOwn(action, 'slug') as string).trim() : '';
+  const typeLabel = (() => {
+    const type = readOwn(action, 'type');
+    return typeof type === 'string' && type.trim() && !type.includes('\0') ? type.trim() : describe(type);
+  })();
+  const issue = readOwn(action, 'issue');
+  const issueLabel = typeof issue === 'number' && Number.isSafeInteger(issue) && issue > 0 ? ` #${issue}` : '';
 
   const refuse = async (reason: string): Promise<{ projects: ProjectRecord[]; skippedReason: string }> => {
     const sanitized = oneLine(reason, 500);
-    await recordPromoteSkip(home, sanitized, options.onNote, supName);
+    await recordPromoteSkip(home, sanitized, onNote, supName);
     return { projects: [], skippedReason: sanitized };
   };
 
   if (rawProject && rawSlug && rawProject !== rawSlug) {
-    const byProject = owned.filter((p) => p.slug === rawProject || `${p.owner}/${p.repo}` === rawProject);
-    const bySlug = owned.filter((p) => p.slug === rawSlug || `${p.owner}/${p.repo}` === rawSlug);
+    const byProject = owned.filter((project) => projectMatches(project, rawProject));
+    const bySlug = owned.filter((project) => projectMatches(project, rawSlug));
     if (byProject.length !== 1 || bySlug.length !== 1 || byProject[0].slug !== bySlug[0].slug) {
-      return refuse(`${action.type}${issueLabel} refused: conflicting project "${rawProject}" and slug "${rawSlug}"`);
+      return refuse(`${typeLabel}${issueLabel} refused: conflicting project "${rawProject}" and slug "${rawSlug}"`);
     }
   }
 
   const target = rawProject || rawSlug;
   if (target) {
-    const matches = owned.filter((p) => p.slug === target || `${p.owner}/${p.repo}` === target);
-    if (matches.length === 1) {
-      return { projects: matches };
-    }
-    if (matches.length > 1) {
-      return refuse(`${action.type}${issueLabel} refused: ambiguous project "${target}"`);
-    }
-    return refuse(`${action.type}${issueLabel} refused: project "${target}" is not owned by supervisor "${supName}"`);
+    const matches = owned.filter((project) => projectMatches(project, target));
+    if (matches.length === 1) return { projects: matches };
+    if (matches.length > 1) return refuse(`${typeLabel}${issueLabel} refused: ambiguous project "${target}"`);
+    return refuse(`${typeLabel}${issueLabel} refused: project "${target}" is not owned by supervisor "${supName}"`);
   }
 
   if (owned.length === 0) {
-    return refuse(`${action.type}${issueLabel} skipped: supervisor "${supName}" owns no projects`);
+    return refuse(`${typeLabel}${issueLabel} skipped: supervisor "${supName}" owns no projects`);
   }
-  if (owned.length === 1) {
-    return { projects: owned };
+  if (owned.length === 1) return { projects: owned };
+  return refuse(`${typeLabel}${issueLabel} refused: supervisor "${supName}" owns ${owned.length} projects; specify "project"`);
+}
+
+function decisionAction(action: object): {
+  type: 'unblock' | 'block';
+  issue: number;
+  reply: string;
+  by: string;
+  project?: string;
+  slug?: string;
+} | { skippedReason: string } {
+  const type = readOwn(action, 'type');
+  if (type !== 'unblock' && type !== 'block') {
+    return { skippedReason: `${describe(type)} skipped: action type must be unblock or block` };
   }
-  return refuse(`${action.type}${issueLabel} refused: supervisor "${supName}" owns ${owned.length} projects; specify "project"`);
+  const issue = readOwn(action, 'issue');
+  if (typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue <= 0) {
+    return { skippedReason: `${type} skipped: issue must be a positive safe integer` };
+  }
+  const project = readOwn(action, 'project');
+  const slug = readOwn(action, 'slug');
+  return {
+    type,
+    issue,
+    reply: safeText(readOwn(action, 'reply')),
+    by: safeText(readOwn(action, 'by')),
+    ...(typeof project === 'string' ? { project } : {}),
+    ...(typeof slug === 'string' ? { slug } : {}),
+  };
 }
 
 export async function applySessionDecision(
@@ -173,35 +349,56 @@ export async function applySessionDecision(
     outbox?: OutboxSink;
   },
 ): Promise<{ skippedReason?: string }> {
-  const scope = await resolveActionProjects(home, action, { supervisor: input.supervisor, onNote: input.onNote });
+  assertHome(home);
+  assertPlain(action, 'action');
+  assertPlain(input, 'input');
+  const parsed = decisionAction(action);
+  if ('skippedReason' in parsed) return parsed;
+  const supervisorRaw = readOwn(input, 'supervisor');
+  const supervisor = supervisorRaw === undefined ? undefined : requireSupervisor(supervisorRaw);
+  const onNote = asNote(readOwn(input, 'onNote'));
+  const scope = await resolveActionProjects(home, parsed, { supervisor, onNote });
   if (!scope.projects.length) return { skippedReason: scope.skippedReason };
-  const openForge = input.openForge ?? ((project: ProjectRecord) => defaultForge(home, project, input.env));
+  const openForgeRaw = readOwn(input, 'openForge');
+  if (openForgeRaw !== undefined && typeof openForgeRaw !== 'function') {
+    const reason = `${parsed.type} #${parsed.issue} skipped: openForge must be a function`;
+    await recordPromoteSkip(home, reason, onNote, supervisor);
+    return { skippedReason: reason };
+  }
+  const envRaw = readOwn(input, 'env');
+  const env = isPlainObject(envRaw) ? envRaw as NodeJS.ProcessEnv : undefined;
+  const openForge = typeof openForgeRaw === 'function'
+    ? openForgeRaw as (project: ProjectRecord) => Promise<LaneForge>
+    : (project: ProjectRecord) => defaultForge(home, project, env);
   const opened: Array<{ project: ProjectRecord; forge: LaneForge }> = [];
   let lastForgeError: unknown;
   for (const project of scope.projects) {
     try {
       const forge = await openForge(project);
-      opened.push({ project, forge });
+      if (!isRecord(forge) || typeof readOwn(forge, 'listIssues') !== 'function') {
+        lastForgeError = new Error('openForge returned an invalid forge');
+        continue;
+      }
+      opened.push({ project, forge: forge as LaneForge });
     } catch (err) {
       lastForgeError = err;
     }
   }
   if (!opened.length) {
-    const msg = oneLine(lastForgeError instanceof Error ? (lastForgeError.message || String(lastForgeError)) : String(lastForgeError), 240);
-    const reason = `${action.type} #${action.issue} skipped: openForge failed (${msg})`;
-    await recordPromoteSkip(home, reason, input.onNote, input.supervisor);
+    const msg = oneLine(errorText(lastForgeError), 240);
+    const reason = `${parsed.type} #${parsed.issue} skipped: openForge failed (${msg})`;
+    await recordPromoteSkip(home, reason, onNote, supervisor);
     return { skippedReason: reason };
   }
   const targetProject = opened[0].project;
-  const rawNow = typeof input.now === 'function' ? input.now() : typeof input.now === 'number' ? input.now : Date.now();
-  const { now, nowIso } = normalizeNowMs(rawNow);
-  const inbox = openSupervisorInbox(home, { now: () => now, supervisor: input.supervisor });
+  const { now, nowIso } = normalizeNowMs(readNow(input));
+  const inbox = openSupervisorInbox(home, { now: () => now, supervisor });
   const resolved = inbox.reply(
-    { issue: action.issue, slug: targetProject.slug },
+    { issue: parsed.issue, slug: targetProject.slug },
     {
-      reply: action.reply,
-      by: action.by,
-      action: action.type === 'unblock' ? 'resume' : 'block',
+      reply: parsed.reply,
+      by: parsed.by,
+      action: parsed.type === 'unblock' ? 'resume' : 'block',
       resolvedAt: nowIso,
     },
   );
@@ -209,87 +406,127 @@ export async function applySessionDecision(
   for (const { project, forge } of opened) {
     let projectApplied = false;
     if (resolved) {
-      const outcome = await applyInboxResolutions({
-        inbox,
-        forge,
-        slug: project.slug,
-        now,
-      });
-      projectApplied = outcome.resumed.includes(action.issue) || outcome.blocked.includes(action.issue);
-    } else if (action.type === 'unblock') {
-      projectApplied = await mirrorUnblock(forge, action);
+      try {
+        const outcome = await applyInboxResolutions({
+          inbox,
+          forge,
+          slug: project.slug,
+          now,
+        });
+        projectApplied = outcome.resumed.includes(parsed.issue) || outcome.blocked.includes(parsed.issue);
+      } catch (err) {
+        if (!isBenignForgeFailure(err)) throw err;
+        projectApplied = false;
+      }
+    } else if (parsed.type === 'unblock') {
+      projectApplied = await mirrorUnblock(forge, parsed);
     } else {
-      projectApplied = await mirrorBlock(forge, action);
+      projectApplied = await mirrorBlock(forge, parsed);
     }
     if (projectApplied) {
       applied = true;
-      const source = interventionSource(action.by);
+      const source = interventionSource(parsed.by);
       recordIntervention({
         stateDir: join(projectDir(home, project.slug), 'state'),
         category: 'decision',
-        ref: `#${action.issue}`,
-        reason: action.reply,
+        ref: `#${parsed.issue}`,
+        reason: parsed.reply,
         source,
-        kind: action.type === 'unblock' ? 'resume' : 'pause',
+        kind: parsed.type === 'unblock' ? 'resume' : 'pause',
         internalized: 'no',
         at: nowIso,
       });
-      if (action.type === 'block' || source === 'self') {
+      if (parsed.type === 'block' || source === 'self') {
         await appendDecisionEvent(home, project.slug, {
           at: nowIso,
-          verdict: action.type === 'unblock' ? 'resolve' : 'ask-owner',
-          ref: `#${action.issue}`,
-          reason: action.reply,
+          verdict: parsed.type === 'unblock' ? 'resolve' : 'ask-owner',
+          ref: `#${parsed.issue}`,
+          reason: parsed.reply,
         });
       }
     }
   }
   if (!applied && !resolved) {
-    throw new Error(`no pending supervisor notice for #${action.issue}`);
+    throw new Error(`no pending supervisor notice for #${parsed.issue}`);
   }
   const replyId = resolved
     ? `reply:${resolved.id}`
-    : `reply:${action.type}:${targetProject.slug}:${action.issue}`;
-  await emitToOutbox(input.outbox, [{
+    : `reply:${parsed.type}:${targetProject.slug}:${parsed.issue}`;
+  const outbox = readOwn(input, 'outbox');
+  await emitToOutbox(outbox as OutboxSink | undefined, [{
     id: replyId,
     channel: normalizeChannel(resolved?.channel),
     kind: 'reply',
     payload: {
-      issue: action.issue,
+      issue: parsed.issue,
       slug: targetProject.slug,
-      action: action.type,
-      by: action.by,
-      reply: action.reply,
+      action: parsed.type,
+      by: parsed.by,
+      reply: parsed.reply,
       ...(resolved ? { noticeId: resolved.id } : {}),
     },
-  }], input.onNote);
+  }], onNote);
   return {};
 }
 
-function interventionSource(by: string): 'owner' | 'external' | 'self' {
-  const normalized = by.trim().toLowerCase();
+function interventionSource(by: unknown): 'owner' | 'external' | 'self' {
+  const normalized = safeText(by).trim().toLowerCase();
   if (normalized === 'self') return 'self';
   if (normalized === 'external') return 'external';
   return 'owner';
 }
 
-async function mirrorUnblock(forge: LaneForge, action: Extract<SupervisorAction, { type: 'unblock' }>): Promise<boolean> {
-  const issue = (await forge.listIssues()).find((row) => row.number === action.issue && row.state === 'open');
-  if (!issue) return false;
+async function invokeForge(forge: object, method: string, args: unknown[]): Promise<boolean> {
+  const fn = readOwn(forge, method);
+  if (typeof fn !== 'function') return false;
+  try {
+    await Promise.resolve(Reflect.apply(fn, forge, args));
+    return true;
+  } catch (err) {
+    if (!isBenignForgeFailure(err)) throw err;
+    return false;
+  }
+}
+
+function isBenignForgeFailure(err: unknown): boolean {
+  return err instanceof TypeError || err instanceof RangeError || !(err instanceof Error);
+}
+
+async function findOpenIssue(forge: LaneForge, issue: number): Promise<{ number: number; labels: string[] } | null> {
+  if (!isRecord(forge) || typeof readOwn(forge, 'listIssues') !== 'function') return null;
+  let payload: unknown;
+  try {
+    payload = await Promise.resolve(Reflect.apply(readOwn(forge, 'listIssues') as (...args: unknown[]) => unknown, forge, []));
+  } catch (err) {
+    if (!isBenignForgeFailure(err)) throw err;
+    return null;
+  }
+  if (!Array.isArray(payload)) return null;
+  for (const row of payload) {
+    if (!isRecord(row)) continue;
+    if (readOwn(row, 'number') !== issue || readOwn(row, 'state') !== 'open') continue;
+    return { number: issue, labels: stringList(readOwn(row, 'labels')) };
+  }
+  return null;
+}
+
+async function mirrorUnblock(forge: LaneForge, action: { type: 'unblock' | 'block'; issue: number; by: string; reply: string }): Promise<boolean> {
+  const issue = await findOpenIssue(forge, action.issue);
+  if (!issue || !isRecord(forge)) return false;
   const toRemove = matchingLabels(issue.labels, ['blocked', 'ask']);
   if (!toRemove.length && hasLabel(issue.labels, 'go')) return false;
-  if (toRemove.length) await forge.removeLabels(issue.number, toRemove);
-  if (!hasLabel(issue.labels, 'go')) await forge.addLabels(issue.number, ['ss:go']);
-  await forge.comment(issue.number, `Resolved: ${action.by}\n${action.reply}`);
+  if (toRemove.length && !await invokeForge(forge, 'removeLabels', [issue.number, toRemove])) return false;
+  if (!hasLabel(issue.labels, 'go') && !await invokeForge(forge, 'addLabels', [issue.number, ['ss:go']])) return false;
+  if (!await invokeForge(forge, 'comment', [issue.number, `Resolved: ${action.by}\n${action.reply}`])) return false;
   return true;
 }
 
-async function mirrorBlock(forge: LaneForge, action: Extract<SupervisorAction, { type: 'block' }>): Promise<boolean> {
-  const issue = (await forge.listIssues()).find((row) => row.number === action.issue && row.state === 'open');
-  if (!issue) return false;
+async function mirrorBlock(forge: LaneForge, action: { type: 'unblock' | 'block'; issue: number; by: string; reply: string }): Promise<boolean> {
+  const issue = await findOpenIssue(forge, action.issue);
+  if (!issue || !isRecord(forge)) return false;
   const toRemove = matchingLabels(issue.labels, ['ask', 'wip', 'go']);
-  if (toRemove.length) await forge.removeLabels(issue.number, toRemove);
-  if (!hasLabel(issue.labels, 'blocked')) await forge.addLabels(issue.number, ['ss:blocked']);
-  await forge.comment(issue.number, `Resolved: ${action.by}\n${action.reply}`);
+  if (toRemove.length && !await invokeForge(forge, 'removeLabels', [issue.number, toRemove])) return false;
+  if (!hasLabel(issue.labels, 'blocked') && !await invokeForge(forge, 'addLabels', [issue.number, ['ss:blocked']])) return false;
+  if (!await invokeForge(forge, 'comment', [issue.number, `Resolved: ${action.by}\n${action.reply}`])) return false;
   return true;
 }
