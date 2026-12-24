@@ -225,14 +225,23 @@ test('clipRedacted guards max <= 0, non-number max, non-finite max, fractional m
   assert.equal(clipRedacted('hello world', -5), '');
   assert.equal(clipRedacted('hello world', -0), '');
   assert.equal(clipRedacted('hello world', Number.NEGATIVE_INFINITY), '');
-  assert.equal(clipRedacted('hello world', /** @type {any} */ ('5')), '');
-  assert.equal(clipRedacted('hello world', /** @type {any} */ (null)), '');
   assert.equal(clipRedacted('hello world', 0.5), '');
   assert.equal(clipRedacted('abcdef', 3.9), 'def');
 
   const long = 'a'.repeat(2500);
-  assert.equal(clipRedacted(long, Number.NaN), '');
-  assert.equal(clipRedacted(long, Number.POSITIVE_INFINITY).length, 2500);
+  assert.equal(clipRedacted(long, /** @type {any} */ ('5')), 'a'.repeat(2000));
+  assert.equal(clipRedacted(long, /** @type {any} */ (null)), 'a'.repeat(2000));
+  assert.equal(clipRedacted(long, /** @type {any} */ (undefined)), 'a'.repeat(2000));
+  assert.equal(clipRedacted(long, Number.NaN), 'a'.repeat(2000));
+  assert.equal(clipRedacted(`  ${long}\r\n  `, Number.POSITIVE_INFINITY), long);
+  assert.equal(clipRedacted(/** @type {any} */ (null), Number.NaN), '');
+
+  const token = 'ghp_' + 'ABCDEFGHIJKLMNOP';
+  const noisy = `${'x'.repeat(1980)} ${token}`;
+  const clipped = clipRedacted(noisy, Number.NaN);
+  assert.equal(clipped.length <= 2000, true);
+  assert.match(clipped, /\[redacted\]/);
+  assert.doesNotMatch(clipped, /ABCDEFGHIJKLMNOP/);
 
   // '😀' is a UTF-16 surrogate pair (\uD83D\uDE00, length 2)
   assert.equal(clipRedacted('a😀', 1), '');
@@ -248,10 +257,14 @@ test('oneLine guards max <= 0, NaN, Infinity, and fractional max', () => {
   assert.equal(oneLine('hello\n  world', Number.NEGATIVE_INFINITY), '');
   assert.equal(oneLine('hello\n  world', 0.5), '');
   assert.equal(oneLine('hello\n  world', 5.9), 'world');
+  assert.equal(oneLine('hello\n  world', Number.NaN), 'hello world');
+  assert.equal(oneLine(/** @type {any} */ (1), 20), '');
 
   const long = 'a'.repeat(400);
-  assert.equal(oneLine(long, Number.NaN), '');
-  assert.equal(oneLine(long, Number.POSITIVE_INFINITY).length, 400);
+  assert.equal(oneLine(long, Number.NaN), 'a'.repeat(240));
+  assert.equal(oneLine(long, /** @type {any} */ (null)), 'a'.repeat(240));
+  assert.equal(oneLine(long, /** @type {any} */ ('240')), 'a'.repeat(240));
+  assert.equal(oneLine(`  ${long}  `, Number.POSITIVE_INFINITY), long);
 });
 
 test('redactDiff normalizes backslashes, repeated slashes, and dot segments in diff paths', () => {
@@ -378,6 +391,18 @@ test('redaction and signature helpers guard non-string inputs and malformed sens
   assert.equal(redactDiff(diff, 'secrets'), diff);
   assert.equal(redactDiff(diff, { length: 1, 0: 'secrets' }), diff);
   assert.equal(redactDiff(diff, [null, undefined, 1, false, {}, 'secrets']), diff);
+
+  const secretLine = `+const header = "${AUTH_SCHEME} leaked_value";`;
+  const secretDiff = [
+    'diff --git a/src/app.ts b/src/app.ts',
+    '@@ -1 +1 @@',
+    secretLine,
+  ].join('\n');
+  for (const paths of [null, undefined, 'secrets', [null, 1, false]]) {
+    const out = redactDiff(secretDiff, paths);
+    assert.match(out, /\[redacted\]/);
+    assert.doesNotMatch(out, /leaked_value/);
+  }
 
   const sensitive = [
     'diff --git a/secrets/prod.env b/secrets/prod.env',
