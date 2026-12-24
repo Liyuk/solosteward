@@ -25,23 +25,52 @@ export type WebhookFetch = (
 
 export type ChannelWebhookConfig = string | { url: string; headers?: Record<string, string> };
 
+const HEADER_UNSAFE = /[\0\r\n]/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  let proto: unknown;
+  try {
+    proto = Object.getPrototypeOf(value);
+  } catch {
+    return false;
+  }
+  return proto === Object.prototype || proto === null;
+}
+
+function requireHome(home: unknown): string {
+  if (typeof home !== 'string' || home.includes('\0') || home.trim() === '') {
+    throw new TypeError('home must be a non-empty string without NUL');
+  }
+  return home.trim();
+}
+
+function assertPlainOptions(options: unknown): void {
+  if (!isPlainObject(options)) throw new TypeError('options must be a plain object');
+}
+
+function assertFetch(fetchImpl: unknown): void {
+  if (fetchImpl !== undefined && typeof fetchImpl !== 'function') {
+    throw new TypeError('options.fetch must be a function');
+  }
+}
+
 function parseChannelConfig(raw: unknown): { url: string; headers?: Record<string, string> } | null {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     return trimmed ? { url: trimmed } : null;
   }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const row = raw as Record<string, unknown>;
-  const url = typeof row.url === 'string' ? row.url.trim() : '';
+  if (!isPlainObject(raw)) return null;
+  const url = typeof raw.url === 'string' ? raw.url.trim() : '';
   if (!url) return null;
   let headers: Record<string, string> | undefined;
-  if (row.headers && typeof row.headers === 'object' && !Array.isArray(row.headers)) {
+  if (isPlainObject(raw.headers)) {
     const cleanHeaders = Object.create(null) as Record<string, string>;
     let headerCount = 0;
-    for (const [k, v] of Object.entries(row.headers as Record<string, unknown>)) {
+    for (const [k, v] of Object.entries(raw.headers)) {
       if (typeof v !== 'string') continue;
       const key = k.trim();
-      if (!key || /[\r\n]/.test(k) || /[\r\n]/.test(v)) continue;
+      if (!key || HEADER_UNSAFE.test(k) || HEADER_UNSAFE.test(key) || HEADER_UNSAFE.test(v)) continue;
       cleanHeaders[key] = v;
       headerCount += 1;
     }
@@ -69,12 +98,44 @@ function buildWebhookAdapter(
   return createWebhookAdapter(config.url, {
     headers: config.headers,
     timeoutMs: normalizeTimeoutMs(options.timeoutMs),
-    ...(options.fetch ? { fetch: options.fetch as unknown as typeof globalThis.fetch } : {}),
+    ...(typeof options.fetch === 'function' ? { fetch: options.fetch as unknown as typeof globalThis.fetch } : {}),
   });
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+function readOwnEnvString(env: unknown, key: string): string {
+  if (env !== process.env && !isPlainObject(env)) return '';
+  try {
+    const record = env as Record<string, unknown>;
+    if (!Object.hasOwn(record, key)) return '';
+    const value = record[key];
+    return typeof value === 'string' ? value.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function thrownMessage(err: unknown): string {
+  try {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'symbol') return Symbol.prototype.toString.call(err);
+    if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint' || typeof err === 'undefined') {
+      return String(err);
+    }
+    if (err === null) return 'null';
+    let isErr = false;
+    try {
+      isErr = err instanceof Error;
+    } catch {
+      isErr = false;
+    }
+    if (isErr) {
+      const message = (err as Error).message;
+      return typeof message === 'string' ? message : 'Error';
+    }
+    return Object.prototype.toString.call(err);
+  } catch {
+    return 'unknown error';
+  }
 }
 
 async function readSupervisorConfigObject(path: string): Promise<Record<string, unknown> | null> {
@@ -86,11 +147,8 @@ async function readSupervisorConfigObject(path: string): Promise<Record<string, 
   }
 }
 
-async function emitNote(
-  onNote: ((line: string) => void | Promise<void>) | undefined,
-  line: string,
-): Promise<void> {
-  if (!onNote) return;
+async function emitNote(onNote: unknown, line: string): Promise<void> {
+  if (typeof onNote !== 'function') return;
   try {
     await onNote(line);
   } catch {
@@ -106,9 +164,13 @@ async function tryBuildWebhookAdapter(
   try {
     return buildWebhookAdapter(config, options);
   } catch (err) {
-    const safeLabel = oneLine(label, 120);
-    const reason = oneLine(err instanceof Error ? err.message : String(err), 240);
-    await emitNote(options.onNote, `skipping invalid webhook URL (${safeLabel}): ${reason}`);
+    try {
+      const safeLabel = oneLine(label, 120);
+      const reason = oneLine(thrownMessage(err), 240);
+      await emitNote(options?.onNote, `skipping invalid webhook URL (${safeLabel}): ${reason}`);
+    } catch {
+      // note formatting must never throw
+    }
     return null;
   }
 }
@@ -161,26 +223,31 @@ export async function loadWebhookAdapters(
     onNote?: (line: string) => void | Promise<void>;
   } = {},
 ): Promise<OutboxAdapterMap> {
+  const normalizedHome = requireHome(home);
+  assertPlainOptions(options);
+  assertFetch(options.fetch);
   const supervisor = normalizeSupervisor(options.supervisor);
   const normalizedOptions = {
-    ...options,
+    fetch: options.fetch,
     timeoutMs: normalizeTimeoutMs(options.timeoutMs),
+    supervisor,
+    onNote: options.onNote,
   };
   const adapters = Object.create(null) as OutboxAdapterMap;
-  const baseRow = await readSupervisorConfigObject(supervisorConfigPath(home, DEFAULT_SUPERVISOR));
+  const baseRow = await readSupervisorConfigObject(supervisorConfigPath(normalizedHome, DEFAULT_SUPERVISOR));
   if (baseRow) {
     await applyConfigLayer(baseRow, adapters, normalizedOptions);
   }
 
   if (supervisor !== undefined && supervisor !== DEFAULT_SUPERVISOR) {
-    const overrideRow = await readSupervisorConfigObject(supervisorConfigPath(home, supervisor));
+    const overrideRow = await readSupervisorConfigObject(supervisorConfigPath(normalizedHome, supervisor));
     if (overrideRow) {
       await applyConfigLayer(overrideRow, adapters, normalizedOptions);
     }
   }
 
-  const solostewardWebhookUrl = typeof env.SOLOSTEWARD_WEBHOOK_URL === 'string' ? env.SOLOSTEWARD_WEBHOOK_URL.trim() : '';
-  const roundtableWebhookUrl = typeof env.ROUNDTABLE_WEBHOOK_URL === 'string' ? env.ROUNDTABLE_WEBHOOK_URL.trim() : '';
+  const solostewardWebhookUrl = readOwnEnvString(env, 'SOLOSTEWARD_WEBHOOK_URL');
+  const roundtableWebhookUrl = readOwnEnvString(env, 'ROUNDTABLE_WEBHOOK_URL');
   const envWebhookUrl = solostewardWebhookUrl || roundtableWebhookUrl;
   if (envWebhookUrl) {
     const envVarName = solostewardWebhookUrl ? 'SOLOSTEWARD_WEBHOOK_URL' : 'ROUNDTABLE_WEBHOOK_URL';
@@ -204,9 +271,12 @@ export function createDefaultOutboxSink(
     onNote?: (line: string) => void | Promise<void>;
   } = {},
 ): OutboxSink {
+  const normalizedHome = requireHome(home);
+  assertPlainOptions(options);
+  assertFetch(options.fetch);
   const supervisor = normalizeSupervisor(options.supervisor);
   const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
-  const outbox = openOutbox(outboxPath(home, supervisor), {
+  const outbox = openOutbox(outboxPath(normalizedHome, supervisor), {
     now: options.now,
     supervisor,
   });
@@ -215,7 +285,7 @@ export function createDefaultOutboxSink(
       return outbox.enqueue(input);
     },
     async flush() {
-      const adapters = await loadWebhookAdapters(home, options.env, {
+      const adapters = await loadWebhookAdapters(normalizedHome, options.env, {
         fetch: options.fetch,
         timeoutMs,
         supervisor,
