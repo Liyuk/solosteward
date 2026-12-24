@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import {
   weeklyUsagePauseReason,
@@ -34,8 +34,10 @@ export function heartbeatStatePath(workspace: string): string {
 
 export async function countStartsLastHour(workspace: string, nowMs = Date.now()): Promise<number> {
   if (!Number.isFinite(nowMs)) return 0;
+  if (typeof workspace !== 'string' || workspace.trim().length === 0) return 0;
+  const trimmedWorkspace = workspace.trim();
   try {
-    const text = await readFile(supervisedStartsPath(workspace), 'utf8');
+    const text = await readFile(supervisedStartsPath(trimmedWorkspace), 'utf8');
     return text
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -111,7 +113,7 @@ export function formatHeartbeatBody(input: {
     && input.claimedIssue > 0
     ? String(input.claimedIssue)
     : 'idle';
-  const usage = weeklyUsagePauseReason(input.usage.percent, input.usagePausePercent, input.paused);
+  const usage = weeklyUsagePauseReason(input.usage?.percent ?? null, input.usagePausePercent, input.paused);
   return [
     `pin: ${pin}`,
     `last_poll: ${lastPoll}`,
@@ -136,7 +138,9 @@ export async function maybeWriteHeartbeat(
     || !ctx.forge?.updateIssueBody
   ) return;
 
-  const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(ctx.workspace);
+  const workspace = ctx.workspace.trim();
+  const workspaceKey = resolve(workspace);
+  const firstCycle = ctx.heartbeatFirstCycle ?? !seenWorkspaces.has(workspaceKey);
 
   const nowMs = cycle?.at instanceof Date ? cycle.at.getTime() : Number.NaN;
   if (!Number.isFinite(nowMs)) {
@@ -144,19 +148,23 @@ export async function maybeWriteHeartbeat(
     return;
   }
   if (!firstCycle) {
-    const lastMs = await readHeartbeatTimestamp(ctx.workspace);
+    const lastMs = await readHeartbeatTimestamp(workspace);
     if (lastMs !== null && lastMs <= nowMs && nowMs - lastMs < HEARTBEAT_THROTTLE_MS) return;
   }
 
   let pin = 'none';
-  if (ctx.entryPath) {
+  if (typeof ctx.entryPath === 'string' && ctx.entryPath.trim().length > 0) {
     try {
-      pin = (await readActiveSha(releasesRootForEntry(ctx.entryPath))) ?? 'none';
+      pin = (await readActiveSha(releasesRootForEntry(ctx.entryPath.trim()))) ?? 'none';
     } catch {
       pin = 'none';
     }
   }
-  const startsLastHour = await countStartsLastHour(ctx.workspace, nowMs);
+  const startsLastHour = await countStartsLastHour(workspace, nowMs);
+  const configuredPause = ctx.settings.limits?.usagePausePercent;
+  const usagePausePercent = typeof configuredPause === 'number' && Number.isFinite(configuredPause)
+    ? configuredPause
+    : 90;
   const body = formatHeartbeatBody({
     pin,
     at: cycle.at,
@@ -164,14 +172,14 @@ export async function maybeWriteHeartbeat(
     claimedIssue: cycle.claimedIssue,
     usage: cycle.usage,
     paused: cycle.paused,
-    usagePausePercent: ctx.settings.limits?.usagePausePercent ?? 90,
+    usagePausePercent,
     startsLastHour,
   });
 
   try {
     await ctx.forge.updateIssueBody(issueNumber, body);
-    seenWorkspaces.add(ctx.workspace);
-    await writeHeartbeatTimestamp(ctx.workspace, cycle.at);
+    seenWorkspaces.add(workspaceKey);
+    await writeHeartbeatTimestamp(workspace, cycle.at);
   } catch (err) {
     const msg = oneLine(String(err instanceof Error ? err.message : err));
     (ctx.stderr ?? process.stderr).write(`solosteward: heartbeat edit failed: ${msg}\n`);
