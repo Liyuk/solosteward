@@ -4,11 +4,13 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  RUNTIME_DIR,
   checkConfigFiles,
   e2eTable,
   harnessTable,
   imTables,
   intakeTable,
+  readJson,
   tightenAutonomy,
   validateE2e,
   validateIm,
@@ -250,5 +252,162 @@ test('tightenAutonomy rejects non-plain-object host and trims comma-separated li
   const { host, ignored } = tightenAutonomy(defaults, {}, ['kinds= merge ,   , deploy-prod ']);
   assert.deepEqual(host, { kinds: ['merge'] });
   assert.deepEqual(ignored, ['kinds:deploy-prod']);
+});
+
+const assertDescriptive = (fn, pattern) => {
+  assert.throws(fn, (err) => {
+    assert.equal(err instanceof Error, true);
+    assert.equal(err instanceof TypeError, false, `expected descriptive Error, got TypeError: ${err.message}`);
+    assert.match(err.message, pattern);
+    return true;
+  });
+};
+
+test('readJson and writeJson reject non-string, blank, and NUL paths', async () => {
+  for (const bad of [null, undefined, 42, true, {}, [], '', '   ', 'cfg\0.json', 'a\0b']) {
+    await assert.rejects(() => readJson(bad, {}), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, /file must be a non-empty string without NUL/);
+      return true;
+    });
+    await assert.rejects(() => writeJson(bad, { ok: true }), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, /file must be a non-empty string without NUL/);
+      return true;
+    });
+  }
+});
+
+test('readJson guards non-object throws before reading .code and still honors ENOENT fallbacks', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-init-read-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const missing = join(dir, 'missing.json');
+  const broken = join(dir, 'broken.json');
+  writeFileSync(broken, '{');
+
+  assert.deepEqual(await readJson(missing, { fallback: true }), { fallback: true });
+  await assert.rejects(() => readJson(missing), (err) => err && err.code === 'ENOENT');
+  await assert.rejects(() => readJson(broken), /not valid JSON/);
+
+  const enoent = Object.assign(new Error('missing'), { code: 'ENOENT' });
+  assert.deepEqual(await readJson('virtual.json', { ok: 1 }, async () => { throw enoent; }), { ok: 1 });
+  assert.deepEqual(await readJson('virtual.json', { ok: 1 }, async () => { throw { code: 'ENOENT' }; }), { ok: 1 });
+
+  for (const thrown of [null, undefined, 'boom', 1, Symbol('x')]) {
+    await assert.rejects(() => readJson('virtual.json', { ok: 1 }, async () => { throw thrown; }), (err) => err === thrown);
+  }
+  await assert.rejects(() => readJson('virtual.json', undefined, 'not-a-reader'), /readJson reader must be a function/);
+});
+
+test('writeJson does not write literal undefined and rejects circular values without a TypeError', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-init-write-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = join(dir, 'cfg.json');
+  const circular = {};
+  circular.self = circular;
+  await assert.rejects(() => writeJson(target, circular), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /non-JSON-serializable/);
+    return true;
+  });
+  assert.equal(readdirSync(dir).length, 0);
+});
+
+test('harnessTable rejects non-string specs and blank role names, and ignores inherited family keys', () => {
+  for (const bad of [null, undefined, 'developer=native', { 0: 'developer=native' }, [1], ['developer=native', null]]) {
+    assertDescriptive(() => harnessTable(shipped, bad), /harness specs must be an array of strings/);
+  }
+  for (const bad of ['=native', '   =native', '\t=native']) {
+    assertDescriptive(() => harnessTable(shipped, [bad]), /role spec must be role=/);
+  }
+  const families = Object.create(null);
+  families.developer = { family: 'execution' };
+  const table = harnessTable({ ...shipped, families }, ['developer=dispatch:pi:tokenarmy/example-execution-model']);
+  assert.equal(table.roles.developer.family, 'haiku');
+});
+
+test('intakeTable rejects non-string specs and malformed existing source entries', () => {
+  for (const bad of [null, 'gh=./gh.mjs', [1], ['gh=./gh.mjs', null]]) {
+    assertDescriptive(() => intakeTable({ sources: [] }, bad), /intake specs must be an array of strings/);
+  }
+  for (const badSource of [null, 'gh', { name: '   ', module: './gh.mjs' }, { name: 'gh', module: 1 }]) {
+    assertDescriptive(() => intakeTable({ sources: [badSource] }, []), /each intake source needs a name and a module/);
+  }
+});
+
+test('imTables and validateIm reject bad options, non-string specs, and prototype keys without TypeError', () => {
+  const base = { channels: {}, routes: {} };
+  for (const bad of [null, undefined, 'opts', 1, []]) {
+    assertDescriptive(() => imTables(base, bad), /IM options must be a plain object/);
+  }
+  for (const bad of [null, 'ops=webhook:OPS_URL', [1], ['ops=webhook:OPS_URL', null]]) {
+    assertDescriptive(() => imTables(base, { channels: bad }), /IM channel specs must be an array of strings/);
+    assertDescriptive(() => imTables(base, { routes: bad }), /IM route specs must be an array of strings/);
+  }
+  assertDescriptive(() => imTables(base, { channels: ['   =webhook:OPS_URL'] }), /IM channel must be name=/);
+  assertDescriptive(() => imTables(base, { routes: ['   =ops'] }), /IM route must be subtype=channel/);
+  for (const key of ['__proto__', 'constructor', 'prototype']) {
+    assertDescriptive(() => validateIm({ channels: { [key]: { type: 'webhook', urlEnv: 'OPS_URL' } }, routes: {} }), /invalid IM channel key/);
+    assertDescriptive(() => validateIm({ channels: {}, routes: { [key]: ['ops'] } }), /invalid IM route key/);
+  }
+  assertDescriptive(() => validateIm({ channels: {}, routes: { digest: ['', 'ops'] } }), /must be an array of channel names/);
+  assertDescriptive(() => validateIm({ channels: {}, routes: { nope: ['ops'] } }), /unknown subtype/);
+});
+
+test('e2eTable rejects nullish and non-plain options', () => {
+  const table = { e2e: { command: null, timeoutMs: 1000 } };
+  for (const bad of [null, undefined, 'opts', 1, []]) {
+    assertDescriptive(() => e2eTable(table, bad), /e2e options must be a plain object/);
+  }
+  assert.equal(e2eTable(table, {}).e2e.timeoutMs, 1000);
+});
+
+test('tightenAutonomy rejects non-plain defaults, non-string specs, and blank keys', () => {
+  for (const bad of [null, undefined, 'defaults', 1, []]) {
+    assertDescriptive(() => tightenAutonomy(bad, {}, []), /autonomy defaults must be a plain object/);
+  }
+  for (const bad of [null, 'notifyTtlDays=1', [1], ['notifyTtlDays=1', null]]) {
+    assertDescriptive(() => tightenAutonomy(defaults, {}, bad), /autonomy specs must be an array of strings/);
+  }
+  for (const bad of ['=1', '   =1', '\t=1']) {
+    assertDescriptive(() => tightenAutonomy(defaults, {}, [bad]), /invalid autonomy key/);
+  }
+  const inherited = Object.create({ notifyTtlDays: 1 });
+  Object.assign(inherited, defaults);
+  assertDescriptive(() => tightenAutonomy(inherited, {}, ['notifyTtlDays=1']), /autonomy defaults must be a plain object/);
+});
+
+test('checkConfigFiles defaults options, rejects bad paths, and formats non-Error throws', async () => {
+  const files = await checkConfigFiles();
+  assert.ok(files.every((f) => f.ok), JSON.stringify(files));
+
+  for (const bad of [null, 'opts', 1, []]) {
+    await assert.rejects(() => checkConfigFiles(bad), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, /config check options must be a plain object/);
+      return true;
+    });
+  }
+  await assert.rejects(() => checkConfigFiles({}, 'not-a-reader'), /config check reader must be a function/);
+
+  for (const [key, sample] of [['runtimeDir', ''], ['workspace', '   '], ['autonomyHost', 'host\0.json'], ['runtimeDir', 1], ['workspace', null]]) {
+    await assert.rejects(() => checkConfigFiles({ [key]: sample }), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, new RegExp(`${key} must be a non-empty string without NUL`));
+      return true;
+    });
+  }
+
+  const e2ePath = join(RUNTIME_DIR, 'e2e.config.json');
+  const thrown = [`broken ${e2ePath}`, null, { message: e2ePath }, Symbol('boom')];
+  for (const value of thrown) {
+    const results = await checkConfigFiles({}, async () => { throw value; });
+    const e2e = results.find((f) => f.file === 'runtime/e2e.config.json');
+    assert.equal(e2e.ok, false);
+    assert.equal(typeof e2e.message, 'string');
+    assert.doesNotMatch(e2e.message, /\0/);
+    if (typeof value === 'string') assert.equal(e2e.message, 'broken runtime/e2e.config.json');
+    else assert.doesNotThrow(() => e2e.message.replaceAll('x', 'y'));
+  }
 });
 
