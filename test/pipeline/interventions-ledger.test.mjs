@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { openInterventions, recordIntervention } from '../../runtime/interventions.ts';
+import { legacyStateDir } from '../../runtime/state-dir.ts';
 import { runLaneCycle } from '../../runtime/lanes.ts';
 import { defaultProjectConfig } from '../../runtime/project-config.ts';
 import { addProject, emptyState, projectDir } from '../../runtime/registry.ts';
@@ -525,6 +528,193 @@ test('recordIntervention falls back on blank/invalid at and blank key, and sanit
     assert.equal('followUp' in entries[1], false);
     assert.equal(entries[2].followUp, 'ok follow-up');
   } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+function validEntry(ref = '#1') {
+  return {
+    at: '2026-12-11T23:20:00.000Z',
+    category: 'decision',
+    ref,
+    reason: 'path guard check',
+    internalized: 'no',
+    source: 'owner',
+  };
+}
+
+test('openInterventions rejects non-plain options and blank/NUL/non-string root or stateDir, and trims padded paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-iv-root-'));
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-statedir-'));
+  try {
+    for (const bad of [null, 1, 'x', true, [], () => {}]) {
+      assert.throws(
+        () => openInterventions(root, bad),
+        { name: 'TypeError', message: /options must be a plain object/ },
+      );
+    }
+
+    for (const bad of [undefined, null, 1, '', '   ', '\t\n', 'dir\0name', '\0']) {
+      assert.throws(
+        () => openInterventions(bad),
+        { name: 'TypeError', message: /root must be a non-empty string without NUL/ },
+      );
+      assert.throws(
+        () => openInterventions(bad, {}),
+        { name: 'TypeError', message: /root must be a non-empty string without NUL/ },
+      );
+      assert.throws(
+        () => openInterventions(bad, { stateDir: undefined }),
+        { name: 'TypeError', message: /root must be a non-empty string without NUL/ },
+      );
+    }
+
+    for (const bad of [null, 1, false, '', '   ', '\t', 'ok\0dir', { toString() { return stateDir; } }]) {
+      assert.throws(
+        () => openInterventions('', { stateDir: bad }),
+        { name: 'TypeError', message: /stateDir must be a non-empty string without NUL/ },
+      );
+    }
+
+    const viaStateDir = openInterventions('not-used', { stateDir: ` ${stateDir} ` });
+    const paddedState = viaStateDir.append(validEntry('#2'), { key: 'pad-state' });
+    assert.equal(paddedState.added, true);
+    assert.equal(existsSync(join(stateDir, 'interventions.jsonl')), true);
+
+    const viaRoot = openInterventions(` ${root} `);
+    const paddedRoot = viaRoot.append(validEntry('#3'), { key: 'pad-root' });
+    assert.equal(paddedRoot.added, true);
+    assert.equal(existsSync(join(legacyStateDir(root), 'interventions.jsonl')), true);
+
+    const explicitUndefined = openInterventions(` ${root} `, { stateDir: undefined });
+    const again = explicitUndefined.append(validEntry('#4'), { key: 'pad-root-2' });
+    assert.equal(again.added, true);
+    assert.equal(existsSync(join(legacyStateDir(root.trim()), 'interventions.jsonl')), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('append accepts ss: refs, rejects control-character refs, and treats null options as a missing key', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-ref-'));
+  try {
+    const ledger = openInterventions(stateDir, { stateDir });
+    const base = validEntry('#8');
+    const refError = {
+      name: 'TypeError',
+      message: 'ref must be #<n>, patch:<tag>, ss:<command>, rt:<command>, or none',
+    };
+
+    for (const ref of ['ss:advance', 'rt:advance', 'ss:tier-approve', 'patch:tag/ok', 'none']) {
+      const res = ledger.append({ ...base, ref }, { key: `ok-${ref}` });
+      assert.equal(res.added, true, ref);
+    }
+
+    for (const ref of [
+      'ss:',
+      'rt:',
+      'patch:',
+      'ss:foo bar',
+      'rt:foo\nbar',
+      'patch:a\tb',
+      'ss:bad\x00',
+      'rt:bad\x1f',
+      'patch:bad\x7f',
+      'ss:\x00cmd',
+    ]) {
+      assert.throws(() => ledger.append({ ...base, ref }, { key: `bad-${ref}` }), refError);
+    }
+
+    for (const badOptions of [null, 1, 'x', true]) {
+      assert.throws(
+        () => ledger.append(base, badOptions),
+        (err) => {
+          assert.equal(err.name, 'TypeError');
+          assert.match(err.message, /key must be a non-empty string/);
+          assert.doesNotMatch(err.message, /destructure/);
+          return true;
+        },
+      );
+    }
+
+    const { entries, skipped } = ledger.entries();
+    assert.deepEqual(skipped, []);
+    assert.deepEqual(
+      entries.map((e) => e.ref),
+      ['ss:advance', 'rt:advance', 'ss:tier-approve', 'patch:tag/ok', 'none'],
+    );
+
+    const file = join(stateDir, 'interventions.jsonl');
+    const loaded = {
+      v: 1,
+      id: 'iv:ss-load',
+      at: '2026-12-11T23:21:00.000Z',
+      category: 'decision',
+      ref: 'ss:load-ok',
+      reason: 'loaded ss ref',
+      internalized: 'yes',
+      source: 'self',
+    };
+    const nulRef = { ...loaded, id: 'iv:nul-ref', ref: 'rt:bad\u0000' };
+    writeFileSync(file, `${JSON.stringify(loaded)}\n${JSON.stringify(nulRef)}\n`, { flag: 'a' });
+    const reread = ledger.entries();
+    assert.equal(reread.entries.some((e) => e.ref === 'ss:load-ok'), true);
+    assert.equal(reread.entries.some((e) => e.id === 'iv:nul-ref'), false);
+    assert.ok(reread.skipped.length >= 1);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('recordIntervention returns null for nullish, non-object, array, and blank/NUL stateDir without writing files', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'rt-iv-record-cwd-'));
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-record-ok-'));
+  const helper = join(scratch, 'check.mjs');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'runtime/interventions.ts')).href;
+  try {
+    for (const bad of [null, undefined, 'x', 1, false, Symbol('s'), 1n, []]) {
+      assert.equal(recordIntervention(bad), null);
+    }
+    writeFileSync(helper, `
+      import { readdirSync } from 'node:fs';
+      import { recordIntervention } from ${JSON.stringify(moduleUrl)};
+      const stateDir = process.argv[2];
+      if (recordIntervention({ category: 'decision', ref: '#1', source: 'owner' }) !== null) {
+        throw new Error('missing stateDir should return null');
+      }
+      for (const badDir of ['', '   ', '\\t\\n', 'dir\\0name', 1, null, false]) {
+        const res = recordIntervention({
+          stateDir: badDir,
+          category: 'decision',
+          ref: '#1',
+          reason: 'should not persist',
+          source: 'owner',
+          key: 'bad',
+        });
+        if (res !== null) throw new Error('expected null for stateDir ' + JSON.stringify(String(badDir)));
+      }
+      const written = readdirSync('.').filter((name) => name !== 'check.mjs');
+      if (written.length !== 0) throw new Error('wrote files: ' + written.join(','));
+      const saved = recordIntervention({
+        stateDir: ' ' + stateDir + ' ',
+        category: 'decision',
+        ref: 'ss:advance',
+        reason: 'padded state dir',
+        source: 'self',
+        at: '2026-12-11T23:30:00.000Z',
+        key: 'pad-record',
+      });
+      if (!saved || !saved.added) throw new Error('expected padded stateDir to persist');
+    `);
+    const run = spawnSync(process.execPath, [helper, stateDir], { cwd: scratch, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    assert.equal(existsSync(join(scratch, 'interventions.jsonl')), false);
+    const rows = readLedger(join(stateDir, 'interventions.jsonl'));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].ref, 'ss:advance');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
     rmSync(stateDir, { recursive: true, force: true });
   }
 });

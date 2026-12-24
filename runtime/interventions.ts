@@ -7,7 +7,7 @@ const CATEGORIES = ['liveness', 'self-repair', 'resource', 'decision', 'merge', 
 const INTERNALIZED = ['yes', 'partial', 'no'] as const;
 const SOURCES = ['owner', 'external', 'self'] as const;
 const KINDS = ['pause', 'resume'] as const;
-const REF = /^(?:#[1-9]\d*|patch:\S+|rt:\S+|none)$/;
+const REF = /^(?:#[1-9]\d*|patch:[^\s\x00-\x1f\x7f]+|(?:ss|rt):[^\s\x00-\x1f\x7f]+|none)$/;
 const AT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/;
 const ONE_LINE = /^[^\x00-\x1f\x7f]+$/;
 const SENSITIVE = [
@@ -37,8 +37,25 @@ export interface InterventionRecord extends InterventionEntry {
   at: string;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function requireLedgerDir(name: 'root' | 'stateDir', value: unknown): string {
+  if (typeof value !== 'string' || value.includes('\0') || value.trim() === '') {
+    throw new TypeError(`${name} must be a non-empty string without NUL`);
+  }
+  return value.trim();
+}
+
 /** Open the append-only intervention ledger under the state dir (default `<root>/<IN_REPO_DIR>/state`): `interventions.jsonl`. */
-export function openInterventions(root: string, { stateDir = legacyStateDir(root) }: { stateDir?: string } = {}) {
+export function openInterventions(root: string, options: { stateDir?: string } = {}) {
+  if (!isPlainObject(options)) throw new TypeError('options must be a plain object');
+  const stateDir = options.stateDir !== undefined
+    ? requireLedgerDir('stateDir', options.stateDir)
+    : legacyStateDir(requireLedgerDir('root', root));
   const file = join(stateDir, 'interventions.jsonl');
   const read = (): { entries: InterventionRecord[]; skipped: number[] } => {
     if (!existsSync(file)) return { entries: [], skipped: [] };
@@ -60,7 +77,8 @@ export function openInterventions(root: string, { stateDir = legacyStateDir(root
     return { entries, skipped };
   };
   return {
-    append(entry: InterventionEntry, { key }: { key?: string } = {}): { id: string; added: boolean } {
+    append(entry: InterventionEntry, options: { key?: string } | null = {}): { id: string; added: boolean } {
+      const key = options !== null && typeof options === 'object' ? options.key : undefined;
       const record = toRecord(entry, key);
       if (read().entries.some((existing) => existing.id === record.id)) return { id: record.id, added: false };
       mkdirSync(dirname(file), { recursive: true });
@@ -84,7 +102,7 @@ function toRecord(entry: InterventionEntry, key: unknown): InterventionRecord {
   const at = entry.at ?? new Date().toISOString();
   if (!isValidIsoUtc(at)) throw new TypeError('at must be an ISO UTC timestamp');
   oneOf('category', entry.category, CATEGORIES);
-  if (typeof entry.ref !== 'string' || !REF.test(entry.ref)) throw new TypeError('ref must be #<n>, patch:<tag>, rt:<command>, or none');
+  if (typeof entry.ref !== 'string' || !REF.test(entry.ref)) throw new TypeError('ref must be #<n>, patch:<tag>, ss:<command>, rt:<command>, or none');
   if (typeof entry.reason !== 'string' || entry.reason.trim() === '' || !ONE_LINE.test(entry.reason)) throw new TypeError('reason must be one line of text');
   if (SENSITIVE.some((pattern) => pattern.test(entry.reason))) throw new TypeError('reason contains a path, address, or credential-like token');
   oneOf('internalized', entry.internalized, INTERNALIZED);
@@ -181,18 +199,7 @@ function sanitizeReason(raw: unknown): string {
 }
 
 /** Best-effort helper to append one sanitized intervention row under `stateDir/interventions.jsonl`. */
-export function recordIntervention({
-  stateDir,
-  category,
-  ref,
-  reason,
-  source,
-  kind,
-  internalized = 'no',
-  at,
-  key,
-  followUp,
-}: {
+export function recordIntervention(input?: {
   stateDir: string;
   category: string;
   ref: string;
@@ -203,8 +210,21 @@ export function recordIntervention({
   at?: string;
   key?: string;
   followUp?: string;
-}): { id: string; added: boolean } | null {
+} | null): { id: string; added: boolean } | null {
   try {
+    if (input == null || typeof input !== 'object' || Array.isArray(input)) return null;
+    const {
+      stateDir,
+      category,
+      ref,
+      reason,
+      source,
+      kind,
+      internalized = 'no',
+      at,
+      key,
+      followUp,
+    } = input;
     const stamp = typeof at === 'string' && at.trim() !== '' && isValidIsoUtc(at) ? at : new Date().toISOString();
     const dedupeKey = typeof key === 'string' && key.trim() !== '' ? key : `${kind ?? 'event'}:${stamp}`;
     const cleanFollowUp = followUp === undefined ? undefined : sanitizeText(followUp) || undefined;
