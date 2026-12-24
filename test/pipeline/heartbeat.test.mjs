@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
 import { createForgeClient } from '../../runtime/forge-github.ts';
-import { countStartsLastHour, formatHeartbeatBody, maybeWriteHeartbeat } from '../../runtime/heartbeat.ts';
+import { countStartsLastHour, formatHeartbeatBody, heartbeatStatePath, maybeWriteHeartbeat } from '../../runtime/heartbeat.ts';
 import { CONFIG_REFUSAL, doctor, runLoop } from '../../runtime/pipeline.ts';
 import { writeActiveSha } from '../../runtime/upgrade.ts';
 
@@ -490,7 +490,7 @@ test('maybeWriteHeartbeat skips invalid issue numbers and blank workspace', asyn
     paused: false,
   };
 
-  for (const issue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '42', null, undefined]) {
+  for (const issue of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '42', null, undefined, false]) {
     const forge = makeForge();
     const stderr = captureStream();
     await maybeWriteHeartbeat(
@@ -508,7 +508,7 @@ test('maybeWriteHeartbeat skips invalid issue numbers and blank workspace', asyn
     assert.equal(stderr.text(), '');
   }
 
-  for (const workspace of ['', '   ', '\t\n', null, undefined]) {
+  for (const workspace of ['', '   ', '\t\n', 'bad\0path', '\0', null, undefined, 12, false]) {
     const forge = makeForge();
     const stderr = captureStream();
     await maybeWriteHeartbeat(
@@ -628,11 +628,11 @@ test('maybeWriteHeartbeat redacts secrets from stderr failure lines via oneLine'
   assert.match(output, /^solosteward: heartbeat edit failed: auth failed \[redacted\] \[redacted\]\n$/);
 });
 
-test('formatHeartbeatBody sanitizes pin, handles invalid Date, validates claimedIssue, and clamps counts', () => {
+test('formatHeartbeatBody sanitizes pin, validates claimedIssue, and clamps counts', () => {
   assert.equal(
     formatHeartbeatBody({
       pin: 'abc123\r\nclaim: 999\x00\x1b',
-      at: new Date('invalid'),
+      at: new Date('2026-12-08T10:00:00.000Z'),
       eligibleCount: -5,
       claimedIssue: 0,
       usage: { percent: 12 },
@@ -642,7 +642,7 @@ test('formatHeartbeatBody sanitizes pin, handles invalid Date, validates claimed
     }),
     [
       'pin: abc123 claim: 999',
-      'last_poll: invalid',
+      'last_poll: 2026-12-08T10:00:00.000Z',
       'eligible: 0',
       'claim: idle',
       'usage: 12%',
@@ -653,7 +653,7 @@ test('formatHeartbeatBody sanitizes pin, handles invalid Date, validates claimed
   assert.equal(
     formatHeartbeatBody({
       pin: '   \r\n\t  ',
-      at: '2026-12-08T00:00:00.000Z',
+      at: new Date('2026-12-08T10:00:00.000Z'),
       eligibleCount: Number.POSITIVE_INFINITY,
       claimedIssue: -3,
       usage: { percent: 12 },
@@ -663,7 +663,7 @@ test('formatHeartbeatBody sanitizes pin, handles invalid Date, validates claimed
     }),
     [
       'pin: none',
-      'last_poll: invalid',
+      'last_poll: 2026-12-08T10:00:00.000Z',
       'eligible: 0',
       'claim: idle',
       'usage: 12%',
@@ -715,7 +715,7 @@ test('countStartsLastHour returns 0 for blank or non-string workspace and trims 
     `${nowMs - 1_000}\n${nowMs - 2_000}\n`,
   );
 
-  for (const workspace of ['', '   ', '\t\n', null, undefined, 12, {}, []]) {
+  for (const workspace of ['', '   ', '\t\n', 'bad\0path', '\0', '  \0  ', null, undefined, 12, {}, []]) {
     assert.equal(
       await countStartsLastHour(workspace, nowMs),
       0,
@@ -725,6 +725,46 @@ test('countStartsLastHour returns 0 for blank or non-string workspace and trims 
 
   assert.equal(await countStartsLastHour(`  ${layout.workspace}  `, nowMs), 2);
   assert.equal(await countStartsLastHour(`\n${layout.workspace}\t`, nowMs), 2);
+});
+
+test('heartbeatStatePath rejects non-string, blank, and NUL workspace and trims padded paths', () => {
+  for (const workspace of ['', '   ', '\t\n', 'bad\0path', '\0', ' /tmp/ws\0', null, undefined, 12, {}, [], true]) {
+    assert.throws(
+      () => heartbeatStatePath(workspace),
+      TypeError,
+      `expected TypeError for workspace=${JSON.stringify(workspace)}`,
+    );
+  }
+  assert.equal(
+    heartbeatStatePath('  /tmp/ws  '),
+    join('/tmp/ws', '.roundtable', 'state', 'heartbeat.json'),
+  );
+  assert.equal(
+    heartbeatStatePath('\n/tmp/ws\t'),
+    join('/tmp/ws', '.roundtable', 'state', 'heartbeat.json'),
+  );
+});
+
+test('formatHeartbeatBody rejects invalid input and at with TypeError', () => {
+  for (const input of [null, undefined, 'bad', 1, true, [], new Date('2026-12-08T10:00:00.000Z')]) {
+    assert.throws(() => formatHeartbeatBody(input), TypeError, `expected TypeError for input=${String(input)}`);
+  }
+  const base = {
+    pin: 'deadbeef',
+    eligibleCount: 1,
+    claimedIssue: 4,
+    usage: { percent: 12 },
+    paused: false,
+    usagePausePercent: 90,
+    startsLastHour: 1,
+  };
+  for (const at of [undefined, null, '2026-12-08T00:00:00.000Z', 12345, new Date('invalid'), new Date(Number.NaN), {}]) {
+    assert.throws(
+      () => formatHeartbeatBody({ ...base, at }),
+      TypeError,
+      `expected TypeError for at=${String(at)}`,
+    );
+  }
 });
 
 test('formatHeartbeatBody handles null or missing usage without throwing', () => {
@@ -763,6 +803,48 @@ test('formatHeartbeatBody handles null or missing usage without throwing', () =>
     formatHeartbeatBody({ ...base, usage: undefined, paused: true }),
     /^usage: paused \(weekly limit unknown\)$/m,
   );
+  for (const usage of [0, 'nope', true, false]) {
+    assert.match(
+      formatHeartbeatBody({ ...base, usage }),
+      /^usage: unknown$/m,
+      `expected unknown usage for ${JSON.stringify(usage)}`,
+    );
+  }
+});
+
+test('maybeWriteHeartbeat ignores nullish ctx or cycle without throwing', async (t) => {
+  const layout = makeLayout(t);
+  const cycle = {
+    at: new Date('2026-12-08T15:00:00.000Z'),
+    eligibleCount: 1,
+    claimedIssue: 1,
+    usage: { percent: 10 },
+    paused: false,
+  };
+  const forge = makeForge();
+  const stderr = captureStream();
+  const ctx = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: baseSettings({ heartbeat: { issue: 46 } }),
+    forge,
+    heartbeatFirstCycle: true,
+    stderr: stderr.stream,
+  };
+
+  for (const badCtx of [null, undefined, 0, 'workspace', true, false]) {
+    await maybeWriteHeartbeat(badCtx, cycle);
+  }
+  for (const badCycle of [null, undefined, 0, '2026-12-08T15:00:00.000Z', true]) {
+    await maybeWriteHeartbeat(ctx, badCycle);
+  }
+  await maybeWriteHeartbeat({ ...ctx, settings: undefined }, cycle);
+  await maybeWriteHeartbeat({ ...ctx, settings: null }, cycle);
+  await maybeWriteHeartbeat({ forge, stderr: stderr.stream }, cycle);
+
+  assert.equal(forge.updates.length, 0);
+  assert.equal(stderr.text(), '');
+  assert.equal(existsSync(join(layout.workspace, '.roundtable', 'state', 'heartbeat.json')), false);
 });
 
 test('maybeWriteHeartbeat trims workspace and shares a path-resolved seenWorkspaces key', async (t) => {
