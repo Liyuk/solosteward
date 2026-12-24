@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { createForgeClient } from '../../runtime/forge-github.ts';
 import { countStartsLastHour, formatHeartbeatBody, heartbeatStatePath, maybeWriteHeartbeat } from '../../runtime/heartbeat.ts';
@@ -989,4 +991,276 @@ test('maybeWriteHeartbeat falls back to 90 when usagePausePercent is not finite'
     cycle,
   );
   assert.match(finiteForge.updates[0].body, /usage: paused \(95% >= 80%\)/);
+});
+
+function assertSixLines(body) {
+  assert.equal(body.split('\n').length, 6);
+  assert.equal(body.includes('\r'), false);
+}
+
+test('exported heartbeat helpers guard Symbol, null-prototype, and non-string inputs', async (t) => {
+  const layout = makeLayout(t);
+  const symbol = Symbol('workspace');
+  const nullProto = Object.create(null);
+  const malformed = [symbol, nullProto, null, undefined, '', '   ', '\t\n', 'bad\0path', 12, false, [], true];
+
+  for (const workspace of malformed) {
+    assert.throws(
+      () => heartbeatStatePath(workspace),
+      TypeError,
+      `expected TypeError for workspace=${typeof workspace}`,
+
+    );
+    assert.equal(await countStartsLastHour(workspace, Date.now()), 0);
+  }
+  assert.equal(await countStartsLastHour(layout.workspace, Symbol('now')), 0);
+  assert.equal(await countStartsLastHour(layout.workspace, Object.create(null)), 0);
+
+  for (const input of [symbol, nullProto, null, undefined, 'bad', 1, true, [], new Date()]) {
+    assert.throws(() => formatHeartbeatBody(input), TypeError);
+  }
+
+  const at = new Date('2026-12-08T16:00:00.000Z');
+  const nullInput = Object.assign(Object.create(null), {
+    pin: Symbol('pin'),
+    at,
+    eligibleCount: Symbol('count'),
+    claimedIssue: Object.create(null),
+    usage: Object.create(null),
+    paused: Symbol('paused'),
+    usagePausePercent: Symbol('pause'),
+    startsLastHour: Number.NEGATIVE_INFINITY,
+  });
+  const nullBody = formatHeartbeatBody(nullInput);
+  assertSixLines(nullBody);
+  assert.match(nullBody, /^pin: none$/m);
+  assert.match(nullBody, /^claim: idle$/m);
+  assert.match(nullBody, /^usage: paused \(weekly limit unknown\)$/m);
+  assert.match(nullBody, /^starts_last_hour: 0$/m);
+
+  const multiline = formatHeartbeatBody({
+    pin: '\r\n  \n',
+    at,
+    eligibleCount: -1,
+    claimedIssue: Symbol('issue'),
+    usage: null,
+    paused: false,
+    usagePausePercent: 90,
+    startsLastHour: Number.NaN,
+  });
+  assert.equal(
+    multiline,
+    [
+      'pin: none',
+      'last_poll: 2026-12-08T16:00:00.000Z',
+      'eligible: 0',
+      'claim: idle',
+      'usage: unknown',
+      'starts_last_hour: 0',
+    ].join('\n'),
+  );
+});
+
+test('maybeWriteHeartbeat logs one line for non-Error throws and invalid timestamps without throwing', async (t) => {
+  const layout = makeLayout(t);
+  const at = new Date('2026-12-08T17:00:00.000Z');
+  const cycle = {
+    at,
+    eligibleCount: 1,
+    claimedIssue: 4,
+    usage: { percent: 10 },
+    paused: false,
+  };
+
+  for (const badCtx of [Symbol('ctx'), Object.create(null), null, undefined, 0, 'workspace']) {
+    await maybeWriteHeartbeat(badCtx, cycle);
+  }
+  for (const badCycle of [Symbol('cycle'), null, undefined, 0, 'not-a-cycle']) {
+    const forge = makeForge();
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: baseSettings({ heartbeat: { issue: 51 } }),
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      badCycle,
+    );
+    assert.equal(forge.updates.length, 0);
+    assert.equal(stderr.text(), '');
+  }
+
+  const nullCycleStderr = captureStream();
+  const nullCycleForge = makeForge();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: baseSettings({ heartbeat: { issue: 52 } }),
+      forge: nullCycleForge,
+      heartbeatFirstCycle: true,
+      stderr: nullCycleStderr.stream,
+    },
+    Object.create(null),
+  );
+  assert.equal(nullCycleForge.updates.length, 0);
+  assert.equal(nullCycleStderr.text(), 'solosteward: heartbeat edit failed: invalid cycle timestamp\n');
+
+  for (const forgeValue of [
+    null,
+    undefined,
+    Symbol('forge'),
+    Object.create(null),
+    { updateIssueBody: Symbol('fn') },
+    { updateIssueBody: Object.create(null) },
+    { updateIssueBody: true },
+    { updateIssueBody: 'edit' },
+  ]) {
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: baseSettings({ heartbeat: { issue: 53 } }),
+        forge: forgeValue,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      cycle,
+    );
+    assert.equal(stderr.text(), '');
+  }
+
+  for (const issue of [Symbol('42'), Object.create(null), 0, 1.5, '9']) {
+    const forge = makeForge();
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: { heartbeat: { issue }, limits: Symbol('limits') },
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      cycle,
+    );
+    assert.equal(forge.updates.length, 0);
+    assert.equal(stderr.text(), '');
+  }
+
+  for (const thrown of [Symbol('boom'), Object.create(null), 12n]) {
+    const forge = makeForge({ failWith: thrown });
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: `bad\0${layout.entryPath}`,
+        settings: baseSettings({ heartbeat: { issue: 54 }, limits: Object.create(null) }),
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      {
+        at,
+        eligibleCount: Symbol('eligible'),
+        claimedIssue: Object.create(null),
+        usage: Object.create(null),
+        paused: false,
+      },
+    );
+    assert.equal(forge.updates.length, 0);
+    const lines = stderr.text().split('\n').filter((line) => line.length > 0);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^solosteward: heartbeat edit failed: /);
+    assert.equal(lines[0].includes('\r'), false);
+    if (typeof thrown === 'symbol') assert.match(lines[0], /Symbol\(boom\)/);
+    if (thrown !== null && typeof thrown === 'object') assert.match(lines[0], /\[object Object\]/);
+  }
+
+  const nullThrowStderr = captureStream();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: baseSettings({ heartbeat: { issue: 58 } }),
+      forge: {
+        async updateIssueBody() { throw null; },
+      },
+      heartbeatFirstCycle: true,
+      stderr: nullThrowStderr.stream,
+    },
+    cycle,
+  );
+  assert.equal(nullThrowStderr.text(), 'solosteward: heartbeat edit failed: null\n');
+
+  const moduleUrl = pathToFileURL(join(import.meta.dirname, '../../runtime/heartbeat.ts')).href;
+  const expectedLine = 'solosteward: heartbeat edit failed: invalid cycle timestamp\n';
+  const probeSource = [
+    `import { maybeWriteHeartbeat } from ${JSON.stringify(moduleUrl)};`,
+    'const captured = [];',
+    'const original = process.stderr.write.bind(process.stderr);',
+    'process.stderr.write = (chunk, encoding, callback) => {',
+    '  captured.push(Buffer.isBuffer(chunk) ? chunk.toString() : String(chunk));',
+    '  if (typeof encoding === "function") encoding();',
+    '  else if (typeof callback === "function") callback();',
+    '  return true;',
+    '};',
+    'const base = {',
+    `  workspace: ${JSON.stringify(layout.workspace)},`,
+    `  entryPath: ${JSON.stringify(layout.entryPath)},`,
+    '  settings: { heartbeat: { issue: 55 } },',
+    '  forge: { async updateIssueBody() {} },',
+    '  heartbeatFirstCycle: true,',
+    '};',
+    'await maybeWriteHeartbeat({ ...base, stderr: Object.create(null) }, { at: new Date("invalid") });',
+    'await maybeWriteHeartbeat({ ...base, stderr: { write() { throw Symbol("stderr"); } } }, { at: Symbol("at") });',
+    'process.stderr.write = original;',
+    `if (captured.length !== 2 || captured.some((line) => line !== ${JSON.stringify(expectedLine)})) {`,
+    '  console.error(JSON.stringify(captured));',
+    '  process.exit(1);',
+    '}',
+    'console.log("ok");',
+  ].join('\n');
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeSource], { encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+
+  const nullProtoForge = {
+    updates: [],
+    async updateIssueBody(number, body) {
+      this.updates.push({ number, body });
+    },
+  };
+  const nullProtoSettings = Object.assign(Object.create(null), {
+    heartbeat: Object.assign(Object.create(null), { issue: 57 }),
+    limits: Object.assign(Object.create(null), { usagePausePercent: 80 }),
+  });
+  const nullProtoStderr = captureStream();
+  await maybeWriteHeartbeat(
+    Object.assign(Object.create(null), {
+      workspace: `  ${layout.workspace}  `,
+      entryPath: Symbol('entry'),
+      settings: nullProtoSettings,
+      forge: Object.assign(Object.create(null), {
+        updateIssueBody: nullProtoForge.updateIssueBody.bind(nullProtoForge),
+      }),
+      heartbeatFirstCycle: true,
+      stderr: nullProtoStderr.stream,
+    }),
+    Object.assign(Object.create(null), {
+      at,
+      eligibleCount: 2,
+      claimedIssue: 8,
+      usage: Object.assign(Object.create(null), { percent: 95 }),
+      paused: true,
+    }),
+  );
+  assert.equal(nullProtoStderr.text(), '');
+  assert.equal(nullProtoForge.updates.length, 1);
+  assertSixLines(nullProtoForge.updates[0].body);
+  assert.match(nullProtoForge.updates[0].body, /^pin: none$/m);
+  assert.match(nullProtoForge.updates[0].body, /usage: paused \(95% >= 80%\)/);
 });
