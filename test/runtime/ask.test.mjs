@@ -27,13 +27,15 @@ function makeForge({ issues = [], commentsByIssue = new Map() } = {}) {
     },
     async addLabels(number, labels) {
       addedLabels.push({ number, labels });
-      const issue = issues.find((item) => item.number === number);
-      if (issue) issue.labels.push(...labels);
+      const issue = issues.find((item) => item && item.number === number);
+      if (issue && Array.isArray(issue.labels)) issue.labels.push(...labels);
     },
     async removeLabels(number, labels) {
       removedLabels.push({ number, labels });
-      const issue = issues.find((item) => item.number === number);
-      if (issue) issue.labels = issue.labels.filter((label) => !labels.includes(label));
+      const issue = issues.find((item) => item && item.number === number);
+      if (issue && Array.isArray(issue.labels)) {
+        issue.labels = issue.labels.filter((label) => !labels.includes(label));
+      }
     },
     async createIssue() {
       throw new Error('not used in ask tests');
@@ -212,4 +214,116 @@ test('postAsk handles non-finite now() without throwing and forwards finite time
   await postAsk(forge, 22, ask, { inbox, now: () => fixedNow });
   assert.equal(enqueued.length, 1);
   assert.equal(enqueued[0].createdAt, '2026-05-01T12:00:00.000Z');
+});
+
+test('parseAsk does not let blank Question, Options, Default, or Timeout lines bleed across newlines', () => {
+  assert.equal(parseAsk('Question:\nOptions: a | b\nDefault: a\nTimeout: 24h'), null);
+  assert.equal(parseAsk('Question: keep going\nOptions:\nDefault: a\nTimeout: 24h').options.length, 0);
+  assert.equal(parseAsk('Question: keep going\nOptions: a | b\nDefault:\nTimeout: 24h'), null);
+  assert.equal(parseAsk('Question: keep going\nOptions: a | b\nDefault: a\nTimeout:'), null);
+  assert.equal(parseAsk('Question: keep going\nOptions:\nDefault:\nkeep\nTimeout: 24h'), null);
+
+  const parsed = parseAsk('Question:\tkeep going\nOptions:  a |  b  \nDefault: a\nTimeout:  24h');
+  assert.deepEqual(parsed, {
+    question: 'keep going',
+    options: ['a', 'b'],
+    defaultOption: 'a',
+    timeout: '24h',
+  });
+
+  const blankOptions = parseAsk('Question: keep going\nOptions:\nDefault: a\nTimeout: 24h');
+  assert.equal(blankOptions.question, 'keep going');
+  assert.deepEqual(blankOptions.options, []);
+  assert.equal(blankOptions.defaultOption, 'a');
+  assert.equal(blankOptions.timeout, '24h');
+});
+
+test('postAsk enqueues the same sanitized ask that formatAsk posts', async () => {
+  const ask = {
+    question: '  Line 1\r\nDefault: forged  ',
+    options: ['', '   ', '  continue\nnow  '],
+    defaultOption: '  block\r\nplease  ',
+    timeout: ' \n ',
+  };
+  const issue = { number: 31, title: 'Sanitize ask', body: '', labels: [], state: 'open' };
+  const forge = makeForge({ issues: [issue] });
+  const enqueued = [];
+  const inbox = {
+    enqueue(entry) {
+      enqueued.push(entry);
+      return entry;
+    },
+  };
+
+  await postAsk(forge, 31, ask, { inbox, slug: 'proj', laneId: 'lane-1', title: 'Sanitize ask' });
+
+  assert.equal(enqueued.length, 1);
+  assert.equal(forge.postedComments[0].body, formatAsk(ask));
+  assert.equal(forge.postedComments[0].body, formatAsk(enqueued[0].ask));
+  assert.deepEqual(enqueued[0].ask, {
+    question: 'Line 1 Default: forged',
+    options: ['continue now'],
+    defaultOption: 'block please',
+    timeout: '24h',
+  });
+
+  const blank = {
+    question: 'Proceed?',
+    options: ['', '\n'],
+    defaultOption: '  continue\nplease  ',
+    timeout: '',
+  };
+  const blankIssue = { number: 32, title: 'Blank options', body: '', labels: [], state: 'open' };
+  const blankForge = makeForge({ issues: [blankIssue] });
+  const blankEnqueued = [];
+  await postAsk(blankForge, 32, blank, {
+    inbox: {
+      enqueue(entry) {
+        blankEnqueued.push(entry);
+        return entry;
+      },
+    },
+  });
+  assert.deepEqual(blankEnqueued[0].ask.options, ['continue please']);
+  assert.equal(blankEnqueued[0].ask.timeout, '24h');
+  assert.equal(blankForge.postedComments[0].body, formatAsk(blankEnqueued[0].ask));
+});
+
+test('settleAsks skips malformed issue and comment rows and ignores non-string createdAt', async () => {
+  const askBody = formatAsk({
+    question: 'Proceed?',
+    options: ['continue', 'block'],
+    defaultOption: 'block',
+    timeout: '1h',
+  });
+  const validIssue = { number: 41, title: 'Valid', body: '', labels: ['ss:ask', 'ss:go'], state: 'open' };
+  const numericIssue = { number: 42, title: 'Numeric stamp', body: '', labels: ['rt:ask'], state: 'open' };
+  const replyIssue = { number: 43, title: 'Reply among junk', body: '', labels: ['ss:ask'], state: 'open' };
+  const issues = [
+    null,
+    1,
+    'nope',
+    [],
+    { state: 'open', labels: ['ss:ask'] },
+    { number: Number.NaN, state: 'open', labels: ['ss:ask'] },
+    { number: 99, state: 'open' },
+    numericIssue,
+    replyIssue,
+    validIssue,
+  ];
+  const commentsByIssue = new Map([
+    [42, [null, 5, { body: 12 }, { body: askBody, createdAt: 0 }, { body: askBody, createdAt: new Date(0) }]],
+    [43, [null, { body: askBody, createdAt: 0 }, { body: '  continue  ', createdAt: 1 }]],
+    [41, [{ body: askBody, createdAt: '2020-01-01T00:00:00.000Z' }]],
+  ]);
+  const forge = makeForge({ issues, commentsByIssue });
+
+  assert.equal(await settleAsks(forge, Date.parse('2026-06-01T00:00:00.000Z')), 2);
+  assert.equal(numericIssue.labels.includes('rt:ask'), true);
+  assert.equal(replyIssue.labels.includes('ss:ask'), false);
+  assert.equal(validIssue.labels.includes('ss:ask'), false);
+  assert.equal(validIssue.labels.includes('ss:blocked'), true);
+  assert.equal(validIssue.labels.includes('ss:go'), false);
+  assert.deepEqual(forge.postedComments.map((entry) => entry.number), [41]);
+  assert.equal(forge.postedComments[0].body, 'Resolved: default\nblock');
 });
