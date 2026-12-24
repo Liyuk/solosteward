@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { main } from '../runtime/cli.ts';
 import { loadSupervisorBinding } from '../runtime/supervisor-control.ts';
@@ -616,5 +617,141 @@ test('supervisor bind validates positional supervisor name and rejects conflicti
     });
     assert.equal(code, 0, io.err);
     assert.equal(io.out, 'bound org/repo-bind to supervisor alpha\n');
+  }
+});
+
+function gitInit(dir) {
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+}
+
+function runStatusWithDataHome(displayHome, dataHome, cwd) {
+  const cliUrl = pathToFileURL(join(import.meta.dirname, '../runtime/cli.ts')).href;
+  const code = `
+    import { main } from ${JSON.stringify(cliUrl)};
+    const status = await main(['status'], {
+      home: process.env.SS_TEST_HOME,
+      cwd: process.env.SS_TEST_CWD,
+      stdout: process.stdout,
+      stderr: process.stderr,
+    });
+    process.exit(status ?? 1);
+  `;
+  return spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    encoding: 'utf8',
+    cwd,
+    env: {
+      ...process.env,
+      SOLOSTEWARD_HOME: dataHome,
+      ROUNDTABLE_HOME: '',
+      SS_TEST_HOME: displayHome,
+      SS_TEST_CWD: cwd,
+    },
+  });
+}
+
+test('install rejects blank --repo/--releases and resolves relative --releases against cwd', async (t) => {
+  const { base } = makeHome(t);
+  const repo = join(base, 'repo');
+  mkdirSync(repo, { recursive: true });
+  gitInit(repo);
+  writeFileSync(join(repo, 'marker.txt'), 'v1\n');
+  execFileSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'add', 'marker.txt'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-q', '-m', 'add marker'], { cwd: repo });
+  const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+  for (const raw of ['', '   ']) {
+    const io = captureStreams();
+    const code = await main(['install', '--sha', sha, '--repo', raw], {
+      cwd: repo,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2, `expected exit 2 for --repo=${JSON.stringify(raw)}`);
+    assert.match(io.err, /solosteward install: --repo must not be empty/);
+  }
+
+  for (const raw of ['', '   ']) {
+    const io = captureStreams();
+    const code = await main(['install', '--sha', sha, '--repo', repo, '--releases', raw], {
+      cwd: base,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 2, `expected exit 2 for --releases=${JSON.stringify(raw)}`);
+    assert.match(io.err, /solosteward install: --releases must not be empty/);
+  }
+
+  const io = captureStreams();
+  const code = await main(['install', '--sha', sha, '--repo', '  repo  ', '--releases', '  rel-dir  '], {
+    cwd: base,
+    stdout: io.stdout,
+    stderr: io.stderr,
+  });
+  assert.equal(code, 0, io.err);
+  assert.match(io.out, new RegExp(`active pin ${sha}`));
+  assert.equal(await readActiveSha(join(base, 'rel-dir')), sha);
+  assert.equal(existsSync(join(process.cwd(), 'rel-dir')), false);
+});
+
+test('add rejects whitespace-only positional target with exit code 2', async (t) => {
+  const { base, home } = makeHome(t);
+  const repo = makeRepo(base, 'repo-add', 'org/repo-add');
+  const io = captureStreams();
+  const code = await main(['add', '   '], {
+    home,
+    cwd: repo,
+    stdout: io.stdout,
+    stderr: io.stderr,
+  });
+  assert.equal(code, 2);
+  assert.match(io.err, /solosteward add: repository path or owner\/repo is required/);
+  assert.equal(io.out, '');
+});
+
+test('init and status do not corrupt output when home is empty or root', async (t) => {
+  const { base, home } = makeHome(t);
+  const repo = makeRepo(base, 'repo-home', 'org/repo-home');
+  await addProject(home, { slug: 'org__repo-home', owner: 'org', repo: 'repo-home', checkout: repo });
+  const dataHome = dataRoot(home);
+
+  {
+    const workspace = join(base, 'ws-normal');
+    mkdirSync(workspace);
+    gitInit(workspace);
+    const io = captureStreams();
+    const code = await main(['init', '--workspace', workspace], {
+      home: base,
+      cwd: workspace,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const settingsPath = join(workspace, '.roundtable', 'settings.json');
+    assert.equal(io.out, `wrote ${settingsPath.replaceAll(base, '~')}\n`);
+    assert.match(io.out, /^wrote ~\//);
+  }
+
+  for (const badHome of ['', '/']) {
+    const label = badHome === '' ? 'empty' : 'root';
+    const workspace = join(base, `ws-${label}`);
+    mkdirSync(workspace);
+    gitInit(workspace);
+    const io = captureStreams();
+    const code = await main(['init', '--workspace', workspace], {
+      home: badHome,
+      cwd: workspace,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const settingsPath = join(workspace, '.roundtable', 'settings.json');
+    assert.equal(io.out, `wrote ${settingsPath}\n`, `init output corrupted for home=${JSON.stringify(badHome)}`);
+    assert.doesNotMatch(io.out, /~/);
+
+    const status = runStatusWithDataHome(badHome, dataHome, base);
+    assert.equal(status.status, 0, status.stderr);
+    assert.match(status.stdout, /org\/repo-home/);
+    assert.doesNotMatch(status.stdout, /org~repo-home/);
+    assert.doesNotMatch(status.stdout, /o~r~g/);
   }
 });
