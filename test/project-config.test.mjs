@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import { createHarness } from '../runtime/harness.ts';
 import {
+  applyHarnessPreset,
   clampLanes,
   configCandidates,
   DEFAULT_CYCLE_MS,
@@ -16,14 +17,21 @@ import {
   DEFAULT_QUOTA_WEEKLY,
   defaultProjectConfig,
   findConfigPath,
+  findGlobalConfigPath,
   formatProjectConfig,
+  globalConfigCandidates,
   globalConfigFromDocument,
   HARNESS_PRESETS,
+  loadGlobalConfig,
   loadProjectConfig,
   MAX_LANES,
+  migrateWorkspaceSettings,
   parseConfigDocument,
+  parseFallbackChain,
   projectConfigFromDocument,
   projectConfigFromSettings,
+  resolveSupervisorRole,
+  writeProjectConfig,
 } from '../runtime/project-config.ts';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -919,4 +927,381 @@ test('projectConfigFromSettings ignores array inputs and inherited roles keys', 
   assert.deepEqual(fromInherited.roles.implementer, { harness: '', model: '' });
   assert.deepEqual(fromInherited.roles.reviewer, { harness: '', model: '' });
   assert.equal(fromInherited.roles.supervisor, undefined);
+});
+
+function isGuardError(err) {
+  assert.equal(err instanceof TypeError, false, err && err.message);
+  assert.equal(err instanceof Error, true);
+  assert.equal(String(err.message).includes('Cannot convert a Symbol'), false, err.message);
+  return true;
+}
+
+const BAD_VALUES = [
+  undefined,
+  null,
+  0,
+  1,
+  true,
+  false,
+  '',
+  '   ',
+  '\t\n',
+  'bad\0path',
+  '\0',
+  [],
+  {},
+  Symbol('bad'),
+  Object.create(null),
+  1n,
+];
+
+test('HARNESS_PRESETS is a frozen null-prototype map and ignores prototype keys', () => {
+  assert.equal(Object.getPrototypeOf(HARNESS_PRESETS), null);
+  assert.equal(Object.isFrozen(HARNESS_PRESETS), true);
+  assert.equal(typeof HARNESS_PRESETS.claude, 'string');
+  assert.equal(typeof HARNESS_PRESETS.codex, 'string');
+  assert.equal(typeof HARNESS_PRESETS.pi, 'string');
+  assert.deepEqual(Object.keys(HARNESS_PRESETS).sort(), ['claude', 'codex', 'pi']);
+  for (const key of ['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__']) {
+    assert.equal(Object.hasOwn(HARNESS_PRESETS, key), false, key);
+    assert.equal(key in HARNESS_PRESETS, false, key);
+    assert.equal(HARNESS_PRESETS[key], undefined, key);
+  }
+  assert.throws(() => { HARNESS_PRESETS.claude = 'mutated'; }, TypeError);
+  assert.throws(() => { HARNESS_PRESETS.extra = 'x'; }, TypeError);
+  assert.match(HARNESS_PRESETS.claude, /claude -p/);
+});
+
+test('parseConfigDocument rejects non-string, Symbol, and nullish inputs without TypeError', () => {
+  for (const bad of [undefined, null, 1, 0, true, false, [], {}, Symbol('doc'), Object.create(null), 1n, () => 'roles:']) {
+    assert.throws(() => parseConfigDocument(bad), (err) => {
+      assert.equal(isGuardError(err), true);
+      assert.match(err.message, /config document must be a string/);
+      return true;
+    }, `parseConfigDocument(${typeof bad})`);
+  }
+  assert.deepEqual(parseConfigDocument(''), {});
+  assert.deepEqual(parseConfigDocument('   \n'), {});
+});
+
+test('parseScalar keeps huge integer strings finite-or-text and still parses normal integers', () => {
+  const huge = '9'.repeat(400);
+  const doc = parseConfigDocument(`big: ${huge}\nneg: -${huge}\nsmall: 12\nsafeish: ${'9'.repeat(20)}\n`);
+  assert.equal(typeof doc.big, 'string');
+  assert.equal(doc.big, huge);
+  assert.equal(Number.isFinite(Number(doc.big)), false);
+  assert.equal(typeof doc.neg, 'string');
+  assert.equal(doc.neg, `-${huge}`);
+  assert.equal(doc.small, 12);
+  assert.equal(typeof doc.safeish, 'number');
+  assert.equal(Number.isFinite(doc.safeish), true);
+
+  const listed = parseConfigDocument(`items:\n  - ${huge}\n  - 7\n`);
+  assert.equal(listed.items[0], huge);
+  assert.equal(listed.items[1], 7);
+});
+
+test('applyHarnessPreset guards nullish, non-object, array, Symbol, and non-string role fields', () => {
+  for (const bad of [undefined, null, 1, 'claude', [], Symbol('role'), true]) {
+    assert.deepEqual(applyHarnessPreset(bad), { harness: '', model: '' });
+  }
+
+  const inherited = Object.create({
+    harness: 'claude',
+    model: 'inherited',
+    effort: 'high',
+    command: 'echo inherited',
+    jsonSchema: true,
+  });
+  assert.deepEqual(applyHarnessPreset(inherited), { harness: '', model: '' });
+
+  const nullProto = Object.assign(Object.create(null), {
+    harness: 'pi',
+    model: 'm-null',
+    effort: 'low',
+  });
+  const expanded = applyHarnessPreset(nullProto);
+  assert.equal(expanded.harness, 'command');
+  assert.equal(expanded.model, 'm-null');
+  assert.equal(expanded.effort, 'low');
+  assert.equal(expanded.command, HARNESS_PRESETS.pi);
+
+  const symbolFields = Object.assign(Object.create(null), {
+    harness: Symbol('claude'),
+    model: Symbol('m'),
+    effort: Symbol('e'),
+    command: Symbol('c'),
+    jsonSchema: Symbol('j'),
+  });
+  assert.deepEqual(applyHarnessPreset(symbolFields), { harness: '', model: '' });
+
+  const presetWithBadCommand = {
+    harness: 'codex',
+    model: 'm-codex',
+    command: Symbol('nope'),
+    effort: 12,
+    jsonSchema: 'yes',
+  };
+  assert.deepEqual(applyHarnessPreset(presetWithBadCommand), {
+    harness: 'command',
+    model: 'm-codex',
+    command: HARNESS_PRESETS.codex,
+  });
+
+  const explicit = applyHarnessPreset({
+    harness: 'claude',
+    model: 'm',
+    command: 'custom {promptFile}',
+    jsonSchema: true,
+  });
+  assert.equal(explicit.harness, 'command');
+  assert.equal(explicit.command, 'custom {promptFile}');
+  assert.equal(explicit.jsonSchema, true);
+});
+
+test('config path helpers reject non-string, blank, and NUL paths without TypeError', async () => {
+  for (const bad of BAD_VALUES) {
+    assert.throws(() => configCandidates(bad), isGuardError);
+    assert.throws(() => globalConfigCandidates(bad), isGuardError);
+    await assert.rejects(() => findConfigPath(bad), isGuardError);
+    await assert.rejects(() => findGlobalConfigPath(bad), isGuardError);
+    await assert.rejects(() => loadGlobalConfig(bad), isGuardError);
+    await assert.rejects(() => loadProjectConfig(bad), isGuardError);
+    await assert.rejects(() => writeProjectConfig(bad, defaultProjectConfig()), isGuardError);
+    await assert.rejects(() => migrateWorkspaceSettings(bad), isGuardError);
+  }
+});
+
+test('migrateWorkspaceSettings ignores invalid JSON and still migrates a null-prototype settings object', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ss-migrate-guard-'));
+  try {
+    mkdirSync(join(dir, '.roundtable'));
+    writeFileSync(join(dir, '.roundtable', 'settings.json'), '{not json');
+    assert.equal(await migrateWorkspaceSettings(dir), false);
+    assert.equal(existsSync(join(dir, '.solosteward.yml')), false);
+
+    writeFileSync(join(dir, '.roundtable', 'settings.json'), JSON.stringify({
+      e2e: { command: 'npm test', checkName: 'ci' },
+      upgrade: { follow: true },
+    }));
+    assert.equal(await migrateWorkspaceSettings(dir), true);
+    const migrated = await loadProjectConfig(dir);
+    assert.equal(migrated.checkCommand, 'npm test');
+    assert.deepEqual(migrated.requiredChecks, ['ci']);
+    assert.equal(migrated.pinAfterMerge, true);
+    assert.equal(await migrateWorkspaceSettings(dir), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveSupervisorRole uses own properties and ignores malformed project or global config', () => {
+  for (const bad of [undefined, null, 1, 'cfg', [], Symbol('cfg'), true]) {
+    assert.equal(resolveSupervisorRole(bad, bad), undefined);
+    assert.equal(resolveSupervisorRole(bad, undefined), undefined);
+    assert.equal(resolveSupervisorRole(undefined, bad), undefined);
+  }
+  assert.equal(resolveSupervisorRole({ roles: null }, { supervisor: null }), undefined);
+  assert.equal(resolveSupervisorRole({ roles: [] }, { supervisor: [] }), undefined);
+  assert.equal(resolveSupervisorRole({ roles: Symbol('roles') }, { supervisor: Symbol('sup') }), undefined);
+  assert.equal(resolveSupervisorRole({}, {}), undefined);
+  assert.equal(resolveSupervisorRole({ roles: { implementer: { harness: 'command', model: 'm' } } }, {}), undefined);
+
+  const inheritedProject = Object.create({
+    roles: { supervisor: { harness: 'command', model: 'inherited-project' } },
+  });
+  const inheritedGlobal = Object.create({
+    supervisor: { harness: 'command', model: 'inherited-global' },
+  });
+  assert.equal(resolveSupervisorRole(inheritedProject, inheritedGlobal), undefined);
+
+  const inheritedRoles = { roles: Object.create({ supervisor: { harness: 'command', model: 'inherited-role' } }) };
+  assert.equal(resolveSupervisorRole(inheritedRoles, inheritedGlobal), undefined);
+
+  const projectSupervisor = Object.assign(Object.create(null), {
+    harness: 'command',
+    model: 'own-project',
+    command: 'echo project',
+  });
+  const project = Object.assign(Object.create(null), {
+    roles: Object.assign(Object.create(null), { supervisor: projectSupervisor }),
+  });
+  assert.equal(resolveSupervisorRole(project, { supervisor: { harness: 'command', model: 'global' } }), projectSupervisor);
+
+  const globalSupervisor = Object.assign(Object.create(null), { harness: 'pi', model: 'own-global' });
+  const global = Object.assign(Object.create(null), { supervisor: globalSupervisor });
+  const resolvedGlobal = resolveSupervisorRole({ roles: {} }, global);
+  assert.equal(resolvedGlobal.harness, 'pi');
+  assert.equal(resolvedGlobal.model, 'own-global');
+  assert.equal(resolveSupervisorRole(Symbol('no'), global).model, 'own-global');
+});
+
+test('formatProjectConfig guards malformed config, lists, roles, profiles, and non-finite lanes', () => {
+  for (const bad of [undefined, null, 1, 'cfg', [], Symbol('cfg'), true]) {
+    assert.throws(() => formatProjectConfig(bad), (err) => {
+      assert.equal(isGuardError(err), true);
+      assert.match(err.message, /config must be an object/);
+      return true;
+    });
+  }
+
+  const inherited = Object.create({
+    checkCommand: 'echo injected',
+    lanes: 1,
+    sensitivePaths: ['secret'],
+    requiredChecks: ['evil'],
+    pinAfterMerge: true,
+    fallbackModel: 'injected',
+    escalationModel: 'injected',
+    roles: { implementer: { harness: 'command', model: 'injected', command: 'echo injected' } },
+    profiles: { deep: { model: 'injected' } },
+  });
+  const inheritedYaml = formatProjectConfig(inherited);
+  assert.match(inheritedYaml, /checkCommand: ""/);
+  assert.match(inheritedYaml, /lanes: 3/);
+  assert.match(inheritedYaml, /sensitivePaths: \[\]/);
+  assert.match(inheritedYaml, /requiredChecks: \[\]/);
+  assert.match(inheritedYaml, /pinAfterMerge: false/);
+  assert.doesNotMatch(inheritedYaml, /injected/);
+
+  const yaml = formatProjectConfig({
+    checkCommand: Symbol('cmd'),
+    lanes: Number.POSITIVE_INFINITY,
+    sensitivePaths: ['ok', Symbol('p'), 1, null, ''],
+    requiredChecks: Symbol('checks'),
+    pinAfterMerge: Symbol('pin'),
+    fallbackModel: Symbol('fb'),
+    escalationModel: 12,
+    implementTimeoutSec: Number.NaN,
+    fallbackChain: [
+      Symbol('e'),
+      null,
+      'nope',
+      { harness: Symbol('h'), model: 'm' },
+      Object.assign(Object.create(null), { harness: 'command', model: 'kept', effort: Symbol('e'), jsonSchema: 'no' }),
+    ],
+    roles: Object.assign(Object.create(null), {
+      implementer: Object.assign(Object.create(null), { harness: 'command', model: 'm-impl', command: Symbol('c') }),
+      reviewer: Symbol('rev'),
+      supervisor: Object.assign(Object.create(null), { harness: Symbol('h'), model: Symbol('m') }),
+    }),
+    profiles: Object.assign(Object.create(null), {
+      standard: Object.assign(Object.create(null), {
+        harness: Symbol('h'),
+        model: 'profile-model',
+        roles: Object.assign(Object.create(null), {
+          implementer: Object.assign(Object.create(null), { effort: 'low', command: Symbol('c') }),
+          reviewer: Symbol('r'),
+        }),
+      }),
+      deep: null,
+      extra: { model: 'ignored' },
+    }),
+  });
+  assert.equal(yaml.includes('Symbol'), false);
+  assert.match(yaml, /checkCommand: ""/);
+  assert.match(yaml, /lanes: 3/);
+  assert.match(yaml, /sensitivePaths:\n  - ok\n  - ""/);
+  assert.match(yaml, /requiredChecks: \[\]/);
+  assert.doesNotMatch(yaml, /fallbackModel|escalationModel|implementTimeoutSec/);
+  assert.match(yaml, /harness: command\n    model: kept/);
+  assert.match(yaml, /model: m-impl/);
+  assert.match(yaml, /model: profile-model/);
+  assert.match(yaml, /effort: low/);
+  assert.doesNotMatch(yaml, /supervisor:/);
+
+  const nullProto = Object.assign(Object.create(null), defaultProjectConfig());
+  nullProto.roles = Object.assign(Object.create(null), {
+    implementer: Object.assign(Object.create(null), { harness: 'command', model: 'm-1' }),
+    reviewer: Object.assign(Object.create(null), { harness: 'command', model: 'm-2' }),
+    fixer: Object.assign(Object.create(null), { harness: 'command', model: 'm-3' }),
+    splitter: Object.assign(Object.create(null), { harness: 'command', model: 'm-4' }),
+  });
+  nullProto.lanes = 2;
+  nullProto.checkCommand = 'npm test';
+  const round = projectConfigFromDocument(parseConfigDocument(formatProjectConfig(nullProto)));
+  assert.equal(round.checkCommand, 'npm test');
+  assert.equal(round.lanes, 2);
+  assert.equal(round.roles.implementer.model, 'm-1');
+  assert.equal(round.roles.splitter.model, 'm-4');
+});
+
+test('projectConfigFromSettings uses own properties and accepts Object.create(null)', () => {
+  const inherited = Object.create({
+    e2e: { command: 'echo injected', checkName: 'injected-check' },
+    merge: { requiredChecks: ['injected'], safetyPaths: ['secret'] },
+    roles: { implementer: { harness: 'claude', model: 'injected' }, supervisor: { harness: 'pi', model: 'injected-sup' } },
+    upgrade: { follow: true },
+  });
+  const fromInherited = projectConfigFromSettings(inherited);
+  assert.equal(fromInherited.checkCommand, '');
+  assert.deepEqual(fromInherited.requiredChecks, []);
+  assert.deepEqual(fromInherited.sensitivePaths, []);
+  assert.equal(fromInherited.pinAfterMerge, false);
+  assert.deepEqual(fromInherited.roles.implementer, { harness: '', model: '' });
+  assert.equal(fromInherited.roles.supervisor, undefined);
+
+  const nestedInherited = {
+    e2e: Object.create({ command: 'echo injected', checkName: 'injected-check' }),
+    merge: Object.create({ requiredChecks: ['injected'], safetyPaths: ['secret'] }),
+    roles: Object.create({ implementer: { harness: 'claude', model: 'injected' } }),
+    upgrade: Object.create({ follow: true }),
+  };
+  const fromNested = projectConfigFromSettings(nestedInherited);
+  assert.equal(fromNested.checkCommand, '');
+  assert.deepEqual(fromNested.requiredChecks, []);
+  assert.deepEqual(fromNested.sensitivePaths, []);
+  assert.equal(fromNested.pinAfterMerge, false);
+  assert.equal(fromNested.roles.implementer.harness, '');
+
+  const settings = Object.assign(Object.create(null), {
+    e2e: Object.assign(Object.create(null), { command: 'npm test', checkName: Symbol('ci') }),
+    merge: Object.assign(Object.create(null), {
+      requiredChecks: ['lint', Symbol('x'), 1],
+      safetyPaths: Object.assign(Object.create(null), { 0: 'src/' }),
+    }),
+    roles: Object.assign(Object.create(null), {
+      implementer: Object.assign(Object.create(null), { harness: 'claude', model: 'm-1' }),
+      supervisor: Object.assign(Object.create(null), { harness: Symbol('h'), model: 'm-sup' }),
+    }),
+    upgrade: Object.assign(Object.create(null), { follow: true }),
+  });
+  const fromNull = projectConfigFromSettings(settings);
+  assert.equal(fromNull.checkCommand, 'npm test');
+  assert.deepEqual(fromNull.requiredChecks, ['lint']);
+  assert.deepEqual(fromNull.sensitivePaths, []);
+  assert.equal(fromNull.roles.implementer.harness, 'command');
+  assert.equal(fromNull.roles.implementer.command, HARNESS_PRESETS.claude);
+  assert.deepEqual(fromNull.roles.supervisor, { harness: '', model: 'm-sup' });
+  assert.equal(fromNull.pinAfterMerge, true);
+
+  assert.doesNotThrow(() => projectConfigFromSettings({
+    e2e: { command: Symbol('c'), checkName: Symbol('n') },
+    merge: { requiredChecks: Symbol('r'), safetyPaths: [Symbol('s')] },
+    roles: { implementer: Symbol('row'), supervisor: { harness: Symbol('h'), model: Symbol('m') } },
+    upgrade: Symbol('up'),
+  }));
+  assert.equal(projectConfigFromSettings(Symbol('settings')).checkCommand, '');
+});
+
+test('document readers and fallback chains tolerate Symbol and null-prototype inputs', () => {
+  for (const bad of [undefined, null, 1, 'cfg', [], Symbol('doc'), true]) {
+    assert.throws(() => projectConfigFromDocument(bad), isGuardError);
+    assert.throws(() => globalConfigFromDocument(bad), isGuardError);
+  }
+  assert.deepEqual(projectConfigFromDocument(Object.create(null)), defaultProjectConfig());
+  assert.deepEqual(globalConfigFromDocument(Object.create(null)), {});
+  assert.equal(parseFallbackChain(Symbol('chain')), undefined);
+  assert.equal(parseFallbackChain(Object.create(null)), undefined);
+  assert.equal(parseFallbackChain([Symbol('item'), null, [], 'x']), undefined);
+
+  const chain = parseFallbackChain([
+    Object.assign(Object.create(null), { harness: 'claude', model: 'm-1', command: Symbol('c') }),
+    Object.create({ harness: 'codex', model: 'inherited' }),
+  ]);
+  assert.equal(chain.length, 1);
+  assert.equal(chain[0].harness, 'command');
+  assert.equal(chain[0].model, 'm-1');
+  assert.equal(chain[0].command, HARNESS_PRESETS.claude);
+  assert.equal(clampLanes(Symbol('lanes')), DEFAULT_LANES);
 });
