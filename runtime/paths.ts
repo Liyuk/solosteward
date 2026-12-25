@@ -3,11 +3,138 @@ import type { FileHandle } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { basename, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
 
+/** Error messages must be strings. Symbol and null-prototype values throw inside `Error`. */
+function coerceErrorMessage(message: unknown): string {
+  if (typeof message === 'string') return message;
+  if (message === undefined) return '';
+  return describe(message);
+}
+
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
+function describe(value: unknown): string {
+  if (typeof value === 'string') return value.includes('\0') ? value.split('\0').join('\\0') : value;
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(value);
+    } catch {
+      return 'Symbol()';
+    }
+  }
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'NaN';
+    if (value === Infinity) return 'Infinity';
+    if (value === -Infinity) return '-Infinity';
+    return String(value);
+  }
+  if (typeof value === 'boolean' || typeof value === 'bigint') {
+    try {
+      return String(value);
+    } catch {
+      return typeof value;
+    }
+  }
+  if (typeof value === 'function') return '[function]';
+  try {
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+function segmentDiagnostic(part: unknown): string {
+  if (typeof part === 'string') {
+    try {
+      return JSON.stringify(part);
+    } catch {
+      return describe(part);
+    }
+  }
+  return describe(part);
+}
+
+/** Plain objects and `Object.create(null)` dictionaries. Arrays, dates, and class instances are not. */
+function isOptionRecord(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+/** Own-property read. A throwing getter is a failed read, never an unhandled TypeError. */
+function readOwn(record: object, key: string): { present: boolean; value: unknown; threw: boolean } {
+  try {
+    if (!Object.hasOwn(record, key)) return { present: false, value: undefined, threw: false };
+    return { present: true, value: (record as Record<string, unknown>)[key], threw: false };
+  } catch {
+    return { present: false, value: undefined, threw: true };
+  }
+}
+
+/** Node system errors, nullish throws, and throwing `code` getters must not raise TypeError here. */
+function errnoCode(err: unknown): string | undefined {
+  try {
+    if (err === null || typeof err !== 'object') return undefined;
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type MkdirFn = (path: string) => Promise<unknown> | unknown;
+
+function assertWithParentCall(fn: unknown, options: unknown): { create: boolean; mkdirFn: MkdirFn } {
+  if (typeof fn !== 'function') {
+    throw new TypeError(`withParent callback must be a function (${describe(fn)})`);
+  }
+  if (options == null) return { create: false, mkdirFn: mkdir };
+  if (!isOptionRecord(options)) {
+    throw new TypeError(`withParent options must be a plain object (${describe(options)})`);
+  }
+  const create = readOwn(options, 'create');
+  if (create.threw || (create.present && typeof create.value !== 'boolean')) {
+    throw new TypeError(`withParent options.create must be a boolean (${describe(create.value)})`);
+  }
+  const fs = readOwn(options, 'fs');
+  if (fs.threw || (fs.present && !isOptionRecord(fs.value))) {
+    throw new TypeError(`withParent options.fs must be a plain object (${describe(fs.value)})`);
+  }
+  const createFlag = create.present && create.value === true;
+  if (!fs.present) return { create: createFlag, mkdirFn: mkdir };
+  const mkdirOption = readOwn(fs.value as object, 'mkdir');
+  if (mkdirOption.threw || (mkdirOption.present && typeof mkdirOption.value !== 'function')) {
+    throw new TypeError(`withParent options.fs.mkdir must be a function (${describe(mkdirOption.value)})`);
+  }
+  const mkdirFn = mkdirOption.present ? (mkdirOption.value as MkdirFn).bind(fs.value) : mkdir;
+  return { create: createFlag, mkdirFn };
+}
+
+async function closeHandles(handles: FileHandle[]): Promise<unknown> {
+  let closeError: unknown;
+  let sawCloseError = false;
+  for (let i = handles.length - 1; i >= 0; i -= 1) {
+    try {
+      await handles[i].close();
+    } catch (err) {
+      if (!sawCloseError) {
+        sawCloseError = true;
+        closeError = err;
+      }
+    }
+  }
+  return sawCloseError ? closeError : undefined;
+}
+
 export class PathEscapeError extends Error {
   code: string;
 
-  constructor(message: string) {
-    super(message);
+  constructor(message?: unknown) {
+    super(coerceErrorMessage(message));
     this.name = 'PathEscapeError';
     this.code = 'RT_PATH_ESCAPE';
   }
@@ -45,7 +172,9 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
 
   async function resolveInside(...parts: string[]): Promise<string> {
     for (const part of parts) {
-      if (typeof part !== 'string' || part === '' || part.includes('\0')) throw new PathEscapeError(`Invalid path segment: ${JSON.stringify(part)}`);
+      if (typeof part !== 'string' || part === '' || part.includes('\0')) {
+        throw new PathEscapeError(`Invalid path segment: ${segmentDiagnostic(part)}`);
+      }
     }
     if (parts.length > 1 && parts.some((part) => isAbsolute(part))) {
       throw new PathEscapeError(`Absolute path segment not allowed with multiple segments: ${parts.join('/')}`);
@@ -65,7 +194,7 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
         return lexical;
       } catch (err: unknown) {
         if (err instanceof PathEscapeError) throw err;
-        const code = (err as NodeJS.ErrnoException).code;
+        const code = errnoCode(err);
         if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
       }
       try {
@@ -75,7 +204,7 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
         continue;
       } catch (err: unknown) {
         if (err instanceof PathEscapeError) throw err;
-        const code = (err as NodeJS.ErrnoException).code;
+        const code = errnoCode(err);
         if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
       }
       const parent = resolve(current, '..');
@@ -84,6 +213,19 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
       tail.push(basename(current));
       current = parent;
     }
+  }
+
+  async function resolveCall(receiver: unknown, path: string): Promise<string> {
+    let resolveFn: ((...parts: string[]) => Promise<string>) | undefined;
+    try {
+      if (receiver !== null && receiver !== undefined && typeof (receiver as Confinement).resolve === 'function') {
+        resolveFn = (receiver as Confinement).resolve;
+      }
+    } catch {
+      resolveFn = undefined;
+    }
+    if (resolveFn) return resolveFn.call(receiver, path);
+    return resolveInside(path);
   }
 
   // Linux supports fd-relative pathname traversal through procfs. Node has no
@@ -97,12 +239,13 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
     fn: (dir: string, base: string) => Promise<T> | T,
     options?: { create?: boolean; fs?: { mkdir: typeof mkdir } } | null,
   ): Promise<T> {
-    const { create = false, fs = { mkdir } } = options ?? {};
-    const lexical = await this.resolve(path);
+    const { create, mkdirFn } = assertWithParentCall(fn, options);
+    const lexical = await resolveCall(this, path);
     if (lexical === lexicalRoot) throw new PathEscapeError(`Cannot access parent of work root: ${path}`);
     const components = relative(lexicalRoot, dirname(lexical)).split(sep).filter(Boolean);
     if (components.includes('..')) throw new PathEscapeError(`Parent path escapes work root: ${path}`);
     const handles: FileHandle[] = [];
+    let failed = false;
     try {
       const rootHandle = await open(realRoot, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       handles.push(rootHandle);
@@ -122,13 +265,13 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
         const anchor = linux ? `/proc/self/fd/${parent.fd}` : parentPath;
         const next = `${anchor}/${component}`;
         if (create) {
-          try { await fs.mkdir(next); }
-          catch (err: unknown) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err; }
+          try { await mkdirFn(next); }
+          catch (err: unknown) { if (errnoCode(err) !== 'EEXIST') throw err; }
         }
         if (!linux) await verifyParent(parent, parentPath);
         try { handles.push(await open(next, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)); }
         catch (err: unknown) {
-          const code = (err as NodeJS.ErrnoException).code;
+          const code = errnoCode(err);
           if (code === 'ELOOP' || code === 'ENOTDIR') throw new PathEscapeError('Symlink or non-directory in confined path');
           throw err;
         }
@@ -146,8 +289,12 @@ export async function createConfinement(workRoot: string): Promise<Confinement> 
       } finally {
         if (!linux) await verifyParent(parent, parentPath);
       }
+    } catch (err) {
+      failed = true;
+      throw err;
     } finally {
-      for (const handle of handles.reverse()) await handle.close();
+      const closeError = await closeHandles(handles);
+      if (!failed && closeError !== undefined) throw closeError;
     }
   }
 
