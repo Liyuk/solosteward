@@ -28,25 +28,35 @@ index edd6cd2..7a097e8 100644
 +  keepRecent?: number;
 +};
 +
++function keepCountOf(options: unknown): number {
++  if (options === undefined || options === null) return DEFAULT_KEEP_RECENT_RELEASES;
++  if (!isRecord(options)) {
++    throw new TypeError(`options must be an object (${describe(options)})`);
++  }
++  const keepRecent = readField(options, 'keepRecent');
++  if (keepRecent === undefined) return DEFAULT_KEEP_RECENT_RELEASES;
++  if (typeof keepRecent !== 'number' || !Number.isFinite(keepRecent)) return DEFAULT_KEEP_RECENT_RELEASES;
++  return Math.max(0, Math.floor(keepRecent));
++}
++
 +/** Remove older 40-char hex SHA release directories beyond `keepRecent`, preserving `current`, `active`, `previous`, and non-SHA entries. */
-+export async function pruneOldReleases(
-+  releasesRoot: string,
-+  { keepRecent = DEFAULT_KEEP_RECENT_RELEASES }: PruneOldReleasesOptions = {},
-+): Promise<string[]> {
++export async function pruneOldReleases(releasesRoot: unknown, options?: unknown): Promise<string[]> {
++  const root = assertFsPath(releasesRoot, 'releasesRoot');
++  const keepCount = keepCountOf(options);
 +  let entries: Dirent[];
 +  try {
-+    entries = await readdir(releasesRoot, { withFileTypes: true });
++    entries = await readdir(root, { withFileTypes: true });
 +  } catch (err) {
-+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
++    if (errnoCode(err) === 'ENOENT') return [];
 +    throw err;
 +  }
 +
 +  const protectedShas = new Set<string>();
-+  const currentSha = await currentSymlinkSha(releasesRoot);
++  const currentSha = await currentSymlinkSha(root);
 +  if (currentSha) protectedShas.add(currentSha);
-+  const activeSha = await readActiveSha(releasesRoot);
++  const activeSha = await readActiveSha(root);
 +  if (activeSha) protectedShas.add(activeSha);
-+  const previousSha = await readPreviousSha(releasesRoot);
++  const previousSha = await readPreviousSha(root);
 +  if (previousSha) protectedShas.add(previousSha);
 +
 +  const candidates: Array<{ name: string; mtimeMs: number }> = [];
@@ -55,21 +65,20 @@ index edd6cd2..7a097e8 100644
 +    if (!SHA_RELEASE_RE.test(entry.name)) continue;
 +    if (protectedShas.has(entry.name)) continue;
 +    try {
-+      const info = await stat(join(releasesRoot, entry.name));
++      const info = await stat(join(root, entry.name));
 +      candidates.push({ name: entry.name, mtimeMs: info.mtimeMs });
 +    } catch (err) {
-+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
++      if (errnoCode(err) === 'ENOENT') continue;
 +      throw err;
 +    }
 +  }
 +
 +  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
-+  const keepCount = Number.isFinite(keepRecent) ? Math.max(0, Math.floor(keepRecent)) : DEFAULT_KEEP_RECENT_RELEASES;
 +  const toRemove = candidates.slice(keepCount);
 +
 +  const removed: string[] = [];
 +  for (const { name } of toRemove) {
-+    await rm(join(releasesRoot, name), { recursive: true, force: true });
++    await rm(join(root, name), { recursive: true, force: true });
 +    removed.push(name);
 +  }
 +  return removed;
@@ -79,8 +88,10 @@ index edd6cd2..7a097e8 100644
 +  try {
 +    await pruneOldReleases(releasesRoot);
 +  } catch (err) {
-+    const message = err instanceof Error ? err.message : String(err);
-+    console.error(`pruneOldReleases(${releasesRoot}) failed: ${message}`);
++    const message = errorText(err);
++    try {
++      console.error(`pruneOldReleases(${releasesRoot}) failed: ${message}`);
++    } catch { /* logging must not mask activation */ }
 +  }
 +}
 +
@@ -89,7 +100,7 @@ index edd6cd2..7a097e8 100644
    if (prior && prior !== sha) await writePreviousSha(releasesRoot, prior);
    await writeActiveSha(releasesRoot, sha);
    await swapCurrentSymlink(releasesRoot, sha);
-+  await pruneOldReleasesBestEffort(releasesRoot);
++  await pruneOldReleasesBestEffort(root);
  }
  
  async function runGit(
@@ -97,7 +108,7 @@ index edd6cd2..7a097e8 100644
        await writePreviousSha(deps.releasesRoot, deps.pinnedSha);
        await writeActiveSha(deps.releasesRoot, head);
        await swapCurrentSymlink(deps.releasesRoot, head);
-+      await pruneOldReleasesBestEffort(deps.releasesRoot);
++      await pruneOldReleasesBestEffort(releasesRoot);
        outcome = 'upgraded';
      } catch (err) {
        if (await installDirExists(destDir)) {
