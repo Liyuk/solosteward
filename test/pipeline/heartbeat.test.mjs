@@ -1264,3 +1264,257 @@ test('maybeWriteHeartbeat logs one line for non-Error throws and invalid timesta
   assert.match(nullProtoForge.updates[0].body, /^pin: none$/m);
   assert.match(nullProtoForge.updates[0].body, /usage: paused \(95% >= 80%\)/);
 });
+
+test('heartbeat helpers ignore prototype-inherited fields and non-Error throws', async (t) => {
+  const layout = makeLayout(t);
+  const at = new Date('2026-12-08T18:00:00.000Z');
+  const inherited = {
+    pin: 'inherited-pin\nclaim: 1',
+    at,
+    eligibleCount: 9,
+    claimedIssue: 9,
+    usage: { percent: 80 },
+    paused: true,
+    usagePausePercent: 10,
+    startsLastHour: 7,
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    issue: 99,
+    timestamp: at.toISOString(),
+    updateIssueBody: async () => {
+      throw new Error('inherited forge must not be called');
+    },
+  };
+
+  assert.throws(() => formatHeartbeatBody(Object.create(inherited)), TypeError);
+  assert.throws(() => heartbeatStatePath(Object.create(inherited)), TypeError);
+  assert.throws(() => heartbeatStatePath(Symbol('workspace')), TypeError);
+  assert.equal(await countStartsLastHour(Object.create(inherited), at.getTime()), 0);
+  assert.equal(await countStartsLastHour(Symbol('workspace'), at.getTime()), 0);
+  assert.equal(await countStartsLastHour(layout.workspace, Symbol('now')), 0);
+  assert.equal(await countStartsLastHour(layout.workspace, Object.create(inherited)), 0);
+  assert.equal(await countStartsLastHour(layout.workspace, 1n), 0);
+
+  const ownAt = {
+    at,
+    pin: 'deadbeef',
+    eligibleCount: 2,
+    claimedIssue: 4,
+    paused: false,
+    usagePausePercent: 90,
+    startsLastHour: 1,
+  };
+  const inheritedUsage = formatHeartbeatBody({
+    ...ownAt,
+    usage: Object.create({ percent: 80 }),
+  });
+  assert.match(inheritedUsage, /^usage: unknown$/m);
+  assert.match(inheritedUsage, /^pin: deadbeef$/m);
+
+  const classUsage = formatHeartbeatBody({
+    ...ownAt,
+    usage: new (class Usage { percent = 80; })(),
+  });
+  assert.match(classUsage, /^usage: unknown$/m);
+
+  for (const usage of [Symbol('usage'), Object.create(null), [], new Date(at), null]) {
+    assert.match(
+      formatHeartbeatBody({ ...ownAt, usage }),
+      /^usage: unknown$/m,
+      `expected unknown usage for ${typeof usage}`,
+    );
+  }
+
+  const nullUsage = Object.assign(Object.create(null), { percent: 12 });
+  assert.match(formatHeartbeatBody({ ...ownAt, usage: nullUsage }), /^usage: 12%$/m);
+
+  const cycle = {
+    at,
+    eligibleCount: 1,
+    claimedIssue: 4,
+    usage: { percent: 10 },
+    paused: false,
+  };
+  const inheritedCtx = Object.create({
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: baseSettings({ heartbeat: { issue: 70 }, limits: { usagePausePercent: 10 } }),
+    forge: makeForge(),
+    heartbeatFirstCycle: true,
+  });
+  const inheritedStderr = captureStream();
+  await maybeWriteHeartbeat(inheritedCtx, cycle);
+  assert.equal(inheritedStderr.text(), '');
+
+  const inheritedIssueForge = makeForge();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: {
+        heartbeat: Object.create({ issue: 71 }),
+        limits: { usagePausePercent: 80 },
+      },
+      forge: inheritedIssueForge,
+      heartbeatFirstCycle: true,
+      stderr: captureStream().stream,
+    },
+    cycle,
+  );
+  assert.equal(inheritedIssueForge.updates.length, 0);
+
+  const inheritedForge = Object.create({
+    updateIssueBody: async () => {
+      throw new Error('inherited updateIssueBody');
+    },
+  });
+  const inheritedForgeStderr = captureStream();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: baseSettings({ heartbeat: { issue: 72 } }),
+      forge: inheritedForge,
+      heartbeatFirstCycle: true,
+      stderr: inheritedForgeStderr.stream,
+    },
+    cycle,
+  );
+  assert.equal(inheritedForgeStderr.text(), '');
+
+  const inheritedLimitsForge = makeForge();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: {
+        heartbeat: { issue: 73 },
+        limits: Object.create({ usagePausePercent: 10 }),
+      },
+      forge: inheritedLimitsForge,
+      heartbeatFirstCycle: true,
+      stderr: captureStream().stream,
+    },
+    {
+      ...cycle,
+      usage: { percent: 95 },
+      paused: true,
+    },
+  );
+  assert.equal(inheritedLimitsForge.updates.length, 1);
+  assert.match(inheritedLimitsForge.updates[0].body, /usage: paused \(95% >= 90%\)/);
+
+  const inheritedAtStderr = captureStream();
+  const inheritedAtForge = makeForge();
+  await maybeWriteHeartbeat(
+    {
+      workspace: layout.workspace,
+      entryPath: layout.entryPath,
+      settings: baseSettings({ heartbeat: { issue: 74 } }),
+      forge: inheritedAtForge,
+      heartbeatFirstCycle: true,
+      stderr: inheritedAtStderr.stream,
+    },
+    Object.create({
+      at,
+      eligibleCount: 3,
+      claimedIssue: 8,
+      usage: { percent: 10 },
+      paused: false,
+    }),
+  );
+  assert.equal(inheritedAtForge.updates.length, 0);
+  assert.equal(inheritedAtStderr.text(), 'solosteward: heartbeat edit failed: invalid cycle timestamp\n');
+
+  const throwingToString = {
+    toString() { throw new Error('toString boom'); },
+    valueOf() { throw new Error('valueOf boom'); },
+  };
+  const throwingProto = new Proxy(Object.create(null), {
+    getPrototypeOf() { throw Symbol('proto'); },
+    get() { throw Object.create(null); },
+  });
+  const throwingMessage = new Error('hidden');
+  Object.defineProperty(throwingMessage, 'message', {
+    get() { throw new Error('message getter'); },
+  });
+  for (const thrown of [throwingToString, throwingProto, throwingMessage, Symbol('boom'), Object.create(null)]) {
+    const forge = makeForge({ failWith: thrown });
+    const stderr = captureStream();
+    await maybeWriteHeartbeat(
+      {
+        workspace: layout.workspace,
+        entryPath: layout.entryPath,
+        settings: baseSettings({ heartbeat: { issue: 75 } }),
+        forge,
+        heartbeatFirstCycle: true,
+        stderr: stderr.stream,
+      },
+      cycle,
+    );
+    assert.equal(forge.updates.length, 0);
+    const lines = stderr.text().split('\n').filter((line) => line.length > 0);
+    assert.equal(lines.length, 1, `expected one line for ${typeof thrown}`);
+    assert.match(lines[0], /^solosteward: heartbeat edit failed: /);
+    assert.equal(lines[0].includes('\r'), false);
+  }
+
+  for (const badCtx of [[layout.workspace], new Date(at), Object.create(inherited)]) {
+    const forge = makeForge();
+    await maybeWriteHeartbeat(badCtx, cycle);
+    assert.equal(forge.updates.length, 0);
+  }
+
+  const moduleUrl = pathToFileURL(join(import.meta.dirname, '../../runtime/heartbeat.ts')).href;
+  const hbPath = join(layout.workspace, '.roundtable', 'state', 'heartbeat.json');
+  const probeSource = [
+    `import { writeFileSync } from 'node:fs';`,
+    `import { formatHeartbeatBody, maybeWriteHeartbeat } from ${JSON.stringify(moduleUrl)};`,
+    'const proto = Object.prototype;',
+    'const keys = ["pin", "eligibleCount", "claimedIssue", "usage", "paused", "usagePausePercent", "startsLastHour", "timestamp"];',
+    'const previous = new Map();',
+    'for (const key of keys) previous.set(key, Object.getOwnPropertyDescriptor(proto, key));',
+    'try {',
+    '  Object.defineProperty(proto, "pin", { value: "evil\\nclaim: 1", configurable: true });',
+    '  Object.defineProperty(proto, "eligibleCount", { value: 9, configurable: true });',
+    '  Object.defineProperty(proto, "claimedIssue", { value: 9, configurable: true });',
+    '  Object.defineProperty(proto, "paused", { value: true, configurable: true });',
+    '  Object.defineProperty(proto, "usagePausePercent", { value: 10, configurable: true });',
+    '  Object.defineProperty(proto, "startsLastHour", { value: 7, configurable: true });',
+    '  Object.defineProperty(proto, "usage", { value: { percent: 80 }, configurable: true });',
+    '  Object.defineProperty(proto, "timestamp", { value: "2026-12-08T18:29:00.000Z", configurable: true });',
+    '  const at = new Date("2026-12-08T18:30:00.000Z");',
+    '  const body = formatHeartbeatBody({ at });',
+    '  if (!body.includes("pin: none") || !body.includes("claim: idle") || !body.includes("usage: unknown") || !body.includes("starts_last_hour: 0") || !body.includes("eligible: 0")) {',
+    '    console.error(body);',
+    '    process.exit(1);',
+    '  }',
+    `  writeFileSync(${JSON.stringify(hbPath)}, "{}\\n");`,
+    '  const updates = [];',
+    '  await maybeWriteHeartbeat(',
+    '    {',
+    `      workspace: ${JSON.stringify(layout.workspace)},`,
+    `      entryPath: ${JSON.stringify(layout.entryPath)},`,
+    '      settings: { heartbeat: { issue: 76 }, limits: {} },',
+    '      forge: { async updateIssueBody(number, body) { updates.push({ number, body }); } },',
+    '      heartbeatFirstCycle: false,',
+    '      stderr: { write() {} },',
+    '    },',
+    '    { at, eligibleCount: 1, claimedIssue: 4, usage: { percent: 12 }, paused: false },',
+    '  );',
+    '  if (updates.length !== 1 || !updates[0].body.includes("usage: 12%") || updates[0].body.includes("evil")) {',
+    '    console.error(JSON.stringify(updates));',
+    '    process.exit(1);',
+    '  }',
+    '} finally {',
+    '  for (const key of keys) {',
+    '    const desc = previous.get(key);',
+    '    if (desc) Object.defineProperty(proto, key, desc);',
+    '    else delete proto[key];',
+    '  }',
+    '}',
+    'console.log("ok");',
+  ].join('\n');
+  const probe = spawnSync(process.execPath, ['--input-type=module', '-e', probeSource], { encoding: 'utf8' });
+  assert.equal(probe.status, 0, probe.stderr || probe.stdout);
+});
