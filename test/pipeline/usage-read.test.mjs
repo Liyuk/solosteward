@@ -13,6 +13,7 @@ import {
   parseWeeklyUsagePercent,
   parseWeeklyUsageResetKey,
   readWeeklyUsage,
+  readWeeklyUsagePercent,
   runLoop,
   usagePauseJournalId,
   usageResumeJournalId,
@@ -256,10 +257,32 @@ test('readWeeklyUsage normalizes non-finite and negative ctx.usagePercent result
   assert.equal(validSnap.percent, 33.3);
 });
 
-test('isoWeekKey rejects non-Date and invalid Date inputs', () => {
+test('isoWeekKey guards non-Date and invalid Date inputs without NaN-WNaN', () => {
   assert.equal(isoWeekKey(new Date('2026-01-15T12:00:00Z')), '2026-W03');
-  for (const bad of [new Date('invalid'), new Date(Number.NaN), null, undefined, '2026-01-15', 0, Number.NaN]) {
-    assert.throws(() => isoWeekKey(/** @type {any} */ (bad)), TypeError);
+  const throwing = new Date('2026-01-15T12:00:00Z');
+  throwing.getTime = () => {
+    throw new Error('getTime');
+  };
+  const yearThrow = new Date('2026-01-15T12:00:00Z');
+  yearThrow.getFullYear = () => {
+    throw new Error('year');
+  };
+  for (const bad of [
+    new Date('invalid'),
+    new Date(Number.NaN),
+    throwing,
+    yearThrow,
+    null,
+    undefined,
+    '2026-01-15',
+    0,
+    Number.NaN,
+    Symbol('week'),
+    Object.create(null),
+  ]) {
+    const key = isoWeekKey(/** @type {any} */ (bad));
+    assert.equal(key, '0000-W00');
+    assert.doesNotMatch(key, /NaN/);
   }
 });
 
@@ -295,7 +318,7 @@ test('parseWeeklyUsageResetKey rejects control-character and whitespace-only key
 
 test('syncUsagePauseJournal rejects invalid windowKey and nulls invalid percent', (t) => {
   const layout = pinLayout(t);
-  for (const bad of [null, undefined, 1, '', '   ', '\n', 'bad\rkey', 'a\u0000b', ' \t ', { toString: () => '2026-03-01' }]) {
+  for (const bad of [null, undefined, 1, '', '   ', '\n', 'bad\rkey', 'a\u0000b', ' \t ', { toString: () => '2026-03-01' }, Symbol('week'), Object.create(null)]) {
     assert.throws(
       () => syncUsagePauseJournal(layout.workspace, /** @type {any} */ (bad), true, 10),
       TypeError,
@@ -317,7 +340,15 @@ test('syncUsagePauseJournal rejects invalid windowKey and nulls invalid percent'
 test('formatPollCycleLine rejects invalid Date and tolerates malformed usage', () => {
   const usage = { percent: 15, windowKey: '2026-W03' };
   const at = new Date('2026-01-15T12:00:00.000Z');
-  for (const bad of [new Date('invalid'), new Date(Number.NaN), null, undefined, '2026-01-15', 0]) {
+  const throwingTime = new Date('2026-01-15T12:00:00.000Z');
+  throwingTime.getTime = () => {
+    throw new Error('getTime');
+  };
+  const throwingIso = new Date('2026-01-15T12:00:00.000Z');
+  throwingIso.toISOString = () => {
+    throw new RangeError('iso');
+  };
+  for (const bad of [new Date('invalid'), new Date(Number.NaN), throwingTime, throwingIso, null, undefined, '2026-01-15', 0, Symbol('at'), Object.create(null)]) {
     assert.throws(
       () => formatPollCycleLine(/** @type {any} */ (bad), 1, 5, usage, false, 90),
       TypeError,
@@ -422,3 +453,369 @@ test('readWeeklyUsage treats non-function usageSpawn as missing and nullish chil
     assert.match(err.text(), /grok usage spawn failed/);
   }
 });
+
+test('journal ids do not throw on Symbol, null-prototype, or non-string window keys', () => {
+  assert.equal(usagePauseJournalId('2026-W03'), 'usage_pause:2026-W03');
+  assert.equal(usageResumeJournalId('2026-W03'), 'usage_resume:2026-W03');
+  assert.equal(usagePauseJournalId('  spaced  '), 'usage_pause:  spaced  ');
+  const hostile = {
+    toString() {
+      throw new Error('toString');
+    },
+    valueOf() {
+      throw new Error('valueOf');
+    },
+  };
+  for (const bad of [Symbol('week'), Object.create(null), hostile, 12, null, undefined, true]) {
+    assert.equal(usagePauseJournalId(/** @type {any} */ (bad)), 'usage_pause:');
+    assert.equal(usageResumeJournalId(/** @type {any} */ (bad)), 'usage_resume:');
+  }
+});
+
+test('weeklyUsagePauseWindowKey ignores invalid dates and hostile usage payloads', () => {
+  const at = new Date('2026-01-15T12:00:00Z');
+  assert.equal(weeklyUsagePauseWindowKey(null, at), '2026-W03');
+  assert.equal(weeklyUsagePauseWindowKey(Symbol('usage'), new Date('invalid')), '0000-W00');
+  assert.equal(weeklyUsagePauseWindowKey(Object.create(null), new Date(Number.NaN)), '0000-W00');
+  assert.equal(
+    weeklyUsagePauseWindowKey({ resetsAt: '2026-06-01' }, /** @type {any} */ (Symbol('at'))),
+    '2026-06-01',
+  );
+  const throwing = {};
+  Object.defineProperty(throwing, 'resetsAt', {
+    get() {
+      throw new Error('resetsAt');
+    },
+  });
+  Object.defineProperty(throwing, 'plan', {
+    get() {
+      throw new Error('plan');
+    },
+  });
+  assert.equal(weeklyUsagePauseWindowKey(throwing, at), '2026-W03');
+});
+
+test('parseWeeklyUsage helpers ignore throwing getters, sparse arrays, Symbol, and null-prototype holes', () => {
+  const boom = () => {
+    throw new Error('getter');
+  };
+  const percentRoot = {};
+  Object.defineProperty(percentRoot, 'usedPercent', { get: boom });
+  percentRoot.plan = { weeklyLimit: { percent: 18 } };
+  assert.equal(parseWeeklyUsagePercent(percentRoot), 18);
+
+  const percentPlan = { usedPercent: Number.NaN };
+  Object.defineProperty(percentPlan, 'plan', { get: boom });
+  assert.equal(parseWeeklyUsagePercent(percentPlan), null);
+
+  const percentLimit = { plan: {} };
+  Object.defineProperty(percentLimit.plan, 'weeklyLimit', { get: boom });
+  assert.equal(parseWeeklyUsagePercent(percentLimit), null);
+
+  const nestedPercent = { plan: { weeklyLimit: {} } };
+  Object.defineProperty(nestedPercent.plan.weeklyLimit, 'percent', { get: boom });
+  assert.equal(parseWeeklyUsagePercent(nestedPercent), null);
+
+  const resetRoot = {};
+  Object.defineProperty(resetRoot, 'resetsAt', { get: boom });
+  resetRoot.plan = { weeklyLimit: { resetAt: '2026-09-01' } };
+  assert.equal(parseWeeklyUsageResetKey(resetRoot), '2026-09-01');
+
+  const resetPlan = {};
+  Object.defineProperty(resetPlan, 'plan', { get: boom });
+  assert.equal(parseWeeklyUsageResetKey(resetPlan), null);
+
+  const resetLimit = { plan: {} };
+  Object.defineProperty(resetLimit.plan, 'weeklyLimit', { get: boom });
+  assert.equal(parseWeeklyUsageResetKey(resetLimit), null);
+
+  const nestedReset = { plan: { weeklyLimit: {} } };
+  Object.defineProperty(nestedReset.plan.weeklyLimit, 'weeklyReset', { get: boom });
+  assert.equal(parseWeeklyUsageResetKey(nestedReset), null);
+
+  const sparse = [];
+  sparse.length = 1_000_000_000;
+  Object.defineProperty(sparse, '1', { get: boom });
+  assert.equal(parseWeeklyUsagePercent(sparse), null);
+  assert.equal(parseWeeklyUsageResetKey(sparse), null);
+  assert.equal(parseWeeklyUsagePercent(Symbol('usage')), null);
+  assert.equal(parseWeeklyUsageResetKey(Symbol('usage')), null);
+  assert.equal(parseWeeklyUsagePercent(Object.create(null)), null);
+  assert.equal(parseWeeklyUsageResetKey(Object.create(null)), null);
+
+  const nullPlan = Object.create(null);
+  const nullLimit = Object.create(null);
+  nullLimit.percent = 9;
+  nullLimit.resetAt = '2026-04-01';
+  nullPlan.weeklyLimit = nullLimit;
+  const nullRoot = Object.create(null);
+  nullRoot.plan = nullPlan;
+  assert.equal(parseWeeklyUsagePercent(nullRoot), 9);
+  assert.equal(parseWeeklyUsageResetKey(nullRoot), '2026-04-01');
+
+  const inherited = Object.create({ usedPercent: 77, resetsAt: '2026-05-01' });
+  assert.equal(parseWeeklyUsagePercent(inherited), null);
+  assert.equal(parseWeeklyUsageResetKey(inherited), null);
+});
+
+test('pause helpers fail closed for Symbol and null-prototype inputs', () => {
+  for (const bad of [Symbol('pct'), Object.create(null), { valueOf() { throw new Error('valueOf'); } }]) {
+    assert.equal(usageShouldPause(/** @type {any} */ (bad), 90), true);
+    assert.equal(usageShouldPause(10, /** @type {any} */ (bad)), true);
+    assert.equal(weeklyUsagePauseReason(/** @type {any} */ (bad), 90, false), 'unknown');
+    assert.equal(weeklyUsagePauseReason(/** @type {any} */ (bad), 90, true), 'paused (weekly limit unknown)');
+    assert.equal(weeklyUsagePauseReason(40, /** @type {any} */ (bad), true), 'paused (40%)');
+    assert.doesNotMatch(weeklyUsagePauseReason(40, /** @type {any} */ (bad), false), /NaN|Symbol/);
+  }
+  assert.equal(describeWeeklyUsageUnknown(/** @type {any} */ (Symbol('reason'))), 'grok usage JSON missing weekly percent');
+  assert.equal(describeWeeklyUsageUnknown(/** @type {any} */ (Object.create(null))), 'grok usage JSON missing weekly percent');
+});
+
+test('readWeeklyUsage guards throwing getters, NUL workspace, sparse path entries, and hostile spawn output', async (t) => {
+  const layout = pinLayout(t);
+  const at = new Date('2026-01-15T12:00:00Z');
+  const boom = () => {
+    throw new Error('getter');
+  };
+
+  const throwingCtx = {
+    ...layout,
+    usagePauseWindowKey: '2026-custom',
+    usagePercent: async () => 6,
+  };
+  Object.defineProperty(throwingCtx, 'usagePauseAt', { get: boom });
+  Object.defineProperty(throwingCtx, 'pathEntries', { get: boom });
+  Object.defineProperty(throwingCtx, 'usageSpawn', { get: boom });
+  Object.defineProperty(throwingCtx, 'stderr', { get: boom });
+  const throwingSnap = await readWeeklyUsage(throwingCtx);
+  assert.equal(throwingSnap.percent, 6);
+  assert.equal(throwingSnap.windowKey, '2026-custom');
+
+  const inherited = Object.create({ usagePercent: async () => 99, usagePauseWindowKey: 'inherited' });
+  inherited.workspace = layout.workspace;
+  inherited.usagePercent = async () => 4;
+  inherited.usagePauseAt = at;
+  await assert.rejects(() => readWeeklyUsage(inherited), TypeError);
+
+  const nulSnap = await readWeeklyUsage({
+    ...layout,
+    workspace: `${layout.workspace}\0`,
+    usagePauseAt: at,
+    usagePercent: async () => 8,
+  });
+  assert.equal(nulSnap.percent, 8);
+
+  let spawned = false;
+  const nulErr = captureStream();
+  const nulSpawn = await readWeeklyUsage({
+    ...layout,
+    workspace: `${layout.workspace}\0`,
+    stderr: nulErr.stream,
+    usageSpawn: () => {
+      spawned = true;
+      return null;
+    },
+  });
+  assert.equal(spawned, false);
+  assert.equal(nulSpawn.percent, null);
+  assert.match(nulErr.text(), /grok usage spawn failed/);
+
+  const dirs = [];
+  dirs.length = 1_000_000_000;
+  Object.defineProperty(dirs, '0', { value: layout.pathEntries[0] });
+  Object.defineProperty(dirs, '2', { get: boom });
+  dirs[4] = 'bad\0dir';
+  const sparseSnap = await readWeeklyUsage({
+    ...layout,
+    pathEntries: dirs,
+    usageSpawn: usageSpawnFromJson(JSON.stringify({ usedPercent: 21, resetsAt: '2026-03-03' })),
+  });
+  assert.equal(sparseSnap.percent, 21);
+  assert.equal(sparseSnap.windowKey, '2026-03-03');
+
+  for (const badEntries of [Symbol('path'), Object.create(null), { 0: layout.pathEntries[0] }]) {
+    const err = captureStream();
+    const snap = await readWeeklyUsage({
+      ...layout,
+      pathEntries: /** @type {any} */ (badEntries),
+      stderr: err.stream,
+      usageSpawn: () => {
+        throw new Error('must not spawn');
+      },
+    });
+    assert.equal(snap.percent, null);
+    assert.match(err.text(), /grok not found on PATH/);
+  }
+
+  const nonCallable = await readWeeklyUsage({
+    ...layout,
+    usagePercent: /** @type {any} */ ({ not: 'callable' }),
+    stderr: { write: Symbol('write') },
+    usageSpawn: /** @type {any} */ (Object.create(null)),
+  });
+  assert.equal(nonCallable.percent, null);
+
+  const throwingWrite = await readWeeklyUsage({
+    ...layout,
+    stderr: {
+      write() {
+        throw new Error('write');
+      },
+    },
+    usageSpawn: () => {
+      throw new Error('spawn');
+    },
+  });
+  assert.equal(throwingWrite.percent, null);
+
+  const rejected = await readWeeklyUsage({
+    ...layout,
+    usagePauseAt: at,
+    usagePercent: async () => {
+      throw new Error('usage');
+    },
+  });
+  assert.equal(rejected.percent, null);
+  assert.equal(rejected.windowKey, '2026-W03');
+
+  const symbolPercent = await readWeeklyUsage({
+    ...layout,
+    usagePercent: async () => /** @type {any} */ (Symbol('pct')),
+  });
+  assert.equal(symbolPercent.percent, null);
+  assert.equal(await readWeeklyUsagePercent({
+    ...layout,
+    usagePercent: async () => 13,
+  }), 13);
+  await assert.rejects(() => readWeeklyUsagePercent(/** @type {any} */ (Symbol('ctx'))), TypeError);
+
+  const stdoutThrow = {
+    on(event, fn) {
+      if (event === 'close') fn(0);
+    },
+    get stdout() {
+      throw new Error('stdout');
+    },
+  };
+  const onThrow = {
+    on() {
+      throw new Error('register');
+    },
+  };
+  const evilChunk = {
+    toString() {
+      throw new Error('chunk');
+    },
+  };
+  const mixed = {
+    on(event, fn) {
+      if (event === 'close') fn(0);
+    },
+    stdout: {
+      on(event, fn) {
+        if (event !== 'data') return;
+        fn(Symbol('chunk'));
+        fn(Object.create(null));
+        fn(evilChunk);
+        fn(Buffer.from(JSON.stringify({ usedPercent: 17, weeklyResetAt: '2026-05-05' })));
+      },
+    },
+  };
+  for (const child of [Symbol('child'), Object.create(null), { on: 'nope' }, { get on() { throw new Error('on'); } }, stdoutThrow, onThrow]) {
+    const err = captureStream();
+    const snap = await Promise.race([
+      readWeeklyUsage({
+        ...layout,
+        stderr: err.stream,
+        usageSpawn: () => child,
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('hung')), 500)),
+    ]);
+    assert.equal(snap.percent, null);
+    assert.match(err.text(), /grok usage spawn failed|grok usage failed or returned empty output/);
+  }
+  const mixedSnap = await readWeeklyUsage({
+    ...layout,
+    usageSpawn: () => mixed,
+  });
+  assert.equal(mixedSnap.percent, 17);
+  assert.equal(mixedSnap.windowKey, '2026-05-05');
+});
+
+test('syncUsagePauseJournal guards NUL workspace, hostile window keys, and malformed inbox rows', (t) => {
+  const layout = pinLayout(t);
+  for (const bad of [Symbol('ws'), Object.create(null), '', '   ', `${layout.workspace}\0`, null]) {
+    assert.throws(
+      () => syncUsagePauseJournal(/** @type {any} */ (bad), '2026-W03', true, 10),
+      TypeError,
+    );
+  }
+  assert.equal(openInbox(layout.workspace).rows().length, 0);
+
+  syncUsagePauseJournal(layout.workspace, '2026-W03', /** @type {any} */ (Symbol('paused')), /** @type {any} */ (Symbol('pct')));
+  const paused = openInbox(layout.workspace).row(usagePauseJournalId('2026-W03'));
+  assert.ok(paused);
+  assert.equal(paused.body.percent, null);
+
+  const inboxFile = join(layout.workspace, '.roundtable', 'state', 'inbox.jsonl');
+  writeFileSync(inboxFile, '{"type":"not-a-row"}\n');
+  assert.doesNotThrow(() => syncUsagePauseJournal(layout.workspace, '2026-W09', true, 3));
+
+  writeFileSync(
+    inboxFile,
+    [
+      JSON.stringify({ type: 'row', id: 'note:1', kind: 'note', body: {}, at: 1 }),
+      JSON.stringify({
+        type: 'row',
+        id: 'usage_pause:2026-W11',
+        kind: 'usage_pause',
+        body: { percent: 1, window: '2026-W11' },
+        at: 2,
+      }),
+      JSON.stringify({ type: 'row', id: 'usage_pause:', kind: 'usage_pause', body: {}, at: 3 }),
+    ].join('\n') + '\n',
+  );
+  syncUsagePauseJournal(layout.workspace, '2026-W11', false, 2);
+  assert.ok(openInbox(layout.workspace).row(usageResumeJournalId('2026-W11')));
+  assert.equal(openInbox(layout.workspace).row(usageResumeJournalId('')), undefined);
+});
+
+test('formatPollCycleLine guards Symbol, null-prototype, throwing, and inherited usage fields', () => {
+  const at = new Date('2026-01-15T12:00:00.000Z');
+  const usage = { percent: 15, windowKey: '2026-W03' };
+  assert.equal(
+    formatPollCycleLine(at, /** @type {any} */ (Symbol('n')), /** @type {any} */ (Object.create(null)), usage, false, /** @type {any} */ (Symbol('t'))),
+    '2026-01-15T12:00:00.000Z eligible=0 claim=idle usage=15%',
+  );
+  assert.equal(
+    formatPollCycleLine(at, /** @type {any} */ (Object.create(null)), /** @type {any} */ (Symbol('issue')), usage, true, /** @type {any} */ (Object.create(null))),
+    '2026-01-15T12:00:00.000Z eligible=0 claim=idle usage=paused (15%)',
+  );
+
+  const throwing = { windowKey: 'w' };
+  Object.defineProperty(throwing, 'percent', {
+    get() {
+      throw new Error('percent');
+    },
+  });
+  assert.equal(
+    formatPollCycleLine(at, 1, null, /** @type {any} */ (throwing), false, 90),
+    '2026-01-15T12:00:00.000Z eligible=1 claim=idle usage=unknown',
+  );
+
+  const inherited = Object.create({ percent: 80 });
+  inherited.windowKey = 'w';
+  assert.equal(
+    formatPollCycleLine(at, 1, null, inherited, false, 90),
+    '2026-01-15T12:00:00.000Z eligible=1 claim=idle usage=unknown',
+  );
+
+  const nullProto = Object.create(null);
+  nullProto.percent = 12;
+  nullProto.windowKey = 'w';
+  assert.equal(
+    formatPollCycleLine(at, 1, 7, nullProto, false, 90),
+    '2026-01-15T12:00:00.000Z eligible=1 claim=7 usage=12%',
+  );
+});
+
