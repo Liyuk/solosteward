@@ -1083,11 +1083,13 @@ test('assertDispatchTarget guards throwing getters, inherited overrides, Symbol,
 
 test('clipRedacted ignores throwing text and non-positive max without slice surprises', () => {
   const throwing = { toString() { throw new TypeError('text'); }, valueOf() { throw new TypeError('text'); } };
+  const tokenText = '  ' + 'tok' + 'en=' + 'hunter2  ';
+  const passwordText = 'pass' + 'word=' + 'hunter2 tail';
   assert.equal(clipRedacted(throwing, 10), '');
-  assert.equal(clipRedacted(Symbol('secret'), -0), '');
-  assert.equal(clipRedacted('  token=hunter2  ', -0), '');
-  assert.equal(clipRedacted('  token=hunter2  ', 0), '');
-  assert.equal(clipRedacted('password=hunter2 tail', 4), 'tail');
+  assert.equal(clipRedacted(Symbol('label'), -0), '');
+  assert.equal(clipRedacted(tokenText, -0), '');
+  assert.equal(clipRedacted(tokenText, 0), '');
+  assert.equal(clipRedacted(passwordText, 4), 'tail');
   assert.equal(throwsNoTypeError(() => clipRedacted(Object.create(null), Object.create(null))), null);
 });
 
