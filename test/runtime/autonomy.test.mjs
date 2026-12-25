@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -112,8 +113,12 @@ test('mergeAutonomy clones default list arrays when omitted from host', () => {
 });
 
 test('mergeAutonomy rejects non-object host inputs and deduplicates ignored list entries', () => {
-  for (const invalidHost of [null, undefined, [], 'str', 42, true, new Date()]) {
-    assert.throws(() => mergeAutonomy(baseConfig, invalidHost), /plain object/i);
+  for (const invalidHost of [null, undefined, [], 'str', 42, true, new Date(), Symbol('host'), Object.create(Date.prototype)]) {
+    assert.throws(() => mergeAutonomy(baseConfig, invalidHost), (err) => {
+      assert.match(err.message, /plain object/i);
+      assert.equal(err.message.includes('Symbol'), false);
+      return true;
+    });
   }
 
   const { autonomy, ignored } = mergeAutonomy(baseConfig, {
@@ -346,6 +351,8 @@ test('loadAutonomy tolerates omitted or nullish options and rejects malformed pa
     [{ defaultsPath: dir, hostPath: null }, 'hostPath'],
     [{ defaultsPath: dir, hostPath: 42 }, 'hostPath'],
     [{ defaultsPath: unread, hostPath: false }, 'hostPath'],
+    [{ defaultsPath: Symbol('defaults'), hostPath: dir }, 'defaultsPath'],
+    [{ defaultsPath: dir, hostPath: Symbol('host') }, 'hostPath'],
   ];
 
   for (const [options, key] of cases) {
@@ -376,4 +383,304 @@ test('autonomyTier fails closed when autonomy list fields are missing or non-arr
       { tier: 'auto-notify', reasons: [] },
     );
   }
+});
+
+const throwingToString = () => ({
+  toString() { throw new TypeError('toString'); },
+  valueOf() { throw new TypeError('valueOf'); },
+});
+
+function assertCleanError(err, pattern) {
+  assert.ok(err instanceof Error);
+  assert.equal(err instanceof TypeError && /Symbol|null|undefined/.test(err.message), false);
+  assert.match(err.message, pattern);
+  assert.equal(err.message.includes('\0'), false);
+  assert.equal(err.message.includes('Symbol('), false);
+  return true;
+}
+
+test('globMatches rejects blank, NUL, Symbol, and non-string inputs without throwing', () => {
+  for (const bad of [null, undefined, '', '   ', '\t', '\n', '\0', 'docs/a.md\0', 'bad\0glob', 0, 1, true, false, Symbol('path'), Object.create(null), [], {}, new Date(), () => {}]) {
+    assert.equal(globMatches(bad, 'docs/**'), false);
+    assert.equal(globMatches('docs/a.md', bad), false);
+    assert.equal(globMatches(bad, bad), false);
+  }
+  assert.equal(globMatches('   ', '**'), false);
+  assert.equal(globMatches('docs/a.md', 'docs/**'), true);
+});
+
+test('mergeAutonomy accepts null-prototype config and rejects Symbol, NUL, and throwing getters cleanly', () => {
+  const defaults = Object.assign(Object.create(null), baseConfig);
+  const host = Object.assign(Object.create(null), {
+    kinds: ['merge', 'extra-kind'],
+    notifyTtlDays: 2,
+    safetyApprover: 'owner',
+    extra: Symbol('secret'),
+  });
+  const { autonomy, ignored } = mergeAutonomy(defaults, host);
+  assert.deepEqual(autonomy.kinds, ['merge']);
+  assert.equal(autonomy.notifyTtlDays, 2);
+  assert.equal(autonomy.safetyApprover, 'owner');
+  assert.deepEqual(ignored, ['kinds:extra-kind', 'extra']);
+  assert.notEqual(autonomy.kinds, defaults.kinds);
+
+  const inherited = Object.assign(Object.create({ leaked: true }), baseConfig);
+  assert.throws(() => mergeAutonomy(inherited, {}), /Defaults autonomy config must be a plain object/);
+  assert.throws(() => mergeAutonomy(baseConfig, inherited), /Host autonomy config must be a plain object/);
+  assert.throws(() => mergeAutonomy(Symbol('defaults'), {}), (err) => assertCleanError(err, /plain object/));
+
+  for (const key of ['kinds', 'silentKinds', 'silentPaths']) {
+    assert.throws(
+      () => mergeAutonomy({ ...baseConfig, [key]: ['ok', Symbol(key)] }, {}),
+      (err) => assertCleanError(err, new RegExp(`array of strings: ${key}$`)),
+    );
+    assert.throws(
+      () => mergeAutonomy(baseConfig, { [key]: [Symbol(key)] }),
+      (err) => assertCleanError(err, new RegExp(`array of strings: ${key}$`)),
+    );
+  }
+
+  for (const invalidTtl of [Symbol('ttl'), Number.NaN, Object.create(null)]) {
+    assert.throws(
+      () => mergeAutonomy({ ...baseConfig, notifyTtlDays: invalidTtl }, {}),
+      (err) => assertCleanError(err, /finite number >= 0: notifyTtlDays$/),
+    );
+    assert.throws(
+      () => mergeAutonomy(baseConfig, { notifyTtlDays: invalidTtl }),
+      (err) => assertCleanError(err, /number >= 0: notifyTtlDays$/),
+    );
+  }
+
+  for (const invalidApprover of [Symbol('approver'), 'bad\0approver', Object.create(null)]) {
+    assert.throws(
+      () => mergeAutonomy({ ...baseConfig, safetyApprover: invalidApprover }, {}),
+      (err) => assertCleanError(err, /non-empty string: safetyApprover$/),
+    );
+  }
+  assert.throws(
+    () => mergeAutonomy(baseConfig, { safetyApprover: Symbol('owner') }),
+    (err) => assertCleanError(err, /must be a string: safetyApprover$/),
+  );
+  assert.throws(
+    () => mergeAutonomy(baseConfig, { safetyApprover: 'owner\0' }),
+    (err) => assertCleanError(err, /must be a string: safetyApprover$/),
+  );
+
+  const throwingKinds = { ...baseConfig };
+  Object.defineProperty(throwingKinds, 'kinds', { enumerable: true, get() { throw Symbol('kinds'); } });
+  assert.throws(() => mergeAutonomy(throwingKinds, {}), (err) => assertCleanError(err, /array of strings: kinds$/));
+
+  const throwingHost = {};
+  Object.defineProperty(throwingHost, 'notifyTtlDays', { enumerable: true, get() { throw null; } });
+  assert.throws(() => mergeAutonomy(baseConfig, throwingHost), (err) => assertCleanError(err, /number >= 0: notifyTtlDays$/));
+
+  const throwingExtra = { ...baseConfig };
+  Object.defineProperty(throwingExtra, 'leaked', { enumerable: true, get() { throw Symbol('leaked'); } });
+  assert.throws(() => mergeAutonomy(throwingExtra, {}), (err) => assertCleanError(err, /plain object/));
+
+  const holey = ['merge'];
+  Object.defineProperty(holey, 0, { get() { throw Symbol('entry'); } });
+  assert.throws(() => mergeAutonomy({ ...baseConfig, silentPaths: holey }, {}), (err) => assertCleanError(err, /array of strings: silentPaths$/));
+});
+
+test('loadAutonomy guards non-plain options, Symbol paths, null-prototype options, and non-Error throws', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-autonomy-malformed-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const defaultsPath = join(dir, 'defaults.json');
+  const hostPath = join(dir, 'throw-host.json');
+  const missingHost = join(dir, 'missing-host.json');
+  writeFileSync(defaultsPath, JSON.stringify(baseConfig));
+
+  let readerCalled = false;
+  for (const bad of [1, 'opts', true, false, 0n, Symbol('opts'), [], () => {}, new Date(), new Map(), Object.create(Date.prototype)]) {
+    await assert.rejects(() => loadAutonomy(bad, async () => { readerCalled = true; return ''; }), (err) => {
+      assert.ok(err instanceof TypeError);
+      assert.match(err.message, /autonomy options must be a plain object$/);
+      assert.equal(err.message.includes('Symbol'), false);
+      return true;
+    });
+  }
+  assert.equal(readerCalled, false);
+
+  for (const badReader of [1, 'read', Symbol('read'), [], {}]) {
+    await assert.rejects(() => loadAutonomy({ defaultsPath, hostPath: missingHost }, badReader), (err) => {
+      assert.ok(err instanceof TypeError);
+      assert.match(err.message, /autonomy reader must be a function$/);
+      assert.equal(err.message.includes('Symbol'), false);
+      return true;
+    });
+  }
+
+  const nullProto = Object.create(null);
+  nullProto.defaultsPath = defaultsPath;
+  nullProto.hostPath = missingHost;
+  const loaded = await loadAutonomy(nullProto);
+  assert.deepEqual(loaded.autonomy, baseConfig);
+  assert.deepEqual(loaded.ignored, []);
+
+  const unreadable = {};
+  Object.defineProperty(unreadable, 'defaultsPath', { enumerable: true, get() { throw Symbol('path'); } });
+  unreadable.hostPath = missingHost;
+  await assert.rejects(() => loadAutonomy(unreadable), (err) => {
+    assert.ok(err instanceof TypeError);
+    assert.match(err.message, /defaultsPath must be a non-empty string$/);
+    assert.equal(err.message.includes('Symbol'), false);
+    assert.equal(existsSync(missingHost), false);
+    return true;
+  });
+
+  const readDefaults = (path) => readFile(path, 'utf8');
+  for (const thrown of [null, undefined, 'nope', 1, false, Symbol('boom'), Object.create(null)]) {
+    await assert.rejects(
+      () => loadAutonomy({ defaultsPath, hostPath }, async (path) => {
+        if (path === hostPath) throw thrown;
+        return readDefaults(path);
+      }),
+      (err) => {
+        assert.equal(err, thrown);
+        return true;
+      },
+    );
+  }
+
+  const codeGetter = new Error('disk');
+  Object.defineProperty(codeGetter, 'code', { get() { throw new TypeError('code'); } });
+  await assert.rejects(
+    () => loadAutonomy({ defaultsPath, hostPath }, async (path) => {
+      if (path === hostPath) throw codeGetter;
+      return readDefaults(path);
+    }),
+    (err) => err === codeGetter,
+  );
+
+  const symbolCode = new Error('symbol-code');
+  symbolCode.code = Symbol('ENOENT');
+  await assert.rejects(
+    () => loadAutonomy({ defaultsPath, hostPath }, async (path) => {
+      if (path === hostPath) throw symbolCode;
+      return readDefaults(path);
+    }),
+    (err) => err === symbolCode,
+  );
+
+  const nullProtoEnoent = Object.create(null);
+  nullProtoEnoent.code = 'ENOENT';
+  const fromNullProto = await loadAutonomy({ defaultsPath, hostPath }, async (path) => {
+    if (path === hostPath) throw nullProtoEnoent;
+    return readDefaults(path);
+  });
+  assert.deepEqual(fromNullProto.autonomy, baseConfig);
+  assert.deepEqual(fromNullProto.ignored, []);
+
+  await assert.rejects(
+    () => loadAutonomy({ defaultsPath, hostPath }, async (path) => {
+      if (path === hostPath) return Symbol('json');
+      return readDefaults(path);
+    }),
+    (err) => assertCleanError(err, /Host autonomy file is not valid JSON/),
+  );
+  await assert.rejects(
+    () => loadAutonomy({ defaultsPath, hostPath }, async () => Symbol('defaults')),
+    (err) => assertCleanError(err, /Defaults autonomy file is not valid JSON/),
+  );
+});
+
+test('autonomyTier preserves valid rules and fails closed on Symbol, non-plain, and bad list entries', () => {
+  assert.deepEqual(
+    autonomyTier({ kind: 'merge', category: 'scope', risk: 'risk:low', paths: ['docs/a.md'] }, baseConfig),
+    { tier: 'approve-first', reasons: ['closed-category:scope'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ kind: 'merge', production: 'api', risk: 'risk:low', paths: ['docs/a.md'] }, baseConfig),
+    { tier: 'approve-first', reasons: ['production:api'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ kind: 'merge', revert: false, risk: 'risk:low', paths: ['docs/a.md'] }, baseConfig),
+    { tier: 'approve-first', reasons: ['irreversible'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ kind: 'merge', risk: 'risk:high', paths: ['docs/a.md'] }, baseConfig),
+    { tier: 'approve-first', reasons: ['risk-high'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ kind: 'merge', paths: ['runtime/goals.json'] }, baseConfig),
+    { tier: 'approve-first', reasons: ['safety-file:runtime/goals.json'], approver: 'decider' },
+  );
+
+  const action = Object.assign(Object.create(null), lowRiskMerge(['docs/a.md']));
+  const autonomy = Object.assign(Object.create(null), baseConfig);
+  assert.deepEqual(autonomyTier(action, autonomy), { tier: 'auto-silent', reasons: [] });
+
+  class Action {}
+  for (const invalid of [new Date(), new Map(), new Action(), Object.create(Date.prototype)]) {
+    assert.deepEqual(autonomyTier(invalid, baseConfig), { tier: 'approve-first', reasons: ['invalid-action'] });
+    assert.deepEqual(autonomyTier(lowRiskMerge(['docs/a.md']), invalid), { tier: 'approve-first', reasons: ['invalid-autonomy'] });
+  }
+
+  const symbol = Symbol('tier');
+  const nasty = throwingToString();
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), kind: symbol }, baseConfig),
+    { tier: 'approve-first', reasons: ['kind-not-allowed'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), category: symbol }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-category'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), category: nasty }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-category'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), production: symbol }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-production'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), production: nasty }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-production'] },
+  );
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), risk: symbol }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-risk'] },
+  );
+  assert.doesNotThrow(() => JSON.stringify(autonomyTier({ ...lowRiskMerge(['docs/a.md']), production: symbol }, baseConfig)));
+
+  const safety = autonomyTier(
+    { kind: 'merge', paths: ['runtime/goals.json'] },
+    { ...baseConfig, safetyApprover: symbol },
+  );
+  assert.deepEqual(safety, { tier: 'approve-first', reasons: ['safety-file:runtime/goals.json'] });
+  assert.equal(Object.hasOwn(safety, 'approver'), false);
+  assert.doesNotThrow(() => JSON.stringify(safety));
+
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels: [symbol, 'ss:tier-approve'] }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-labels'] },
+  );
+  assert.deepEqual(
+    autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, kinds: ['merge', symbol] }),
+    { tier: 'approve-first', reasons: ['kind-not-allowed'] },
+  );
+  assert.deepEqual(
+    autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, silentKinds: ['merge', symbol] }),
+    { tier: 'approve-first', reasons: ['invalid-silent-kinds'] },
+  );
+  assert.deepEqual(
+    autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, silentPaths: ['docs/**', symbol] }),
+    { tier: 'approve-first', reasons: ['invalid-silent-paths'] },
+  );
+
+  const throwingPaths = ['docs/a.md'];
+  Object.defineProperty(throwingPaths, 0, { get() { throw Symbol('path'); } });
+  assert.deepEqual(
+    autonomyTier({ kind: 'merge', risk: 'risk:low', paths: throwingPaths }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-paths'] },
+  );
+
+  const throwingLabels = ['ss:tier-approve'];
+  Object.defineProperty(throwingLabels, 0, { get() { throw Symbol('label'); } });
+  assert.deepEqual(
+    autonomyTier({ ...lowRiskMerge(['docs/a.md']), labels: throwingLabels }, baseConfig),
+    { tier: 'approve-first', reasons: ['invalid-labels'] },
+  );
 });
