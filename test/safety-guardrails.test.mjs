@@ -15,6 +15,7 @@ import {
 } from '../runtime/project-config.ts';
 import { emptyState, projectDir } from '../runtime/registry.ts';
 import {
+  BudgetCircuitBreakerError,
   checkBudgetLimits,
   checkDailyBudgetExhausted,
   defaultBudgetLimits,
@@ -799,4 +800,223 @@ test('budget and worktree helpers ignore malformed objects, arrays, and out-of-r
 
   assert.equal(utcDateString(t0), '2026-12-22');
   assert.equal(nextUtcMidnightIso(t0), '2026-12-23T00:00:00.000Z');
+});
+
+function plainBudget(overrides = {}) {
+  return {
+    maxLaneInvocations: 2,
+    maxLaneTokens: 100,
+    maxDailyInvocations: 4,
+    maxDailyTokens: 1000,
+    ...overrides,
+  };
+}
+
+class BudgetConfig {
+  constructor() {
+    this.maxLaneInvocations = 1;
+    this.maxLaneTokens = 1;
+    this.maxDailyInvocations = 1;
+    this.maxDailyTokens = 1;
+  }
+}
+
+class TokenBag {
+  constructor(total) {
+    this.total = total;
+    this.input = total;
+  }
+}
+
+class WorktreeSnap {
+  constructor(head, status) {
+    this.head = head;
+    this.status = status;
+  }
+}
+
+test('safety helpers reject Symbol, null-prototype, and non-plain inputs without TypeError', () => {
+  const t0 = Date.parse('2026-12-22T05:00:00.000Z');
+  const today = '2026-12-22';
+  const defaults = defaultBudgetLimits();
+  const symbol = Symbol('lane');
+  const anon = Symbol();
+  const nullProto = Object.create(null);
+  const date = new Date(t0);
+  const map = new Map();
+  const regexp = /limits/;
+  const configInstance = new BudgetConfig();
+  date.maxLaneInvocations = 1;
+  date.total = 80;
+  map.set('total', 80);
+  regexp.maxLaneTokens = 1;
+
+  for (const bad of [undefined, null, symbol, anon, nullProto, date, map, regexp, configInstance, 'limits', 12, true, 1n, () => {}]) {
+    assert.deepEqual(resolveBudgetLimits(bad), defaults);
+    assert.equal(tokenCount(bad), 0);
+    assert.equal(sumLaneTokens(bad), 0);
+    assert.equal(checkDailyBudgetExhausted(bad, plainBudget(), t0), null);
+    assert.deepEqual(checkBudgetLimits(bad), { tripped: false });
+    assert.doesNotThrow(() => recordDailyBudgetUsage(bad, { total: 9 }, t0));
+    assert.doesNotThrow(() => utcDateString(bad));
+    assert.doesNotThrow(() => nextUtcMidnightIso(bad));
+    assert.match(utcDateString(bad), /^\d{4}-\d{2}-\d{2}$/);
+    assert.match(nextUtcMidnightIso(bad), /^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/);
+    const mutation = detectWorktreeMutation(bad, bad);
+    assert.equal(mutation.mutated, false);
+    assert.equal(mutation.headChanged, false);
+    assert.deepEqual(mutation.changedPaths, []);
+    assert.equal(mutation.summary, '');
+  }
+
+  for (const badPaths of [undefined, null, symbol, anon, nullProto, date, map, 'bin/gh', 1, true]) {
+    assert.throws(
+      () => safetyFiles(badPaths),
+      (err) => err instanceof TypeError && err.message === 'Changed file paths must be an array',
+    );
+  }
+  assert.deepEqual(safetyFiles([symbol, anon, nullProto, date, map, 1, null, 'bin/gh', 'src/app.ts']), ['bin/gh']);
+
+  const nullConfig = Object.assign(Object.create(null), plainBudget({ maxLaneInvocations: 3, maxDailyTokens: 9 }));
+  assert.equal(resolveBudgetLimits(nullConfig).maxLaneInvocations, 3);
+  assert.equal(resolveBudgetLimits(nullConfig).maxDailyTokens, 9);
+  assert.equal(resolveBudgetLimits(configInstance).maxLaneInvocations, defaults.maxLaneInvocations);
+  assert.equal(resolveBudgetLimits(date).maxLaneInvocations, defaults.maxLaneInvocations);
+
+  const nullTokens = Object.assign(Object.create(null), { total: 15, input: 1 });
+  assert.equal(tokenCount(nullTokens), 15);
+  assert.equal(tokenCount(new TokenBag(40)), 0);
+  assert.equal(tokenCount({ total: Number.NaN, input: 4, output: Symbol('out'), thinking: nullProto, cacheRead: -3 }), 4);
+  assert.equal(tokenCount({ total: Number.POSITIVE_INFINITY, input: 2, output: 3, thinking: 0, cacheRead: 0 }), 5);
+  assert.equal(sumLaneTokens([nullTokens, symbol, date, new TokenBag(9), { total: 7 }]), 22);
+
+  const nullState = Object.create(null);
+  nullState.dailyBudget = Object.assign(Object.create(null), {
+    date: today,
+    invocations: 4,
+    tokens: symbol,
+  });
+  assert.match(checkDailyBudgetExhausted(nullState, nullConfig, t0) ?? '', /daily invocations 4\/4/);
+  assert.equal(checkDailyBudgetExhausted(configInstance, symbol, t0), null);
+  assert.equal(checkDailyBudgetExhausted(date, plainBudget(), symbol), null);
+
+  const hostileDaily = {};
+  Object.defineProperty(hostileDaily, 'dailyBudget', {
+    enumerable: true,
+    get() { throw new TypeError('daily'); },
+  });
+  assert.equal(checkDailyBudgetExhausted(hostileDaily, plainBudget(), t0), null);
+  assert.doesNotThrow(() => recordDailyBudgetUsage(hostileDaily, symbol, t0));
+
+  const frozen = Object.freeze({ dailyBudget: null });
+  assert.doesNotThrow(() => recordDailyBudgetUsage(frozen, { total: 5 }, t0));
+  assert.equal(frozen.dailyBudget, null);
+
+  const arrayState = [];
+  arrayState.dailyBudget = { date: today, invocations: 9, tokens: 9 };
+  recordDailyBudgetUsage(arrayState, { total: 5 }, t0);
+  assert.equal(arrayState.dailyBudget.invocations, 9);
+
+  const recorded = Object.create(null);
+  const prior = Object.create(null);
+  prior.date = today;
+  prior.invocations = 2;
+  prior.tokens = 10;
+  recorded.dailyBudget = prior;
+  recordDailyBudgetUsage(recorded, nullTokens, t0);
+  assert.deepEqual(recorded.dailyBudget, { date: today, invocations: 3, tokens: 25 });
+  assert.doesNotThrow(() => recordDailyBudgetUsage(Object.create(null), nullTokens, Number.NaN));
+
+  const lane = Object.create(null);
+  lane.id = symbol;
+  lane.tokens = [nullTokens, { total: 1 }];
+  const symbolLane = checkBudgetLimits({
+    lane,
+    state: nullState,
+    config: Object.assign(Object.create(null), plainBudget({ maxLaneInvocations: 1 })),
+    nowMs: t0,
+  });
+  assert.equal(symbolLane.tripped, true);
+  if (symbolLane.tripped) {
+    assert.match(symbolLane.reason, /lane Symbol\(lane\) /);
+    assert.doesNotMatch(symbolLane.reason, /lane undefined/);
+    assert.doesNotMatch(symbolLane.reason, /Cannot convert|Cannot read properties/);
+  }
+
+  const missingId = checkBudgetLimits({
+    lane: { tokens: [{ total: 1 }, { total: 1 }] },
+    state: null,
+    config: plainBudget({ maxLaneInvocations: 1 }),
+    nowMs: t0,
+  });
+  assert.equal(missingId.tripped, true);
+  if (missingId.tripped) {
+    assert.match(missingId.reason, /lane unknown /);
+    assert.doesNotMatch(missingId.reason, /lane undefined/);
+  }
+
+  const nullId = checkBudgetLimits({
+    lane: { id: nullProto, tokens: [{ total: 200 }] },
+    state: symbol,
+    config: plainBudget({ maxLaneTokens: 50, maxLaneInvocations: 5 }),
+    nowMs: nullProto,
+  });
+  assert.equal(nullId.tripped, true);
+  if (nullId.tripped) {
+    assert.match(nullId.reason, /lane \[object Object\] /);
+    assert.doesNotMatch(nullId.reason, /undefined|Cannot convert/);
+  }
+
+  const numericId = checkBudgetLimits({
+    lane: { id: 0, tokens: [{ total: 60 }] },
+    state: null,
+    config: plainBudget({ maxLaneTokens: 50, maxLaneInvocations: 5 }),
+    nowMs: t0,
+  });
+  assert.equal(numericId.tripped, true);
+  if (numericId.tripped) assert.match(numericId.reason, /lane 0 /);
+
+  const classLane = checkBudgetLimits({
+    lane: new TokenBag(500),
+    state: date,
+    config: configInstance,
+    nowMs: t0,
+  });
+  assert.deepEqual(classLane, { tripped: false });
+
+  const before = Object.create(null);
+  before.head = '  abc123\n';
+  before.status = [symbol, ' M kept.ts', nullProto];
+  const after = Object.create(null);
+  after.head = symbol;
+  after.status = [' M kept.ts', '?? rogue.txt'];
+  const mutated = detectWorktreeMutation(before, after);
+  assert.equal(mutated.mutated, true);
+  assert.equal(mutated.headChanged, true);
+  assert.deepEqual(mutated.changedPaths, ['rogue.txt']);
+  assert.match(mutated.summary, /HEAD changed \(abc123 -> null\)/);
+  assert.equal(detectWorktreeMutation(new WorktreeSnap('abc', [' M a.ts']), new WorktreeSnap('def', [])).mutated, false);
+
+  const stringReason = new BudgetCircuitBreakerError('tripped', 'lane', 'tokens', 1, 2);
+  assert.equal(stringReason.message, 'tripped');
+  assert.equal(stringReason.name, 'BudgetCircuitBreakerError');
+  assert.equal(stringReason.scope, 'lane');
+  assert.equal(stringReason.used, 1);
+  assert.ok(stringReason instanceof Error);
+
+  const symbolReason = new BudgetCircuitBreakerError(symbol, 'daily', 'invocations', 3, 4);
+  assert.equal(symbolReason.message, 'Symbol(lane)');
+  assert.equal(symbolReason.scope, 'daily');
+  assert.equal(symbolReason.metric, 'invocations');
+  assert.doesNotMatch(symbolReason.message, /Cannot convert/);
+
+  const nullReason = new BudgetCircuitBreakerError(nullProto, 'lane', 'tokens', 5, 6);
+  assert.equal(nullReason.message, '[object Object]');
+  assert.equal(new BudgetCircuitBreakerError(undefined, 'lane', 'tokens', 0, 1).message, '');
+  const throwing = {
+    toString() { throw new TypeError('nope'); },
+    valueOf() { throw new TypeError('nope'); },
+  };
+  assert.equal(new BudgetCircuitBreakerError(throwing, 'lane', 'invocations', 1, 2).message, '[object Object]');
+  assert.equal(new BudgetCircuitBreakerError(anon, 'lane', 'tokens', 1, 1).message, 'Symbol()');
 });
