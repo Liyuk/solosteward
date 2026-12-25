@@ -102,7 +102,9 @@ const DEFAULT_WEBHOOK_TIMEOUT_MS = 10_000;
 const MAX_DATE_MS = 8_640_000_000_000_000;
 
 export function outboxPath(home: string, supervisor?: string): string {
-  return join(supervisorSessionDir(home, supervisor), 'outbox.jsonl');
+  const safeHome = assertPathInput(home, 'outbox home');
+  const safeSupervisor = supervisor === undefined ? undefined : assertPathInput(supervisor, 'outbox supervisor');
+  return join(supervisorSessionDir(safeHome, safeSupervisor), 'outbox.jsonl');
 }
 
 function cloneEntry(entry: OutboxEntry): OutboxEntry {
@@ -113,13 +115,107 @@ function cloneEntry(entry: OutboxEntry): OutboxEntry {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
 }
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
+}
+
+/** Own-property read. A throwing getter or proxy trap is a missing value, never an unhandled TypeError. */
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function hasOwn(record: object, key: string): boolean {
+  try {
+    return Object.hasOwn(record, key);
+  } catch {
+    return false;
+  }
+}
+
+function symbolText(value: symbol): string {
+  try {
+    return Symbol.prototype.toString.call(value);
+  } catch {
+    return 'Symbol()';
+  }
+}
+
+/** Format untrusted values, including Symbol and null-prototype objects, without calling ToPrimitive. */
+function describe(value: unknown): string {
+  try {
+    if (typeof value === 'string') return value;
+    if (value === undefined) return 'undefined';
+    if (value === null) return 'null';
+    if (typeof value === 'symbol') return symbolText(value);
+    if (typeof value === 'number') {
+      if (Number.isNaN(value)) return 'NaN';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '-Infinity';
+      return String(value);
+    }
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Error text for catch sites. Symbol, Object.create(null), and throwing toString must not raise TypeError. */
+function errorMessage(err: unknown): string {
+  try {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'symbol') return symbolText(err);
+    if (err instanceof Error) {
+      const message = err.message;
+      if (typeof message === 'string') return message;
+    }
+  } catch {
+    return 'unknown error';
+  }
+  return describe(err);
+}
+
+function httpStatusText(status: unknown): string {
+  if (typeof status === 'number' && Number.isFinite(status)) return String(status);
+  if (typeof status === 'string') return status;
+  if (typeof status === 'boolean' || typeof status === 'bigint') {
+    try {
+      return String(status);
+    } catch {
+      return 'unknown';
+    }
+  }
+  if (typeof status === 'symbol') return symbolText(status);
+  if (status === null) return 'null';
+  if (status === undefined) return 'undefined';
+  try {
+    return Object.prototype.toString.call(status);
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Symbol, non-strings, and NUL throw TypeError before path joins. Blank strings stay for registry checks. */
+function assertPathInput(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.includes('\0')) {
+    throw new TypeError(`${label} must be a non-empty string`);
+  }
+  return value;
 }
 
 function isNonNegativeInt(value: unknown): value is number {
@@ -135,84 +231,84 @@ function parseJournalLine(slice: Buffer): JournalLine {
   if (!isPlainObject(parsed)) {
     throw new TypeError('outbox journal line must be a plain object');
   }
-  const type = parsed.type;
+  const type = readOwn(parsed, 'type');
   if (type === 'enqueue') {
-    const entry = parsed.entry;
+    const entry = readOwn(parsed, 'entry');
     if (!isPlainObject(entry)) {
       throw new TypeError('outbox enqueue record entry must be a plain object');
     }
-    if (!isNonEmptyString(entry.id)) {
+    if (!isNonEmptyString(readOwn(entry, 'id'))) {
       throw new TypeError('outbox enqueue record entry.id must be a non-empty string');
     }
-    if (!isNonEmptyString(entry.channel)) {
+    if (!isNonEmptyString(readOwn(entry, 'channel'))) {
       throw new TypeError('outbox enqueue record entry.channel must be a non-empty string');
     }
-    if (!isNonEmptyString(entry.kind)) {
+    if (!isNonEmptyString(readOwn(entry, 'kind'))) {
       throw new TypeError('outbox enqueue record entry.kind must be a non-empty string');
     }
-    if (!isNonEmptyString(entry.createdAt)) {
+    if (!isNonEmptyString(readOwn(entry, 'createdAt'))) {
       throw new TypeError('outbox enqueue record entry.createdAt must be a non-empty string');
     }
-    if (!isPlainObject(entry.payload)) {
+    if (!isPlainObject(readOwn(entry, 'payload'))) {
       throw new TypeError('outbox enqueue record entry.payload must be a plain object');
     }
-    if (!isOutboxStatus(entry.status)) {
+    if (!isOutboxStatus(readOwn(entry, 'status'))) {
       throw new TypeError('outbox enqueue record entry.status must be a valid status');
     }
-    if (!isNonNegativeInt(entry.attempts)) {
+    if (!isNonNegativeInt(readOwn(entry, 'attempts'))) {
       throw new TypeError('outbox enqueue record entry.attempts must be a non-negative integer');
     }
     return parsed as JournalLine;
   }
   if (type === 'delivered') {
-    if (!isNonEmptyString(parsed.id)) {
+    if (!isNonEmptyString(readOwn(parsed, 'id'))) {
       throw new TypeError('outbox delivered record id must be a non-empty string');
     }
-    if (!isNonNegativeInt(parsed.attempts)) {
+    if (!isNonNegativeInt(readOwn(parsed, 'attempts'))) {
       throw new TypeError('outbox delivered record attempts must be a non-negative integer');
     }
-    if (!isNonEmptyString(parsed.at)) {
+    if (!isNonEmptyString(readOwn(parsed, 'at'))) {
       throw new TypeError('outbox delivered record at must be a non-empty string');
     }
-    if (parsed.externalId !== undefined && typeof parsed.externalId !== 'string') {
+    if (hasOwn(parsed, 'externalId') && typeof readOwn(parsed, 'externalId') !== 'string') {
       throw new TypeError('outbox delivered record externalId must be a string');
     }
     return parsed as JournalLine;
   }
   if (type === 'retry') {
-    if (!isNonEmptyString(parsed.id)) {
+    if (!isNonEmptyString(readOwn(parsed, 'id'))) {
       throw new TypeError('outbox retry record id must be a non-empty string');
     }
-    if (!isNonNegativeInt(parsed.attempts)) {
+    if (!isNonNegativeInt(readOwn(parsed, 'attempts'))) {
       throw new TypeError('outbox retry record attempts must be a non-negative integer');
     }
-    if (!isNonEmptyString(parsed.at)) {
+    if (!isNonEmptyString(readOwn(parsed, 'at'))) {
       throw new TypeError('outbox retry record at must be a non-empty string');
     }
-    if (!isNonEmptyString(parsed.nextAttemptAt)) {
+    if (!isNonEmptyString(readOwn(parsed, 'nextAttemptAt'))) {
       throw new TypeError('outbox retry record nextAttemptAt must be a non-empty string');
     }
-    if (typeof parsed.error !== 'string') {
+    if (typeof readOwn(parsed, 'error') !== 'string') {
       throw new TypeError('outbox retry record error must be a string');
     }
     return parsed as JournalLine;
   }
   if (type === 'dead_letter') {
-    if (!isNonEmptyString(parsed.id)) {
+    if (!isNonEmptyString(readOwn(parsed, 'id'))) {
       throw new TypeError('outbox dead_letter record id must be a non-empty string');
     }
-    if (!isNonNegativeInt(parsed.attempts)) {
+    if (!isNonNegativeInt(readOwn(parsed, 'attempts'))) {
       throw new TypeError('outbox dead_letter record attempts must be a non-negative integer');
     }
-    if (!isNonEmptyString(parsed.at)) {
+    if (!isNonEmptyString(readOwn(parsed, 'at'))) {
       throw new TypeError('outbox dead_letter record at must be a non-empty string');
     }
-    if (typeof parsed.error !== 'string') {
+    if (typeof readOwn(parsed, 'error') !== 'string') {
       throw new TypeError('outbox dead_letter record error must be a string');
     }
     return parsed as JournalLine;
   }
-  throw new TypeError(`unknown outbox record type: ${String(type)}`);
+  throw new TypeError(`unknown outbox record type: ${describe(type)}`);
 }
 
 function lookupAdapter(adapters: unknown, channel: string): OutboxAdapter | undefined {
@@ -224,25 +320,43 @@ function lookupAdapter(adapters: unknown, channel: string): OutboxAdapter | unde
   return adapter as OutboxAdapter;
 }
 
-function validateEnqueueInput(input: EnqueueOutboxInput): void {
+type ValidEnqueueInput = {
+  id: string;
+  channel: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  createdAt?: string;
+};
+
+function readEnqueueInput(input: unknown): ValidEnqueueInput {
   if (!isPlainObject(input)) {
     throw new TypeError('enqueue input must be a plain object');
   }
-  if (typeof input.id !== 'string' || input.id.length === 0) {
+  const id = readOwn(input, 'id');
+  if (typeof id !== 'string' || id.length === 0) {
     throw new TypeError('id must be a non-empty string');
   }
-  if (typeof input.channel !== 'string' || input.channel.length === 0) {
+  const channel = readOwn(input, 'channel');
+  if (typeof channel !== 'string' || channel.length === 0) {
     throw new TypeError('channel must be a non-empty string');
   }
-  if (typeof input.kind !== 'string' || input.kind.length === 0) {
+  const kind = readOwn(input, 'kind');
+  if (typeof kind !== 'string' || kind.length === 0) {
     throw new TypeError('kind must be a non-empty string');
   }
-  if (!isPlainObject(input.payload)) {
+  const payload = readOwn(input, 'payload');
+  if (!isPlainObject(payload)) {
     throw new TypeError('payload must be a plain object');
   }
-  if (input.createdAt !== undefined && !isNonEmptyString(input.createdAt)) {
-    throw new TypeError('createdAt must be a non-empty string');
+  let createdAt: string | undefined;
+  if (hasOwn(input, 'createdAt')) {
+    const value = readOwn(input, 'createdAt');
+    if (value !== undefined && !isNonEmptyString(value)) {
+      throw new TypeError('createdAt must be a non-empty string');
+    }
+    if (isNonEmptyString(value)) createdAt = value;
   }
+  return { id, channel, kind, payload, createdAt };
 }
 
 function toIsoTimestamp(ms: number): string {
@@ -305,48 +419,58 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
   const entries = new Map<string, OutboxEntry>();
   const order: string[] = [];
   const inFlight = new Set<string>();
-  const defaultNow = typeof opts.now === 'function' ? opts.now : Date.now;
-  const defaultMaxAttempts = normalizeMaxAttempts(opts.maxAttempts, DEFAULT_MAX_ATTEMPTS);
-  const defaultBaseBackoffMs = opts.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
-  const defaultMaxBackoffMs = opts.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const nowOpt = readOwn(opts, 'now');
+  const defaultNow = typeof nowOpt === 'function' ? (nowOpt as () => number) : Date.now;
+  const defaultMaxAttempts = normalizeMaxAttempts(readOwn(opts, 'maxAttempts'), DEFAULT_MAX_ATTEMPTS);
+  const baseOpt = readOwn(opts, 'baseBackoffMs');
+  const maxOpt = readOwn(opts, 'maxBackoffMs');
+  const defaultBaseBackoffMs = (baseOpt ?? DEFAULT_BASE_BACKOFF_MS) as number;
+  const defaultMaxBackoffMs = (maxOpt ?? DEFAULT_MAX_BACKOFF_MS) as number;
 
   const applyRecord = (line: JournalLine) => {
-    if (line.type === 'enqueue') {
-      if (!entries.has(line.entry.id)) {
-        order.push(line.entry.id);
-        entries.set(line.entry.id, cloneEntry(line.entry));
-      }
+    const type = readOwn(line, 'type');
+    if (type === 'enqueue') {
+      const rawEntry = readOwn(line, 'entry');
+      if (!isPlainObject(rawEntry)) return;
+      const id = readOwn(rawEntry, 'id');
+      if (typeof id !== 'string' || entries.has(id)) return;
+      order.push(id);
+      entries.set(id, cloneEntry(rawEntry as OutboxEntry));
       return;
     }
 
-    const existing = entries.get(line.id);
+    const id = readOwn(line, 'id');
+    if (typeof id !== 'string') return;
+    const existing = entries.get(id);
     if (!existing) return;
 
-    if (line.type === 'delivered') {
+    if (type === 'delivered') {
       existing.status = 'delivered';
-      existing.attempts = line.attempts;
-      existing.lastAttemptAt = line.at;
-      existing.deliveredAt = line.at;
-      if (line.externalId !== undefined) existing.externalId = line.externalId;
+      existing.attempts = readOwn(line, 'attempts') as number;
+      existing.lastAttemptAt = readOwn(line, 'at') as string;
+      existing.deliveredAt = readOwn(line, 'at') as string;
+      if (hasOwn(line, 'externalId') && typeof readOwn(line, 'externalId') === 'string') {
+        existing.externalId = readOwn(line, 'externalId') as string;
+      }
       delete existing.nextAttemptAt;
       delete existing.lastError;
       return;
     }
 
-    if (line.type === 'retry') {
+    if (type === 'retry') {
       existing.status = 'pending';
-      existing.attempts = line.attempts;
-      existing.lastAttemptAt = line.at;
-      existing.nextAttemptAt = line.nextAttemptAt;
-      existing.lastError = line.error;
+      existing.attempts = readOwn(line, 'attempts') as number;
+      existing.lastAttemptAt = readOwn(line, 'at') as string;
+      existing.nextAttemptAt = readOwn(line, 'nextAttemptAt') as string;
+      existing.lastError = typeof readOwn(line, 'error') === 'string' ? (readOwn(line, 'error') as string) : '';
       return;
     }
 
     existing.status = 'dead_letter';
-    existing.attempts = line.attempts;
-    existing.lastAttemptAt = line.at;
-    existing.deadLetteredAt = line.at;
-    existing.lastError = line.error;
+    existing.attempts = readOwn(line, 'attempts') as number;
+    existing.lastAttemptAt = readOwn(line, 'at') as string;
+    existing.deadLetteredAt = readOwn(line, 'at') as string;
+    existing.lastError = typeof readOwn(line, 'error') === 'string' ? (readOwn(line, 'error') as string) : '';
     delete existing.nextAttemptAt;
   };
 
@@ -367,15 +491,17 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
   };
 
   const list = (filter?: OutboxFilter | null): OutboxEntry[] => {
-    const safeFilter: OutboxFilter =
-      filter != null && typeof filter === 'object' ? filter : {};
+    const safeFilter = isPlainObject(filter) ? filter : null;
+    const status = safeFilter ? readOwn(safeFilter, 'status') : undefined;
+    const channel = safeFilter ? readOwn(safeFilter, 'channel') : undefined;
+    const kind = safeFilter ? readOwn(safeFilter, 'kind') : undefined;
     const out: OutboxEntry[] = [];
     for (const id of order) {
       const entry = entries.get(id);
       if (!entry) continue;
-      if (safeFilter.status && entry.status !== safeFilter.status) continue;
-      if (safeFilter.channel && entry.channel !== safeFilter.channel) continue;
-      if (safeFilter.kind && entry.kind !== safeFilter.kind) continue;
+      if (status && entry.status !== status) continue;
+      if (channel && entry.channel !== channel) continue;
+      if (kind && entry.kind !== kind) continue;
       out.push(cloneEntry(entry));
     }
     return out;
@@ -399,27 +525,37 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
       if (!isPlainObject(rawResult)) {
         sendResult = { ok: false, error: 'invalid adapter response' };
       } else {
-        sendResult = rawResult as OutboxSendResult;
+        const externalIdRaw = readOwn(rawResult, 'externalId');
+        const errorRaw = readOwn(rawResult, 'error');
+        const externalId = typeof externalIdRaw === 'string' && externalIdRaw.length > 0 ? externalIdRaw : undefined;
+        const error = typeof errorRaw === 'string' && errorRaw.length > 0 ? errorRaw : undefined;
+        sendResult = {
+          ok: readOwn(rawResult, 'ok') === true,
+          ...(externalId !== undefined ? { externalId } : {}),
+          ...(error !== undefined ? { error } : {}),
+        };
       }
     } catch (err) {
-      sendResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      sendResult = { ok: false, error: errorMessage(err) };
     }
 
     const nextAttempts = entry.attempts + 1;
 
-    if (sendResult.ok) {
+    if (sendResult.ok === true) {
+      const ownExternalId = hasOwn(sendResult, 'externalId') ? readOwn(sendResult, 'externalId') : undefined;
       appendRecord({
         type: 'delivered',
         id: entry.id,
         attempts: nextAttempts,
         at: attemptAt,
-        ...(typeof sendResult.externalId === 'string' ? { externalId: sendResult.externalId } : {}),
+        ...(typeof ownExternalId === 'string' && ownExternalId.length > 0 ? { externalId: ownExternalId } : {}),
       });
       result.delivered.push(entry.id);
       return;
     }
 
-    const error = typeof sendResult.error === 'string' && sendResult.error ? sendResult.error : 'delivery failed';
+    const ownError = hasOwn(sendResult, 'error') ? readOwn(sendResult, 'error') : undefined;
+    const error = typeof ownError === 'string' && ownError ? ownError : 'delivery failed';
     if (nextAttempts >= maxAttempts) {
       appendRecord({
         type: 'dead_letter',
@@ -454,24 +590,25 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
     path: file,
 
     enqueue(input) {
-      validateEnqueueInput(input);
-      const existing = entries.get(input.id);
+      const parsed = readEnqueueInput(input);
+      const existing = entries.get(parsed.id);
       if (existing) return cloneEntry(existing);
 
       const entry: OutboxEntry = {
-        id: input.id,
-        channel: input.channel,
-        kind: input.kind,
-        payload: structuredClone(input.payload),
+        id: parsed.id,
+        channel: parsed.channel,
+        kind: parsed.kind,
+        payload: structuredClone(parsed.payload),
         status: 'pending',
         attempts: 0,
-        createdAt: input.createdAt ?? toIsoTimestamp(resolveNow(undefined, defaultNow)),
+        createdAt: parsed.createdAt ?? toIsoTimestamp(resolveNow(undefined, defaultNow)),
       };
       appendRecord({ type: 'enqueue', entry });
       return cloneEntry(entries.get(input.id)!);
     },
 
     get(id) {
+      if (typeof id !== 'string') return undefined;
       const hit = entries.get(id);
       return hit ? cloneEntry(hit) : undefined;
     },
@@ -479,6 +616,10 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
     list,
 
     pending(channel) {
+      if (typeof channel !== 'string') {
+        // Truthy non-strings (Symbol, objects) match nothing; nullish/falsy means all pending.
+        return channel ? [] : list({ status: 'pending' });
+      }
       return list({ status: 'pending', ...(channel ? { channel } : {}) });
     },
 
@@ -489,24 +630,29 @@ function createOutboxStore(file: string | null, initial: JournalLine[], opts: Ou
         deadLettered: [],
         skipped: [],
       };
-      const safeFlushOpts: FlushOptions =
-        flushOpts != null && typeof flushOpts === 'object' ? flushOpts : {};
+      const safeFlushOpts = isPlainObject(flushOpts) ? flushOpts : null;
+      const nowOpt = safeFlushOpts ? readOwn(safeFlushOpts, 'now') : undefined;
+      const maxAttemptsOpt = safeFlushOpts ? readOwn(safeFlushOpts, 'maxAttempts') : undefined;
+      const baseOpt = safeFlushOpts ? readOwn(safeFlushOpts, 'baseBackoffMs') : undefined;
+      const maxOpt = safeFlushOpts ? readOwn(safeFlushOpts, 'maxBackoffMs') : undefined;
+      const channelOpt = safeFlushOpts ? readOwn(safeFlushOpts, 'channel') : undefined;
 
-      const nowMs = resolveNow(safeFlushOpts.now, defaultNow);
-      const maxAttempts = normalizeMaxAttempts(safeFlushOpts.maxAttempts, defaultMaxAttempts);
-      const baseBackoffMs = safeFlushOpts.baseBackoffMs ?? defaultBaseBackoffMs;
-      const maxBackoffMs = safeFlushOpts.maxBackoffMs ?? defaultMaxBackoffMs;
+      const nowMs = resolveNow(nowOpt, defaultNow);
+      const maxAttempts = normalizeMaxAttempts(maxAttemptsOpt, defaultMaxAttempts);
+      const baseBackoffMs = (baseOpt ?? defaultBaseBackoffMs) as number;
+      const maxBackoffMs = (maxOpt ?? defaultMaxBackoffMs) as number;
 
       const byChannel = new Map<string, OutboxEntry[]>();
       for (const id of order) {
         const entry = entries.get(id);
         if (!entry || entry.status !== 'pending') continue;
-        if (safeFlushOpts.channel && entry.channel !== safeFlushOpts.channel) continue;
+        if (channelOpt && entry.channel !== channelOpt) continue;
         if (inFlight.has(entry.id)) {
           result.skipped.push(entry.id);
           continue;
         }
-        if (entry.nextAttemptAt && Date.parse(entry.nextAttemptAt) > nowMs) {
+        const nextAttemptAt = readOwn(entry, 'nextAttemptAt');
+        if (typeof nextAttemptAt === 'string' && Date.parse(nextAttemptAt) > nowMs) {
           result.skipped.push(entry.id);
           continue;
         }
@@ -569,10 +715,14 @@ export function openOutbox(pathOrNull?: string | null, opts: OutboxOptions = {})
   if (!isPlainObject(opts as unknown)) {
     throw new TypeError('outbox options must be a plain object');
   }
+  const home = hasOwn(opts, 'home') ? readOwn(opts, 'home') : undefined;
+  const supervisor = hasOwn(opts, 'supervisor') ? readOwn(opts, 'supervisor') : undefined;
+  const safeHome = home === undefined ? undefined : assertPathInput(home, 'outbox home');
+  const safeSupervisor = supervisor === undefined ? undefined : assertPathInput(supervisor, 'outbox supervisor');
   if (pathOrNull === null) {
     return createOutboxStore(null, [], opts);
   }
-  const file = pathOrNull ?? outboxPath(opts.home ?? homedir(), opts.supervisor);
+  const file = pathOrNull ?? outboxPath(safeHome ?? homedir(), safeSupervisor);
   const lines = readJsonlJournal(file, parseJournalLine);
   return createOutboxStore(file, lines, opts);
 }
@@ -584,20 +734,42 @@ function webhookMethod(method: unknown): string {
   return trimmed;
 }
 
+const UNSAFE_HEADER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function assignHeader(target: Record<string, string>, key: string, value: string): void {
+  if (UNSAFE_HEADER_KEYS.has(key)) return;
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function defaultWebhookHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  assignHeader(headers, 'content-type', 'application/json');
+  return headers;
+}
+
 function webhookHeaders(headers: unknown): Record<string, string> {
-  const defaults: Record<string, string> = { 'content-type': 'application/json' };
-  if (!isPlainObject(headers)) return defaults;
+  if (!isPlainObject(headers)) return defaultWebhookHeaders();
   try {
     const custom: Record<string, string> = {};
     let hasContentType = false;
-    for (const [key, value] of Object.entries(headers)) {
+    for (const key of Object.keys(headers)) {
+      if (UNSAFE_HEADER_KEYS.has(key)) continue;
+      const value = readOwn(headers, key);
       if (typeof value !== 'string') continue;
-      custom[key] = value;
+      assignHeader(custom, key, value);
       if (key.toLowerCase() === 'content-type') hasContentType = true;
     }
-    return hasContentType ? custom : { ...defaults, ...custom };
+    if (hasContentType) return custom;
+    const merged = defaultWebhookHeaders();
+    for (const key of Object.keys(custom)) assignHeader(merged, key, custom[key]!);
+    return merged;
   } catch {
-    return defaults;
+    return defaultWebhookHeaders();
   }
 }
 
@@ -613,51 +785,80 @@ export function createWebhookAdapter(url: string, opts: WebhookAdapterOptions = 
     throw new TypeError(`unsupported webhook protocol: ${parsed.protocol}`);
   }
 
-  const fetchFn = typeof opts.fetch === 'function' ? opts.fetch : globalThis.fetch;
-  const method = webhookMethod(opts.method);
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
+  const fetchOpt = readOwn(opts, 'fetch');
+  const fetchFn = typeof fetchOpt === 'function' ? (fetchOpt as typeof globalThis.fetch) : globalThis.fetch;
+  const method = webhookMethod(readOwn(opts, 'method'));
+  const timeoutOpt = readOwn(opts, 'timeoutMs');
+  const timeoutMs = timeoutOpt ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
 
   return {
     async send(entry) {
-      const payload = opts.formatBody
-        ? opts.formatBody(entry)
-        : {
-            id: entry.id,
-            channel: entry.channel,
-            kind: entry.kind,
-            payload: entry.payload,
-            createdAt: entry.createdAt,
-          };
-
-      const headers = webhookHeaders(opts.headers);
-
-      const signal =
-        Number.isFinite(timeoutMs) &&
-        timeoutMs > 0 &&
-        timeoutMs <= 0xffff_ffff &&
-        typeof AbortSignal !== 'undefined' &&
-        typeof AbortSignal.timeout === 'function'
-          ? AbortSignal.timeout(timeoutMs)
-          : undefined;
-
       try {
+        const formatBody = readOwn(opts, 'formatBody');
+        let payload: unknown;
+        if (typeof formatBody === 'function') {
+          payload = formatBody.call(opts, entry);
+        } else if (!isPlainObject(entry)) {
+          return { ok: false, error: 'invalid outbox entry' };
+        } else {
+          payload = {
+            id: readOwn(entry, 'id'),
+            channel: readOwn(entry, 'channel'),
+            kind: readOwn(entry, 'kind'),
+            payload: readOwn(entry, 'payload'),
+            createdAt: readOwn(entry, 'createdAt'),
+          };
+        }
+
+        const serialized = JSON.stringify(payload);
+        if (typeof serialized !== 'string') {
+          return { ok: false, error: 'payload is not JSON-serializable' };
+        }
+
+        const headers = webhookHeaders(readOwn(opts, 'headers'));
+        const signal =
+          typeof timeoutMs === 'number' &&
+          Number.isFinite(timeoutMs) &&
+          timeoutMs > 0 &&
+          timeoutMs <= 0xffff_ffff &&
+          typeof AbortSignal !== 'undefined' &&
+          typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(timeoutMs)
+            : undefined;
+
         const res = await fetchFn(url, {
           method,
           headers,
-          body: JSON.stringify(payload),
+          body: serialized,
           ...(signal ? { signal } : {}),
         });
 
-        if (!res.ok) {
-          return { ok: false, error: `HTTP ${res.status}` };
+        if (res === null || typeof res !== 'object') {
+          return { ok: false, error: 'invalid webhook response' };
+        }
+
+        let responseOk: unknown;
+        let responseStatus: unknown;
+        let jsonFn: unknown;
+        try {
+          responseOk = (res as { ok?: unknown }).ok;
+          responseStatus = (res as { status?: unknown }).status;
+          jsonFn = (res as { json?: unknown }).json;
+        } catch (err) {
+          return { ok: false, error: errorMessage(err) };
+        }
+
+        if (responseOk !== true) {
+          return { ok: false, error: `HTTP ${httpStatusText(responseStatus)}` };
         }
 
         let externalId: string | undefined;
-        if (typeof res.json === 'function') {
+        if (typeof jsonFn === 'function') {
           try {
-            const data = (await res.json()) as Record<string, unknown> | null;
-            if (data && typeof data === 'object' && typeof data.id === 'string') {
-              externalId = data.id;
+            const data: unknown = await jsonFn.call(res);
+            if (isPlainObject(data) && hasOwn(data, 'id')) {
+              const id = readOwn(data, 'id');
+              if (typeof id === 'string') externalId = id;
             }
           } catch {
             // Empty or non-JSON 2xx responses are valid for webhooks.
@@ -667,7 +868,7 @@ export function createWebhookAdapter(url: string, opts: WebhookAdapterOptions = 
       } catch (err) {
         return {
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: errorMessage(err),
         };
       }
     },

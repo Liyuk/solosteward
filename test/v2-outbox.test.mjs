@@ -1048,3 +1048,340 @@ test('createWebhookAdapter rejects non-plain options and unsafe URLs, and saniti
   assert.equal(putInit.headers['X-Ok'], 'yes');
   assert.equal(putInit.headers['X-N'], undefined);
 });
+
+const sampleEntry = {
+  id: 'guard-1',
+  channel: 'slack',
+  kind: 'notify',
+  payload: { ok: true },
+  status: 'pending',
+  attempts: 0,
+  createdAt: '2026-01-01T00:00:00.000Z',
+};
+
+const throwingToString = () => ({
+  toString() {
+    throw new Error('toString');
+  },
+  valueOf() {
+    throw new Error('valueOf');
+  },
+});
+
+async function withInherited(key, value, run) {
+  const descriptor = Object.getOwnPropertyDescriptor(Object.prototype, key);
+  Object.defineProperty(Object.prototype, key, { value, configurable: true, enumerable: false });
+  try {
+    return await run();
+  } finally {
+    if (descriptor) Object.defineProperty(Object.prototype, key, descriptor);
+    else delete Object.prototype[key];
+  }
+}
+
+test('openOutbox and outboxPath throw TypeError for Symbol, NUL, and non-string home or supervisor', () => {
+  for (const bad of [Symbol('home'), 1, null, {}, [], Object.create(null), 'a\0b', '\0']) {
+    assert.throws(() => outboxPath(bad), TypeError);
+    assert.throws(() => openOutbox(undefined, { home: bad }), TypeError);
+    assert.throws(() => openOutbox(null, { home: bad }), TypeError);
+  }
+  for (const bad of [Symbol('sup'), 1, null, {}, [], Object.create(null), 'a\0b', '\0']) {
+    assert.throws(() => outboxPath('/tmp/outbox-home', bad), TypeError);
+    assert.throws(() => openOutbox(undefined, { home: '/tmp/outbox-home', supervisor: bad }), TypeError);
+  }
+  assert.throws(() => outboxPath('/tmp/outbox-home', ''), /invalid supervisor name/);
+});
+
+test('get and pending tolerate Symbol and non-string ids without throwing', () => {
+  const outbox = openOutbox(null);
+  outbox.enqueue({ id: 'keep', channel: 'slack', kind: 'notify', payload: { n: 1 } });
+  for (const id of [Symbol('id'), 1, null, undefined, {}, [], Object.create(null), true]) {
+    assert.equal(outbox.get(id), undefined);
+  }
+  assert.equal(outbox.get('keep')?.id, 'keep');
+  for (const channel of [Symbol('c'), 1, {}, [], Object.create(null), true]) {
+    assert.deepEqual(outbox.pending(channel), []);
+  }
+  assert.equal(outbox.pending().length, 1);
+  assert.equal(outbox.pending('').length, 1);
+  assert.equal(outbox.pending('slack')[0].id, 'keep');
+  assert.deepEqual(outbox.pending('other'), []);
+});
+
+test('list and flush ignore non-plain filters and options, including Symbol and inherited fields', async () => {
+  const outbox = openOutbox(null);
+  outbox.enqueue({ id: 'keep', channel: 'slack', kind: 'notify', payload: { n: 1 } });
+  const inheritedFilter = Object.create({ status: 'delivered', channel: 'nope', kind: 'nope' });
+  const exotic = [inheritedFilter, [], new Date(), new Map(), new Set(), /re/, Symbol('f'), 1, 'pending', null];
+  for (const filter of exotic) {
+    assert.equal(outbox.list(filter).length, 1, `filter ${Object.prototype.toString.call(filter)}`);
+  }
+  const nullFilter = Object.assign(Object.create(null), { status: 'delivered' });
+  assert.deepEqual(outbox.list(nullFilter), []);
+  const nullKeep = Object.assign(Object.create(null), { status: 'pending', channel: 'slack', kind: 'notify' });
+  assert.equal(outbox.list(nullKeep)[0].id, 'keep');
+
+  const adapter = { send: async () => ({ ok: true, externalId: 'ok' }) };
+  for (const flushOpts of [inheritedFilter, [], new Date(), new Map(), Symbol('o'), 1, 'opts']) {
+    const fresh = openOutbox(null);
+    fresh.enqueue({ id: 'keep', channel: 'slack', kind: 'notify', payload: {} });
+    const res = await fresh.flush({ slack: adapter }, flushOpts);
+    assert.deepEqual(res.delivered, ['keep']);
+  }
+
+  const scoped = openOutbox(null);
+  scoped.enqueue({ id: 'keep', channel: 'slack', kind: 'notify', payload: {} });
+  scoped.enqueue({ id: 'other', channel: 'other', kind: 'notify', payload: {} });
+  const nullOpts = Object.assign(Object.create(null), { channel: 'slack' });
+  const scopedRes = await scoped.flush({ slack: adapter, other: adapter }, nullOpts);
+  assert.deepEqual(scopedRes.delivered, ['keep']);
+  assert.deepEqual(scopedRes.skipped, []);
+  assert.equal(scoped.get('other')?.status, 'pending');
+  assert.equal(scoped.get('other')?.attempts, 0);
+});
+
+test('enqueue and options ignore prototype-inherited fields and accept Object.create(null)', async () => {
+  const outbox = openOutbox(null);
+  const inherited = Object.create({
+    id: 'inherited',
+    channel: 'slack',
+    kind: 'notify',
+    payload: { stolen: true },
+    createdAt: '2020-01-01T00:00:00.000Z',
+  });
+  assert.throws(() => outbox.enqueue(inherited), TypeError);
+
+  const nullInput = Object.assign(Object.create(null), {
+    id: 'null-1',
+    channel: 'slack',
+    kind: 'notify',
+    payload: Object.assign(Object.create(null), { ok: true }),
+    createdAt: '2026-02-02T00:00:00.000Z',
+  });
+  const entry = outbox.enqueue(nullInput);
+  assert.equal(entry.id, 'null-1');
+  assert.equal(entry.createdAt, '2026-02-02T00:00:00.000Z');
+  assert.equal(entry.payload.ok, true);
+
+  const throwingId = {
+    get id() {
+      throw new TypeError('getter');
+    },
+    channel: 'slack',
+    kind: 'notify',
+    payload: {},
+  };
+  assert.throws(() => outbox.enqueue(throwingId), (err) => err instanceof TypeError && err.message === 'id must be a non-empty string');
+
+  await withInherited('maxAttempts', 1, async () => {
+    const guarded = openOutbox(null, {});
+    guarded.enqueue({ id: 'm', channel: 'slack', kind: 'notify', payload: {} });
+    const res = await guarded.flush({ slack: { send: async () => ({ ok: false, error: 'nope' }) } });
+    assert.deepEqual(res.retried, ['m']);
+    assert.equal(guarded.get('m')?.status, 'pending');
+  });
+
+  const nullOpts = Object.assign(Object.create(null), { maxAttempts: 1, baseBackoffMs: 5, maxBackoffMs: 5 });
+  const nullOutbox = openOutbox(null, nullOpts);
+  nullOutbox.enqueue({ id: 'n', channel: 'slack', kind: 'notify', payload: {} });
+  const dead = await nullOutbox.flush({ slack: { send: async () => ({ ok: false, error: 'nope' }) } });
+  assert.deepEqual(dead.deadLettered, ['n']);
+});
+
+test('flush ignores inherited send-result fields and stringifies non-Error throws', async () => {
+  const outbox = openOutbox(null, { maxAttempts: 2, baseBackoffMs: 1 });
+  outbox.enqueue({ id: 'inh', channel: 'slack', kind: 'notify', payload: {} });
+  const inheritedOk = Object.create({ ok: true, error: 'inherited', externalId: 'inh' });
+  const first = await outbox.flush({ slack: { send: async () => inheritedOk } });
+  assert.deepEqual(first.retried, ['inh']);
+  assert.equal(outbox.get('inh')?.lastError, 'invalid adapter response');
+  assert.equal(outbox.get('inh')?.externalId, undefined);
+
+  await withInherited('ok', true, async () => {
+    await withInherited('externalId', 'proto-ext', async () => {
+      await withInherited('error', 'proto-err', async () => {
+        const fresh = openOutbox(null);
+        fresh.enqueue({ id: 'plain', channel: 'slack', kind: 'notify', payload: {} });
+        const res = await fresh.flush({ slack: { send: async () => ({}) } });
+        assert.deepEqual(res.retried, ['plain']);
+        const got = fresh.get('plain');
+        assert.equal(got?.status, 'pending');
+        assert.equal(Object.hasOwn(got, 'externalId'), false);
+        assert.equal(got?.lastError, 'delivery failed');
+      });
+    });
+  });
+
+  const nullOk = Object.assign(Object.create(null), { ok: true, externalId: 'np-1' });
+  const own = openOutbox(null, { maxAttempts: 1 });
+  own.enqueue({ id: 'own', channel: 'slack', kind: 'notify', payload: {} });
+  const ownRes = await own.flush({ slack: { send: async () => nullOk } });
+  assert.deepEqual(ownRes.delivered, ['own']);
+  assert.equal(own.get('own')?.externalId, 'np-1');
+
+  const truthy = openOutbox(null, { maxAttempts: 1 });
+  truthy.enqueue({ id: 't', channel: 'slack', kind: 'notify', payload: {} });
+  const truthyRes = await truthy.flush({ slack: { send: async () => ({ ok: 1, error: 'no' }) } });
+  assert.deepEqual(truthyRes.deadLettered, ['t']);
+  assert.equal(truthy.get('t')?.lastError, 'no');
+
+  const emptyId = openOutbox(null);
+  emptyId.enqueue({ id: 'e', channel: 'slack', kind: 'notify', payload: {} });
+  await emptyId.flush({ slack: { send: async () => ({ ok: true, externalId: '' }) } });
+  assert.equal(emptyId.get('e')?.status, 'delivered');
+  assert.equal(emptyId.get('e')?.externalId, undefined);
+
+  const throws = [
+    Symbol('boom'),
+    Object.create(null),
+    throwingToString(),
+  ];
+  for (let i = 0; i < throws.length; i++) {
+    const box = openOutbox(null);
+    box.enqueue({ id: `throw-${i}`, channel: 'slack', kind: 'notify', payload: {} });
+    const res = await box.flush({ slack: { send: async () => { throw throws[i]; } } });
+    assert.deepEqual(res.retried, [`throw-${i}`]);
+    const lastError = box.get(`throw-${i}`)?.lastError;
+    assert.equal(typeof lastError, 'string');
+    assert.ok(lastError.length > 0);
+    if (typeof throws[i] === 'symbol') assert.match(lastError, /Symbol\(boom\)/);
+    else assert.equal(lastError, '[object Object]');
+  }
+});
+
+test('createWebhookAdapter guards formatBody, malformed entries, non-Error throws, and bad fetch responses', async () => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, init });
+    return { ok: true, status: 200, json: async () => ({ id: 'ext' }) };
+  };
+
+  for (const formatBody of [1, 'fn', true, {}, []]) {
+    calls.length = 0;
+    const adapter = createWebhookAdapter('https://example.test/hook', { formatBody, fetch });
+    const res = await adapter.send(sampleEntry);
+    assert.deepEqual(res, { ok: true, externalId: 'ext' });
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      id: sampleEntry.id,
+      channel: sampleEntry.channel,
+      kind: sampleEntry.kind,
+      payload: sampleEntry.payload,
+      createdAt: sampleEntry.createdAt,
+    });
+  }
+
+  await withInherited('formatBody', () => ({ injected: true }), async () => {
+    calls.length = 0;
+    const adapter = createWebhookAdapter('https://example.test/hook', { fetch });
+    await adapter.send(sampleEntry);
+    assert.equal(JSON.parse(calls[0].init.body).injected, undefined);
+    assert.equal(JSON.parse(calls[0].init.body).id, sampleEntry.id);
+  });
+
+  const throwingBody = createWebhookAdapter('https://example.test/hook', {
+    formatBody: () => {
+      throw new Error('fmt');
+    },
+    fetch,
+  });
+  assert.deepEqual(await throwingBody.send(sampleEntry), { ok: false, error: 'fmt' });
+
+  const circular = {};
+  circular.self = circular;
+  const circularAdapter = createWebhookAdapter('https://example.test/hook', {
+    formatBody: () => circular,
+    fetch,
+  });
+  const circularRes = await circularAdapter.send(sampleEntry);
+  assert.equal(circularRes.ok, false);
+  assert.equal(typeof circularRes.error, 'string');
+  assert.match(circularRes.error, /circular/i);
+
+  const bigIntAdapter = createWebhookAdapter('https://example.test/hook', {
+    formatBody: () => ({ n: 1n }),
+    fetch,
+  });
+  const bigIntRes = await bigIntAdapter.send(sampleEntry);
+  assert.equal(bigIntRes.ok, false);
+  assert.equal(typeof bigIntRes.error, 'string');
+  assert.match(bigIntRes.error, /BigInt|bigint/);
+
+  const plain = createWebhookAdapter('https://example.test/hook', { fetch: async () => ({ ok: true, status: 200 }) });
+  for (const entry of [null, undefined, Symbol('e'), 1, 'entry', [], new Date(), new Map()]) {
+    const res = await plain.send(entry);
+    assert.equal(res.ok, false);
+    assert.equal(typeof res.error, 'string');
+  }
+  const nullEntry = Object.assign(Object.create(null), {
+    id: 'np',
+    channel: 'slack',
+    kind: 'notify',
+    payload: { ok: true },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  });
+  let nullBody;
+  const nullAdapter = createWebhookAdapter('https://example.test/hook', {
+    fetch: async (_url, init) => {
+      nullBody = init.body;
+      return { ok: true, status: 200, json: async () => Object.assign(Object.create(null), { id: 'from-null' }) };
+    },
+  });
+  assert.deepEqual(await nullAdapter.send(nullEntry), { ok: true, externalId: 'from-null' });
+  assert.equal(JSON.parse(nullBody).id, 'np');
+
+  await withInherited('id', 'proto-id', async () => {
+    const adapter = createWebhookAdapter('https://example.test/hook', {
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    });
+    assert.deepEqual(await adapter.send(sampleEntry), { ok: true });
+  });
+
+  const badResponses = [
+    null,
+    undefined,
+    1,
+    'nope',
+    Symbol('res'),
+    { ok: false, status: Symbol('st') },
+    { ok: false, status: Object.create(null) },
+    { ok: false, status: throwingToString() },
+  ];
+  for (const response of badResponses) {
+    const adapter = createWebhookAdapter('https://example.test/hook', { fetch: async () => response });
+    const res = await adapter.send(sampleEntry);
+    assert.equal(res.ok, false);
+    assert.equal(typeof res.error, 'string');
+    assert.ok(res.error.length > 0);
+  }
+
+  const throws = [Symbol('fetch'), Object.create(null), throwingToString()];
+  for (const thrown of throws) {
+    const adapter = createWebhookAdapter('https://example.test/hook', {
+      fetch: async () => {
+        throw thrown;
+      },
+    });
+    const res = await adapter.send(sampleEntry);
+    assert.equal(res.ok, false);
+    assert.equal(typeof res.error, 'string');
+    if (typeof thrown === 'symbol') assert.match(res.error, /Symbol\(fetch\)/);
+    else assert.equal(res.error, '[object Object]');
+  }
+
+  const poisoned = JSON.parse('{"__proto__": {"polluted": "yes"}, "X-Ok": "yes"}');
+  let seenHeaders;
+  const headerAdapter = createWebhookAdapter('https://example.test/hook', {
+    headers: poisoned,
+    fetch: async (_url, init) => {
+      seenHeaders = init.headers;
+      return { ok: true, status: 200 };
+    },
+  });
+  assert.deepEqual(await headerAdapter.send(sampleEntry), { ok: true });
+  assert.equal(Object.getPrototypeOf(seenHeaders), Object.prototype);
+  assert.equal(seenHeaders.polluted, undefined);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.equal(seenHeaders['X-Ok'], 'yes');
+  assert.equal(seenHeaders['content-type'], 'application/json');
+  assert.equal(Object.hasOwn(seenHeaders, '__proto__'), false);
+});
