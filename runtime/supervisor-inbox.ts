@@ -992,6 +992,9 @@ export async function applyInboxResolutions(input: {
   const issues = readList(issuesRaw) ?? [];
   const appliedAt = formatIsoTimestamp(now);
   const markApplied = readProperty(inbox, 'markApplied') as (id: string, at: string) => unknown;
+  // Later notices in this batch must see labels earlier notices added or removed.
+  // Keep that on a local copy so the shared listIssues row is never mutated.
+  const carriedLabels = new Map<number, readonly string[]>();
 
   for (const rawEntry of pendingApply) {
     if (!isPlainObject(rawEntry)) continue;
@@ -1026,24 +1029,35 @@ export async function applyInboxResolutions(input: {
       : 'resume';
     const by = isPlainObject(resolution) && typeof readOwn(resolution, 'by') === 'string' ? readOwn(resolution, 'by') as string : 'owner';
     const replyText = isPlainObject(resolution) && typeof readOwn(resolution, 'reply') === 'string' ? readOwn(resolution, 'reply') as string : '';
-    let labels = [...issue.labels];
+    let labels = [...(carriedLabels.get(issue.number) ?? issue.labels)];
+    const remember = () => {
+      carriedLabels.set(issue.number, labels);
+    };
     const applyLabels = async (): Promise<boolean> => {
       if (action === 'block') {
         const toRemove = matchingLabels(labels, ['ask', 'wip', 'go']);
         if (toRemove.length && !await callForge(forge, 'removeLabels', [issue.number, toRemove])) return false;
-        labels = labels.filter((label) => !toRemove.includes(label));
+        if (toRemove.length) {
+          labels = labels.filter((label) => !toRemove.includes(label));
+          remember();
+        }
         if (mirrorLabels && !hasLabel(labels, 'blocked')) {
           if (!await callForge(forge, 'addLabels', [issue.number, ['ss:blocked']])) return false;
           labels = [...labels, 'ss:blocked'];
+          remember();
         }
         return true;
       }
       const toRemove = matchingLabels(labels, ['blocked', 'ask']);
       if (toRemove.length && !await callForge(forge, 'removeLabels', [issue.number, toRemove])) return false;
-      labels = labels.filter((label) => !toRemove.includes(label));
+      if (toRemove.length) {
+        labels = labels.filter((label) => !toRemove.includes(label));
+        remember();
+      }
       if (!hasLabel(labels, 'go')) {
         if (!await callForge(forge, 'addLabels', [issue.number, ['ss:go']])) return false;
         labels = [...labels, 'ss:go'];
+        remember();
       }
       return true;
     };

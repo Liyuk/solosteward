@@ -128,6 +128,76 @@ test('applyInboxResolutions emits ss:go and strips both ss:* and legacy rt:* lab
   assert.equal(mock.comments.length, 2);
 });
 
+test('applyInboxResolutions carries same-issue label changes across notices without mutating the listIssues row', async () => {
+  const run = async (actions, startLabels) => {
+    let now = 1_700_000_000_000;
+    const inbox = createInMemorySupervisorInbox({ now: () => now++ });
+    for (const action of actions) {
+      const notice = inbox.enqueue({
+        kind: action === 'block' ? 'ask' : 'block',
+        issue: 70,
+        slug: 'acme__widget',
+        reason: action,
+      });
+      inbox.reply(notice.id, { by: 'owner', reply: action, action });
+    }
+    const snapshotLabels = Object.freeze([...startLabels]);
+    const row = { number: 70, state: 'open', labels: snapshotLabels };
+    const live = [...startLabels];
+    const removed = [];
+    const added = [];
+    const forge = {
+      async listIssues() {
+        return [row];
+      },
+      async removeLabels(issue, labels) {
+        removed.push({ issue, labels: [...labels] });
+        for (const label of labels) {
+          const index = live.indexOf(label);
+          if (index >= 0) live.splice(index, 1);
+        }
+      },
+      async addLabels(issue, labels) {
+        added.push({ issue, labels: [...labels] });
+        live.push(...labels);
+      },
+      async comment() {},
+    };
+    const result = await applyInboxResolutions({ inbox, forge, slug: 'acme__widget', now });
+    return { result, row, live, removed, added };
+  };
+
+  const resumeThenBlock = await run(['resume', 'block'], ['ss:blocked', 'type:bug']);
+  assert.deepEqual(resumeThenBlock.result, { resumed: [70], blocked: [70] });
+  assert.deepEqual(resumeThenBlock.row.labels, ['ss:blocked', 'type:bug']);
+  assert.equal(Object.isFrozen(resumeThenBlock.row.labels), true);
+  assert.deepEqual(resumeThenBlock.live, ['type:bug', 'ss:blocked']);
+  assert.deepEqual(resumeThenBlock.removed, [
+    { issue: 70, labels: ['ss:blocked'] },
+    { issue: 70, labels: ['ss:go'] },
+  ]);
+  assert.deepEqual(resumeThenBlock.added, [
+    { issue: 70, labels: ['ss:go'] },
+    { issue: 70, labels: ['ss:blocked'] },
+  ]);
+  assert.equal(resumeThenBlock.live.includes('ss:go') && resumeThenBlock.live.includes('ss:blocked'), false);
+
+  const blockThenResume = await run(['block', 'resume'], ['ss:go', 'enhancement']);
+  assert.deepEqual(blockThenResume.result, { resumed: [70], blocked: [70] });
+  assert.deepEqual(blockThenResume.row.labels, ['ss:go', 'enhancement']);
+  assert.equal(Object.isFrozen(blockThenResume.row.labels), true);
+  assert.deepEqual(blockThenResume.live, ['enhancement', 'ss:go']);
+  assert.deepEqual(blockThenResume.removed, [
+    { issue: 70, labels: ['ss:go'] },
+    { issue: 70, labels: ['ss:blocked'] },
+  ]);
+  assert.deepEqual(blockThenResume.added, [
+    { issue: 70, labels: ['ss:blocked'] },
+    { issue: 70, labels: ['ss:go'] },
+  ]);
+  assert.equal(blockThenResume.live.includes('ss:go') && blockThenResume.live.includes('ss:blocked'), false);
+});
+
 test('resolveClosedIssueNotices resolves pending block/ask notices for closed issues, marks applied, and skips messages', async () => {
   let now = 1_700_000_000_000;
   const inbox = createInMemorySupervisorInbox({ now: () => now++ });
