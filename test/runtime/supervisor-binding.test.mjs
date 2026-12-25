@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { access } from 'node:fs/promises';
 
 import { defaultForge, loadSupervisorBinding } from '../../runtime/supervisor-control/binding.ts';
-import { registryPath, saveRegistry, supervisorConfigPath } from '../../runtime/registry.ts';
+import { loadRegistry, registryPath, saveRegistry, supervisorConfigPath } from '../../runtime/registry.ts';
 
 async function withHome(fn) {
   const home = await mkdtemp(join(tmpdir(), 'solosteward-binding-test-'));
@@ -403,7 +403,8 @@ test('bindingFromFile rejects NUL worktree and NUL owned checkout before spawn',
     await saveRegistry(home, {
       projects: [projectRecord('acme__nul', '/tmp/checkout\0bad')],
     });
-    await rejectsError(() => loadSupervisorBinding(home, { spawn: dummySpawn }), /project checkout must not contain NUL bytes/);
+    assert.deepEqual(await loadRegistry(home), { projects: [] });
+    await rejectsError(() => loadSupervisorBinding(home, { spawn: dummySpawn }), /supervisor\.json requires harness, model, and worktree/);
   });
 
   await withHome(async (home) => {
@@ -428,7 +429,11 @@ test('bindingFromProjects rejects NUL checkout and skips nullish project entries
     await saveRegistry(home, {
       projects: [projectRecord('acme__nul', '/tmp/only\0checkout')],
     });
-    await rejectsError(() => loadSupervisorBinding(home, { spawn: dummySpawn }), /project checkout must not contain NUL bytes/);
+    assert.deepEqual(await loadRegistry(home), { projects: [] });
+    await rejectsError(
+      () => loadSupervisorBinding(home, { spawn: dummySpawn }),
+      /supervisor session harness is not configured/,
+    );
   });
 
   await withHome(async (home) => {
