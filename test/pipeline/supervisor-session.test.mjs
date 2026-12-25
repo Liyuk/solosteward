@@ -1023,3 +1023,393 @@ test('blank home falls back to homedir() in createSupervisorSessionRunner and re
     for (const junk of relativeJunk) rmSync(junk, { recursive: true, force: true });
   }
 });
+
+function guardError(pattern) {
+  return (err) => {
+    assert.ok(err instanceof Error, `expected Error, got ${Object.prototype.toString.call(err)}`);
+    assert.equal(err instanceof TypeError, false, err.message);
+    assert.match(err.message, pattern);
+    assert.equal(err.message.includes('\0'), false);
+    return true;
+  };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function baseOptions(home, extra = {}) {
+  return {
+    home,
+    adapter: commandAdapter((opts) => ({ ok: true, sessionId: opts.sessionId, text: 'ok' })),
+    worktree: tmpdir(),
+    model: 'm1',
+    ...extra,
+  };
+}
+
+test('turnLockDir, acquireTurnLock, and resetSupervisorSession reject malformed home and supervisor', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-lock-guard-'));
+  const badHomes = [undefined, null, '', '   ', '\t\n', '\0', 'ok\0path', 1, true, [], Symbol('home'), Object.create(null)];
+  const badSupervisors = [null, '', '   ', 'bad name', 'bad\0name', '..', 1, true, [], Symbol('sup'), Object.create(null)];
+  try {
+    for (const bad of badHomes) {
+      assert.throws(() => turnLockDir(bad), guardError(/home/));
+      let mkdirCalls = 0;
+      assert.throws(() => acquireTurnLock(bad, undefined, () => { mkdirCalls += 1; }), guardError(/home/));
+      assert.equal(mkdirCalls, 0);
+    }
+    for (const bad of badSupervisors) {
+      assert.throws(() => turnLockDir(home, bad), guardError(/supervisor/));
+      let mkdirCalls = 0;
+      assert.throws(() => acquireTurnLock(home, bad, () => { mkdirCalls += 1; }), guardError(/supervisor/));
+      assert.equal(mkdirCalls, 0);
+      await assert.rejects(resetSupervisorSession(home, bad), guardError(/supervisor/));
+    }
+
+    assert.throws(() => acquireTurnLock(home, undefined, null), guardError(/mkdirFn/));
+    for (const badMkdir of [1, 'mkdir', Symbol('mkdir'), Object.create(null), []] ) {
+      assert.throws(() => acquireTurnLock(home, undefined, badMkdir), guardError(/mkdirFn/));
+    }
+    const thrown = Symbol('mkdir-throw');
+    const hostile = Object.create(null);
+    assert.throws(() => acquireTurnLock(home, undefined, () => { throw thrown; }), (err) => err === thrown);
+    assert.throws(() => acquireTurnLock(home, undefined, () => { throw hostile; }), (err) => err === hostile);
+
+    await saveSupervisorSession(home, {
+      sessionId: 'keep-me',
+      lastTurnAt: null,
+      status: 'idle',
+      createdAt: '2026-12-08T09:55:00.000Z',
+      turnCount: 0,
+      harness: 'command',
+      model: 'm1',
+      lastError: null,
+    });
+    await assert.rejects(resetSupervisorSession(home, Symbol('nope')), guardError(/supervisor/));
+    assert.equal((await loadSupervisorSession(home))?.sessionId, 'keep-me');
+
+    const lock = turnLockDir(home);
+    assert.equal(lock.endsWith('supervisor-session.lock'), true);
+    acquireTurnLock(home);
+    assert.equal(existsSync(lock), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('NUL, blank, and non-string home is ignored by resolvedHome paths', async () => {
+  const supervisor = 'ss1828nulhome';
+  const sessionPath = supervisorSessionPath(homedir(), supervisor);
+  try {
+    for (const bad of ['\0', 'bad\0home', Symbol('home'), null, 1, Object.create(null), '   ']) {
+      await resetSupervisorSession(bad, supervisor);
+      assert.equal(existsSync(sessionPath), false);
+      const runner = createSupervisorSessionRunner(baseOptions(bad, {
+        supervisor,
+        newId: () => 'nul-home-id',
+      }));
+      assert.equal((await runner.startOrResume()).session.sessionId, 'nul-home-id');
+      assert.equal(existsSync(sessionPath), true);
+      await resetSupervisorSession(bad, supervisor);
+      assert.equal(existsSync(sessionPath), false);
+    }
+  } finally {
+    rmSync(dirname(sessionPath), { recursive: true, force: true });
+  }
+});
+
+test('createSupervisorSessionRunner and runSupervisorTurn guard options, adapter, worktree, and prompt', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-opts-guard-'));
+  const adapter = commandAdapter((opts) => ({ ok: true, sessionId: opts.sessionId, text: 'ok', write: opts.write }));
+  try {
+    for (const bad of [undefined, null, 1, 'opts', true, [], Symbol('opts')]) {
+      assert.throws(() => createSupervisorSessionRunner(bad), guardError(/options/));
+      await assert.rejects(runSupervisorTurn(bad), guardError(/options/));
+    }
+
+    const throwingWorktree = {};
+    Object.defineProperty(throwingWorktree, 'worktree', { get() { throw new TypeError('worktree getter'); } });
+    Object.assign(throwingWorktree, { home, adapter, model: 'm1' });
+    assert.throws(() => createSupervisorSessionRunner(throwingWorktree), guardError(/worktree/));
+
+    for (const bad of [undefined, null, '', '   ', '\0', 'repo\0', 1, Symbol('wt'), Object.create(null)]) {
+      assert.throws(() => createSupervisorSessionRunner({ home, adapter, model: 'm1', worktree: bad }), guardError(/worktree/));
+    }
+    for (const bad of [undefined, null, 1, 'adapter', [], Symbol('ad'), Object.create(null)]) {
+      assert.throws(() => createSupervisorSessionRunner({ home, adapter: bad, model: 'm1', worktree: tmpdir() }), guardError(/adapter/));
+    }
+    for (const bad of [undefined, null, '', '   ', '\0', 'name\0', 1, Symbol('name'), Object.create(null)]) {
+      assert.throws(
+        () => createSupervisorSessionRunner({
+          home,
+          adapter: { name: bad, runSession: async () => ({ ok: true }) },
+          model: 'm1',
+          worktree: tmpdir(),
+        }),
+        guardError(/adapter\.name/),
+      );
+    }
+    assert.throws(
+      () => createSupervisorSessionRunner({
+        home,
+        adapter: { name: '  command  ', runSession: 'nope' },
+        model: 'm1',
+        worktree: tmpdir(),
+      }),
+      guardError(/adapter\.runSession/),
+    );
+
+    const missing = createSupervisorSessionRunner({
+      home,
+      adapter: { name: 'command', async run() { throw new Error('unused'); } },
+      model: 'm1',
+      worktree: tmpdir(),
+    });
+    await assert.rejects(missing.sendTurn('hi'), guardError(/does not support resumable sessions/));
+
+    let calls = 0;
+    const runner = createSupervisorSessionRunner({
+      home,
+      adapter: commandAdapter(() => { calls += 1; return { ok: true, sessionId: 'kept', text: 'ok' }; }),
+      worktree: tmpdir(),
+      model: '  spaced-model  ',
+      newId: () => 'opt-id',
+    });
+    assert.equal((await runner.startOrResume()).session.model, 'spaced-model');
+    for (const bad of [undefined, null, 1, Symbol('prompt'), Object.create(null), 'bad\0prompt', { length: 1 }]) {
+      await assert.rejects(runner.sendTurn(bad), guardError(/prompt/));
+    }
+    for (const bad of [1, 'over', [], Symbol('over'), true]) {
+      await assert.rejects(runner.sendTurn('ok', bad), guardError(/overrides/));
+    }
+    assert.equal(calls, 0);
+    await assert.rejects(runSupervisorTurn({ home, adapter, worktree: tmpdir(), model: 'm1', prompt: Symbol('p') }), guardError(/prompt/));
+    await assert.rejects(runSupervisorTurn({ home, adapter, worktree: tmpdir(), model: 'm1', prompt: 'a\0b' }), guardError(/prompt/));
+
+    const nullProtoAdapter = Object.assign(Object.create(null), {
+      name: '  command  ',
+      runSession: async (opts) => Object.assign(Object.create(null), {
+        ok: true,
+        sessionId: `  ${opts.sessionId}  `,
+        text: 'from-null-proto',
+        writeSeen: opts.write,
+        timeoutSec: opts.timeoutSec,
+        model: opts.model,
+        effort: opts.effort,
+      }),
+    });
+    const nullProtoOptions = Object.assign(Object.create(null), {
+      home,
+      adapter: nullProtoAdapter,
+      worktree: tmpdir(),
+      model: '  proto-model  ',
+      effort: '  low  ',
+      write: false,
+      newId: () => 'proto-id',
+    });
+    await resetSupervisorSession(home);
+    const protoRunner = createSupervisorSessionRunner(nullProtoOptions);
+    const protoTurn = await protoRunner.sendTurn('hello', Object.assign(Object.create(null), {
+      write: 1,
+      timeoutSec: 12,
+      model: '   ',
+      effort: Symbol('e'),
+    }));
+    assert.equal(protoTurn.outcome.ok, true);
+    assert.equal(protoTurn.outcome.text, 'from-null-proto');
+    assert.equal(protoTurn.session.sessionId, 'proto-id');
+    assert.equal(protoTurn.session.model, 'proto-model');
+    assert.equal(protoTurn.outcome.writeSeen, false);
+    assert.equal(protoTurn.outcome.timeoutSec, 12);
+    assert.equal(protoTurn.outcome.effort, 'low');
+
+    const viaRun = await runSupervisorTurn(Object.assign(Object.create(null), {
+      home,
+      adapter: nullProtoAdapter,
+      worktree: tmpdir(),
+      model: 'proto-model',
+      prompt: 'again',
+      write: 'yes',
+    }));
+    assert.equal(viaRun.outcome.ok, true);
+    assert.equal(viaRun.outcome.writeSeen, true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('env threshold reads own properties only and ignores nullish, array, and Symbol env', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-env-guard-'));
+  const session = {
+    sessionId: 'sess-env',
+    lastTurnAt: '2026-12-08T10:00:00.000Z',
+    status: 'idle',
+    createdAt: '2026-12-08T09:55:00.000Z',
+    turnCount: 2,
+    harness: 'command',
+    model: 'm1',
+    lastError: null,
+    contextTokens: 50,
+  };
+  try {
+    await saveSupervisorSession(home, session);
+    const inherited = Object.create({ SOLOSTEWARD_SUPERVISOR_CONTEXT_THRESHOLD: '1' });
+    const arrayEnv = [];
+    arrayEnv.SOLOSTEWARD_SUPERVISOR_CONTEXT_THRESHOLD = '1';
+    const throwingEnv = {};
+    Object.defineProperty(throwingEnv, 'SOLOSTEWARD_SUPERVISOR_CONTEXT_THRESHOLD', {
+      enumerable: true,
+      get() { throw new TypeError('env getter'); },
+    });
+    for (const env of [null, undefined, 1, 'env', [], arrayEnv, Symbol('env'), inherited, throwingEnv, Object.create(null)]) {
+      const runner = createSupervisorSessionRunner(baseOptions(home, { env }));
+      assert.equal(await runner.willStartFreshSession(), false, `env ${Object.prototype.toString.call(env)}`);
+    }
+
+    const own = Object.assign(Object.create(null), { SOLOSTEWARD_SUPERVISOR_CONTEXT_THRESHOLD: '10' });
+    assert.equal(await createSupervisorSessionRunner(baseOptions(home, { env: own })).willStartFreshSession(), true);
+
+    const legacy = Object.assign(Object.create(null), { ROUNDTABLE_SUPERVISOR_CONTEXT_THRESHOLD: '10' });
+    assert.equal(await createSupervisorSessionRunner(baseOptions(home, { env: legacy })).willStartFreshSession(), true);
+
+    const invalidPrimary = Object.assign(Object.create(null), {
+      SOLOSTEWARD_SUPERVISOR_CONTEXT_THRESHOLD: 'nope\0',
+      ROUNDTABLE_SUPERVISOR_CONTEXT_THRESHOLD: 20,
+    });
+    assert.equal(await createSupervisorSessionRunner(baseOptions(home, { env: invalidPrimary })).willStartFreshSession(), true);
+
+    const explicitWins = createSupervisorSessionRunner(baseOptions(home, {
+      env: own,
+      contextThresholdTokens: 1000,
+    }));
+    assert.equal(await explicitWins.willStartFreshSession(), false);
+
+    mkdirSync(dirname(supervisorConfigPath(home)), { recursive: true });
+    writeFileSync(supervisorConfigPath(home), JSON.stringify({ contextThresholdTokens: 10 }));
+    assert.equal(await createSupervisorSessionRunner(baseOptions(home, { env: null })).willStartFreshSession(), true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('callbacks, now, and newId tolerate non-functions, throws, blank, and NUL', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-cb-guard-'));
+  const seeded = {
+    sessionId: 'old-cb',
+    lastTurnAt: '2026-12-08T10:00:00.000Z',
+    status: 'idle',
+    createdAt: '2026-12-08T09:55:00.000Z',
+    turnCount: 2,
+    harness: 'command',
+    model: 'm1',
+    lastError: null,
+    contextTokens: 500,
+  };
+  try {
+    await saveSupervisorSession(home, seeded);
+    const syncThrow = createSupervisorSessionRunner(baseOptions(home, {
+      contextThresholdTokens: 10,
+      onNote: () => { throw Symbol('note'); },
+      newId: () => 'after-sync-note',
+    }));
+    const syncResult = await syncThrow.sendTurn('rotate despite sync note');
+    assert.equal(syncResult.rotated, true);
+    assert.equal(syncResult.outcome.ok, true);
+
+    await saveSupervisorSession(home, seeded);
+    const asyncThrow = createSupervisorSessionRunner(baseOptions(home, {
+      contextThresholdTokens: 10,
+      onNote: async () => { throw Object.create(null); },
+      newId: () => 'after-async-note',
+    }));
+    assert.equal((await asyncThrow.sendTurn('rotate despite async note')).rotated, true);
+
+    await saveSupervisorSession(home, seeded);
+    const nonFunctionNote = createSupervisorSessionRunner(baseOptions(home, {
+      contextThresholdTokens: 10,
+      onNote: Symbol('not-a-fn'),
+      newId: () => 'after-bad-note',
+    }));
+    const logged = await nonFunctionNote.sendTurn('rotate to file');
+    assert.equal(logged.rotated, true);
+    const logPath = join(home, '.solosteward', 'supervisor.log');
+    assert.match(readFileSync(logPath, 'utf8'), /after-bad-note/);
+
+    for (const now of [undefined, null, 1, Symbol('now'), Object.create(null), () => { throw Object.create(null); }, () => Symbol('ms'), () => 1n]) {
+      await resetSupervisorSession(home);
+      const runner = createSupervisorSessionRunner(baseOptions(home, { now, newId: () => 'now-id' }));
+      const started = await runner.startOrResume();
+      assert.equal(Number.isFinite(Date.parse(started.session.createdAt)), true);
+      const turn = await runner.sendTurn('now ok');
+      assert.equal(Number.isFinite(Date.parse(turn.session.lastTurnAt ?? '')), true);
+    }
+
+    for (const newId of [null, 1, Symbol('id'), () => '', () => '   ', () => '\0', () => 'id\0x', () => Symbol('x'), () => Object.create(null), () => { throw Symbol('newId'); }]) {
+      await resetSupervisorSession(home);
+      const runner = createSupervisorSessionRunner(baseOptions(home, { newId }));
+      const started = await runner.startOrResume();
+      assert.match(started.session.sessionId, UUID_RE);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('malformed outcomes and non-Error throws fail cleanly without TypeError', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-outcome-guard-'));
+  let outcome = { ok: true, sessionId: 'ok-id', text: 'ok' };
+  const adapter = {
+    name: 'command',
+    async run() { throw new Error('unused'); },
+    async runSession() { return outcome; },
+  };
+  try {
+    const runner = createSupervisorSessionRunner({
+      home,
+      adapter,
+      worktree: tmpdir(),
+      model: 'm1',
+      newId: () => 'seed-outcome',
+    });
+    for (const bad of [null, undefined, 0, '', 'text', [], Symbol('outcome'), true]) {
+      outcome = bad;
+      await assert.rejects(runner.sendTurn('bad outcome'), guardError(/malformed outcome/));
+      const saved = await runner.getSession();
+      assert.equal(saved?.status, 'error');
+      assert.match(saved?.lastError ?? '', /malformed outcome/);
+      assert.equal((saved?.lastError ?? '').includes('\0'), false);
+      assert.equal(existsSync(turnLockDir(home)), false);
+    }
+
+    const symbolThrow = Symbol('boom');
+    adapter.runSession = async () => { throw symbolThrow; };
+    await assert.rejects(runner.sendTurn('throw symbol'), (err) => err === symbolThrow);
+    let saved = await runner.getSession();
+    assert.equal(saved?.status, 'error');
+    assert.match(saved?.lastError ?? '', /Symbol\(boom\)/);
+
+    const hostile = Object.create(null);
+    adapter.runSession = async () => { throw hostile; };
+    await assert.rejects(runner.sendTurn('throw null proto'), (err) => err === hostile);
+    saved = await runner.getSession();
+    assert.equal(saved?.lastError, '[object Object]');
+
+    adapter.runSession = async () => { throw 'plain failure'; };
+    await assert.rejects(runner.sendTurn('throw string'), (err) => err === 'plain failure');
+    saved = await runner.getSession();
+    assert.equal(saved?.lastError, 'plain failure');
+
+    const nulError = new Error('bad\0message');
+    adapter.runSession = async () => { throw nulError; };
+    await assert.rejects(runner.sendTurn('throw nul error'), (err) => err === nulError);
+    saved = await runner.getSession();
+    assert.equal(saved?.lastError, 'bad\\0message');
+    assert.equal(saved?.lastError.includes('\0'), false);
+
+    adapter.runSession = async () => ({ ok: true, sessionId: 'recovered', text: 'back' });
+    const recovered = await runner.sendTurn('recover');
+    assert.equal(recovered.outcome.ok, true);
+    assert.equal(existsSync(turnLockDir(home)), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
