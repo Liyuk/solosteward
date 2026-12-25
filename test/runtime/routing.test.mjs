@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  ROLES, RoutingError, activeWindow, canonicalizeRoles, createModelRouter, escalationAttemptBudget, formatRoutingFacts, loadRouting, renderRolePrompt, resolveProfileRole, resolveRole, routingFacts, selectLaneProfile, validateRouting,
+  LANE_PROFILES, ROLE_ALIASES, ROLES, TIERS, RoutingError, activeWindow, canonicalizeRoles, createModelRouter, escalationAttemptBudget, formatRoutingFacts, loadRouting, renderRolePrompt, resolveProfileRole, resolveRole, routingFacts, selectLaneProfile, validateRouting,
 } from '../../runtime/routing.ts';
 
 
@@ -549,4 +549,172 @@ test('escalationAttemptBudget and createModelRouter guard env values and unsafe 
   assert.throws(() => route({ toString() { return 'chief'; } }), (error) => (
     error instanceof TypeError && /Unknown work type:/.test(error.message)
   ));
+});
+
+const NON_PLAIN = [
+  new Date(),
+  /re/,
+  new Map(),
+  new Set(),
+  ['standard'],
+  Object(1),
+  Object('standard'),
+  Object(true),
+  Object(1n),
+];
+
+test('LANE_PROFILES, ROLES, TIERS, and ROLE_ALIASES are frozen and ROLE_ALIASES is null-prototype', () => {
+  assert.equal(Object.isFrozen(LANE_PROFILES), true);
+  assert.equal(Object.isFrozen(ROLES), true);
+  assert.equal(Object.isFrozen(TIERS), true);
+  assert.equal(Object.isFrozen(ROLE_ALIASES), true);
+  assert.equal(Object.getPrototypeOf(ROLE_ALIASES), null);
+  assert.equal(Object.hasOwn(ROLE_ALIASES, 'toString'), false);
+  assert.equal(Object.hasOwn(ROLE_ALIASES, 'constructor'), false);
+  assert.deepEqual([...LANE_PROFILES], ['standard', 'deep']);
+  assert.deepEqual([...TIERS], ['economy', 'standard', 'strong']);
+  for (const role of ROLES) assert.equal(ROLE_ALIASES[role], role);
+  assert.equal(ROLE_ALIASES['opus-fix'], 'fixer');
+  assert.throws(() => { LANE_PROFILES.push('wide'); }, TypeError);
+  assert.throws(() => { ROLES.push('deployer'); }, TypeError);
+  assert.throws(() => { TIERS.push('max'); }, TypeError);
+  assert.throws(() => { ROLE_ALIASES.fixer = 'chief'; }, TypeError);
+});
+
+test('routing guards non-plain built-ins, inherited properties, Symbol, and Object.create(null)', () => {
+  for (const input of NON_PLAIN) assert.equal(selectLaneProfile(input), 'standard');
+  const inheritedLane = Object.create({
+    labels: ['ss:complex'],
+    failedRounds: 9,
+    currentProfile: 'deep',
+  });
+  assert.equal(selectLaneProfile(inheritedLane), 'standard');
+  const nullLane = Object.create(null);
+  nullLane.labels = ['rt:complex'];
+  assert.equal(selectLaneProfile(nullLane), 'deep');
+
+  for (const config of NON_PLAIN) {
+    assert.throws(() => resolveProfileRole(config, 'implementer'), (error) => (
+      error instanceof TypeError && /config must be an object/.test(error.message)
+    ));
+  }
+  const base = { harness: 'base-harness', model: 'base-model', effort: 'low', command: 'base-cmd', jsonSchema: true };
+  assert.throws(() => resolveProfileRole({ roles: new Date() }, 'implementer'), /config\.roles must be an object/);
+  assert.throws(() => resolveProfileRole({ roles: { implementer: new Map([['harness', 'h']]) } }, 'implementer'), /missing role/);
+  const inheritedFields = Object.create({ harness: 'evil', model: 'evil', effort: 'evil', command: 'evil', jsonSchema: true });
+  assert.deepEqual(resolveProfileRole({ roles: { implementer: inheritedFields } }, 'implementer'), {});
+  const poisonedProfile = Object.create({ harness: 'evil', jsonSchema: 'yes', model: 'evil' });
+  assert.deepEqual(resolveProfileRole({
+    roles: { implementer: base },
+    profiles: { deep: poisonedProfile },
+  }, 'implementer', 'deep'), {
+    harness: 'base-harness',
+    model: 'base-model',
+    effort: 'low',
+    command: 'base-cmd',
+    jsonSchema: true,
+  });
+  assert.equal(resolveProfileRole({
+    roles: { implementer: { harness: 'h', model: 'm', jsonSchema: 'yes' } },
+    profiles: { deep: { jsonSchema: 1, roles: { implementer: { jsonSchema: Symbol('j') } } } },
+  }, 'implementer', 'deep').jsonSchema, undefined);
+  assert.equal(resolveProfileRole({
+    roles: { implementer: { harness: 'h', model: 'm' } },
+    profiles: { deep: { jsonSchema: true } },
+  }, 'implementer', 'deep').jsonSchema, true);
+  assert.equal(resolveProfileRole({
+    roles: { reviewer: { harness: 'h', model: 'm' } },
+    profiles: { deep: { jsonSchema: true } },
+  }, 'reviewer', 'deep').jsonSchema, undefined);
+  const nullRole = Object.create(null);
+  nullRole.harness = 'null-h';
+  nullRole.model = 'null-m';
+  nullRole.jsonSchema = false;
+  assert.equal(resolveProfileRole({ roles: { implementer: nullRole } }, 'implementer').jsonSchema, false);
+
+  for (const roles of NON_PLAIN) {
+    assert.throws(() => canonicalizeRoles(roles, Symbol('where')), (error) => (
+      routingError(error) && /Symbol\(where\) roles must be an object/.test(error.message) && !/Cannot convert/.test(error.message)
+    ));
+  }
+  const frozenRoles = Object.freeze({ fixer: { harness: 'h' }, reviewer: { harness: 'r' } });
+  assert.throws(() => canonicalizeRoles(frozenRoles, Object.create(null)), (error) => (
+    routingError(error) && /\[object Object\] roles must be an object/.test(error.message)
+  ));
+  const hostileWhere = { toString() { throw new Error('boom'); } };
+  assert.throws(() => canonicalizeRoles(null, hostileWhere), (error) => (
+    routingError(error) && /roles must be an object/.test(error.message) && !/boom/.test(error.message) && !/Cannot convert/.test(error.message)
+  ));
+
+  const symbolError = new RoutingError(Symbol('bad'));
+  assert.equal(symbolError instanceof RoutingError, true);
+  assert.equal(symbolError.message, 'routing Symbol(bad)');
+  assert.equal(symbolError.code, 'ROUTING_INVALID');
+  const nullMessage = new RoutingError(Object.create(null));
+  assert.equal(nullMessage.message, 'routing [object Object]');
+  assert.equal(new RoutingError({ toString() { throw new Error('nope'); } }).message, 'routing [object Object]');
+
+  for (const config of NON_PLAIN) {
+    assert.throws(() => validateRouting(config), (error) => (
+      routingError(error) && /configuration must be an object/.test(error.message)
+    ));
+    assert.throws(() => activeWindow(config, NOW), (error) => (
+      routingError(error) && /configuration must be an object/.test(error.message)
+    ));
+    assert.throws(() => routingFacts(config, NOW), routingError);
+    assert.throws(() => formatRoutingFacts(config), (error) => (
+      routingError(error) && /routing facts must be an object/.test(error.message)
+    ));
+  }
+  const inheritedVersion = Object.create({ version: 1, windows: table().windows });
+  assert.throws(() => validateRouting(inheritedVersion), /version must be 1/);
+  const inheritedWindows = Object.assign(Object.create({ windows: table().windows }), { version: 1 });
+  assert.throws(() => validateRouting(inheritedWindows), /windows must be a non-empty array/);
+  const symbolWindow = table();
+  symbolWindow.windows[0].id = Symbol('id');
+  assert.throws(() => validateRouting(symbolWindow), (error) => (
+    routingError(error) && /non-empty id/.test(error.message) && !/Cannot convert/.test(error.message)
+  ));
+  const dateEntry = table();
+  dateEntry.windows[0].roles.developer = new Date();
+  assert.throws(() => validateRouting(dateEntry), /developer/);
+  const inheritedTier = table();
+  inheritedTier.windows[0].roles.developer = Object.assign(Object.create({ tier: 'standard', harness: 'pi', model: 'm' }), {});
+  assert.throws(() => validateRouting(inheritedTier), /developer/);
+
+  const validated = validateRouting(table());
+  const inheritedTimes = {
+    windows: [Object.assign(Object.create({ from: WINDOW.from, to: WINDOW.to }), { id: 'inherited-times', roles: roles() })],
+  };
+  assert.throws(() => activeWindow(inheritedTimes, NOW), /no routing window/);
+  assert.throws(() => routingFacts(inheritedTimes, NOW), routingError);
+  const inheritedId = {
+    windows: [Object.assign(Object.create({ id: 'proto-id', roles: roles() }), { from: WINDOW.from, to: WINDOW.to })],
+  };
+  assert.throws(() => routingFacts(inheritedId, NOW), (error) => (
+    routingError(error) && /id and roles/.test(error.message)
+  ));
+  const nullWindow = Object.assign(Object.create(null), { ...WINDOW, roles: Object.assign(Object.create(null), roles()) });
+  const nullConfig = Object.assign(Object.create(null), { version: 1, windows: [nullWindow] });
+  assert.equal(validateRouting(nullConfig).windows[0].id, '2026-11');
+  assert.equal(routingFacts(nullConfig, NOW).window, '2026-11');
+
+  const facts = routingFacts(validated, NOW);
+  const inheritedHarness = Object.create({ harness: 'pi', model: 'model-dev', tier: 'standard' });
+  assert.throws(() => formatRoutingFacts({
+    window: facts.window,
+    roles: { ...facts.roles, developer: inheritedHarness },
+  }), (error) => routingError(error) && /developer/.test(error.message));
+  assert.throws(() => renderRolePrompt('hello', new Date()), routingError);
+  assert.throws(() => renderRolePrompt('hello', Symbol('facts')), routingError);
+
+  for (const env of [new Map(), new Set(), /re/, Object('env'), Object(1), new Date()]) {
+    assert.equal(escalationAttemptBudget(env), 2);
+    assert.throws(() => createModelRouter(env), (error) => (
+      error instanceof TypeError && error.message === 'RT_ALLOWED_MODELS must contain valid model identifiers'
+    ));
+  }
+  const inheritedBudget = Object.create({ RT_DECIDE_MAX: '8' });
+  inheritedBudget.other = '1';
+  assert.equal(escalationAttemptBudget(inheritedBudget), 2);
 });
