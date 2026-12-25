@@ -375,14 +375,34 @@ test('autonomyTier fails closed when autonomy list fields are missing or non-arr
 
     assert.deepEqual(
       autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, silentKinds: badList }),
-      { tier: 'auto-notify', reasons: [] },
+      { tier: 'approve-first', reasons: ['invalid-silent-kinds'] },
     );
 
     assert.deepEqual(
       autonomyTier(lowRiskMerge(['docs/a.md']), { ...baseConfig, silentPaths: badList }),
-      { tier: 'auto-notify', reasons: [] },
+      { tier: 'approve-first', reasons: ['invalid-silent-paths'] },
     );
   }
+
+  for (const key of ['kinds', 'silentKinds', 'silentPaths']) {
+    const autonomy = { ...baseConfig };
+    delete autonomy[key];
+    const reasons = key === 'kinds'
+      ? ['kind-not-allowed']
+      : key === 'silentKinds'
+        ? ['invalid-silent-kinds']
+        : ['invalid-silent-paths'];
+    assert.deepEqual(
+      autonomyTier(lowRiskMerge(['docs/a.md']), autonomy),
+      { tier: 'approve-first', reasons },
+    );
+  }
+
+  // Omitted action.labels stays optional and must not fail closed.
+  assert.deepEqual(
+    autonomyTier(lowRiskMerge(['docs/a.md']), baseConfig),
+    { tier: 'auto-silent', reasons: [] },
+  );
 });
 
 const throwingToString = () => ({

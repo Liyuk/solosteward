@@ -345,19 +345,19 @@ export function autonomyTier(action: AutonomyAction, autonomy: AutonomyConfig): 
 
   const silentKindsField = readField(autonomy, 'silentKinds');
   const silentPathsField = readField(autonomy, 'silentPaths');
-  if (silentKindsField.state === 'unreadable' || stringListState(silentKindsField.value) === 'bad-entries') {
+  // Missing or non-array lists are unusable policy, not "no silent match". Fail closed.
+  if (silentKindsField.state !== 'value' || stringListState(silentKindsField.value) !== 'strings') {
     return approve(['invalid-silent-kinds']);
   }
-  if (silentPathsField.state === 'unreadable' || stringListState(silentPathsField.value) === 'bad-entries') {
+  if (silentPathsField.state !== 'value' || stringListState(silentPathsField.value) !== 'strings') {
     return approve(['invalid-silent-paths']);
   }
-  const silentKinds = silentKindsField.value;
-  const silentPaths = silentPathsField.value;
+  const silentKinds = silentKindsField.value as string[];
+  const silentPaths = silentPathsField.value as string[];
   const revertOfField = readField(action, 'revertOf');
   if (revertOfField.state === 'unreadable') return approve(['invalid-action']);
-  const silent = stringListState(silentKinds) === 'strings' && (silentKinds as string[]).includes(kind) &&
+  const silent = silentKinds.includes(kind) &&
     riskField.value === 'risk:low' && (paths as string[]).length > 0 && !revertOfField.value &&
-    stringListState(silentPaths) === 'strings' &&
-    (paths as string[]).every((filePath) => (silentPaths as string[]).some((glob) => globMatches(filePath, glob)));
+    (paths as string[]).every((filePath) => silentPaths.some((glob) => globMatches(filePath, glob)));
   return { tier: silent ? 'auto-silent' : 'auto-notify', reasons: [] };
 }
