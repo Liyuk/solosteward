@@ -337,9 +337,11 @@ test('intakeTable rejects non-string specs and malformed existing source entries
 
 test('imTables and validateIm reject bad options, non-string specs, and prototype keys without TypeError', () => {
   const base = { channels: {}, routes: {} };
-  for (const bad of [null, undefined, 'opts', 1, []]) {
+  for (const bad of [null, 'opts', 1, []]) {
     assertDescriptive(() => imTables(base, bad), /IM options must be a plain object/);
   }
+  assert.deepEqual(imTables(base), base);
+  assert.deepEqual(imTables(base, undefined), base);
   for (const bad of [null, 'ops=webhook:OPS_URL', [1], ['ops=webhook:OPS_URL', null]]) {
     assertDescriptive(() => imTables(base, { channels: bad }), /IM channel specs must be an array of strings/);
     assertDescriptive(() => imTables(base, { routes: bad }), /IM route specs must be an array of strings/);
@@ -409,5 +411,308 @@ test('checkConfigFiles defaults options, rejects bad paths, and formats non-Erro
     if (typeof value === 'string') assert.equal(e2e.message, 'broken runtime/e2e.config.json');
     else assert.doesNotThrow(() => e2e.message.replaceAll('x', 'y'));
   }
+});
+
+const assertNotTypeError = (fn, pattern) => {
+  assert.throws(fn, (err) => {
+    assert.equal(err instanceof Error, true);
+    assert.equal(err instanceof TypeError, false, `expected descriptive Error, got TypeError: ${err && err.message}`);
+    if (pattern) assert.match(err.message, pattern);
+    return true;
+  });
+};
+
+const throwingGetter = (key, thrown) => {
+  const obj = {};
+  Object.defineProperty(obj, key, {
+    enumerable: true,
+    get() {
+      throw thrown;
+    },
+  });
+  return obj;
+};
+
+const withPrototype = (key, value, fn) => {
+  Object.defineProperty(Object.prototype, key, { configurable: true, enumerable: true, value });
+  try {
+    return fn();
+  } finally {
+    delete Object.prototype[key];
+  }
+};
+
+test('readJson and writeJson guard Symbol, Object.create(null), throwing code getters, and non-Error throws', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-init-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = join(dir, 'cfg.json');
+
+  for (const bad of [Symbol('file'), Object.create(null), 1n]) {
+    await assert.rejects(() => readJson(bad, {}), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, /file must be a non-empty string without NUL/);
+      return true;
+    });
+    await assert.rejects(() => writeJson(bad, { ok: true }), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, /file must be a non-empty string without NUL/);
+      return true;
+    });
+  }
+
+  const syntax = new SyntaxError('bad json');
+  Object.defineProperty(syntax, 'message', {
+    get() {
+      throw Symbol('syntax');
+    },
+  });
+  await assert.rejects(() => readJson('virtual.json', { ok: 1 }, async () => { throw syntax; }), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /not valid JSON/);
+    assert.doesNotMatch(err.message, /Symbol/);
+    return true;
+  });
+  await assert.rejects(() => readJson('virtual.json', undefined, async () => Symbol('text')), /not valid JSON/);
+  await assert.rejects(() => readJson('virtual.json', undefined, async () => Object.create(null)), /not valid JSON/);
+
+  const throwingCode = new Error('disk');
+  Object.defineProperty(throwingCode, 'code', {
+    get() {
+      throw new TypeError('code');
+    },
+  });
+  await assert.rejects(() => readJson('virtual.json', { ok: 1 }, async () => { throw throwingCode; }), (err) => err === throwingCode);
+  const symbolCode = {};
+  Object.defineProperty(symbolCode, 'code', {
+    get() {
+      throw Symbol('code');
+    },
+  });
+  await assert.rejects(() => readJson('virtual.json', { ok: 1 }, async () => { throw symbolCode; }), (err) => err === symbolCode);
+  const nullProtoThrow = Object.create(null);
+  await assert.rejects(() => readJson('virtual.json', { ok: 1 }, async () => { throw nullProtoThrow; }), (err) => err === nullProtoThrow);
+
+  const toJson = { toJSON() { throw Object.create(null); } };
+  await assert.rejects(() => writeJson(target, toJson), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /non-JSON-serializable/);
+    return true;
+  });
+  assert.equal(await writeJson(target, Object.create(null)), 'written');
+  assert.equal(readFileSync(target, 'utf8'), '{}\n');
+});
+
+test('harnessTable guards throwing getters, sparse specs, Symbol, Object.create(null), and inherited families', () => {
+  for (const thrown of [new TypeError('roles'), Symbol('roles'), Object.create(null)]) {
+    assertNotTypeError(() => harnessTable(throwingGetter('roles', thrown), []), /harness roles must be a plain object/);
+    assertNotTypeError(() => harnessTable(throwingGetter('families', thrown), []), /harness families must be a plain object/);
+  }
+  const sparse = [];
+  sparse[2] = 'developer=native';
+  const huge = [];
+  huge[1_000_000_000] = 'developer=native';
+  for (const bad of [sparse, huge, [Symbol('developer=native')], [Object.create(null)], ['developer=native', undefined]]) {
+    assertNotTypeError(() => harnessTable(shipped, bad), /harness specs must be an array of strings/);
+  }
+  const element = ['developer=native'];
+  Object.defineProperty(element, '0', { enumerable: true, get() { throw Symbol('spec'); } });
+  assertNotTypeError(() => harnessTable(shipped, element), /harness specs must be an array of strings/);
+
+  const inheritedFamily = {};
+  Object.defineProperty(Object.prototype, 'family', { configurable: true, enumerable: true, value: 'design' });
+  try {
+    assertNotTypeError(() => harnessTable({ ...shipped, families: { developer: inheritedFamily } }, ['developer=dispatch:pi:m']), /family/);
+  } finally {
+    delete Object.prototype.family;
+  }
+  assert.equal(({}).developer, undefined);
+  assert.equal(({}).family, undefined);
+});
+
+test('validateIntake and intakeTable guard throwing getters, sparse arrays, inherited fields, Symbol, and Object.create(null)', () => {
+  for (const thrown of [new TypeError('sources'), Symbol('sources'), Object.create(null)]) {
+    assertNotTypeError(() => validateIntake(throwingGetter('sources', thrown)), /sources must be an array/);
+    assertNotTypeError(() => intakeTable(throwingGetter('sources', thrown), []), /sources must be an array/);
+  }
+  const sparse = [];
+  sparse[2] = { name: 'gh', module: './gh.mjs' };
+  assertNotTypeError(() => validateIntake({ sources: sparse }), /sources must be an array/);
+  const badElement = [{}];
+  Object.defineProperty(badElement, '0', { enumerable: true, get() { throw Symbol('source'); } });
+  assertNotTypeError(() => validateIntake({ sources: badElement }), /sources must be an array/);
+
+  withPrototype('name', 'gh', () => {
+    withPrototype('module', './gh.mjs', () => {
+      assertNotTypeError(() => validateIntake({ sources: [{}] }), /each intake source needs a name and a module/);
+      assertNotTypeError(() => intakeTable({ sources: [{}] }, []), /each intake source needs a name and a module/);
+    });
+  });
+  const symbolSource = { name: Symbol('gh'), module: './gh.mjs' };
+  const nullName = { name: Object.create(null), module: './gh.mjs' };
+  assertNotTypeError(() => validateIntake({ sources: [symbolSource] }), /each intake source needs a name and a module/);
+  assertNotTypeError(() => validateIntake({ sources: [nullName] }), /each intake source needs a name and a module/);
+  const nullSource = Object.create(null);
+  nullSource.name = 'gh';
+  nullSource.module = './gh.mjs';
+  const accepted = validateIntake({ sources: [nullSource] }).sources[0];
+  assert.equal(accepted.name, 'gh');
+  assert.equal(accepted.module, './gh.mjs');
+
+  const sparseSpecs = [];
+  sparseSpecs[1] = 'gh=./gh.mjs';
+  for (const bad of [sparseSpecs, [Symbol('gh=./gh.mjs')], [Object.create(null)]]) {
+    assertNotTypeError(() => intakeTable({ sources: [] }, bad), /intake specs must be an array of strings/);
+  }
+  const throwingName = {};
+  Object.defineProperty(throwingName, 'name', { enumerable: true, get() { throw Symbol('name'); } });
+  Object.defineProperty(throwingName, 'module', { enumerable: true, value: './gh.mjs' });
+  assertNotTypeError(() => intakeTable({ sources: [throwingName] }, []), /each intake source needs a name and a module/);
+});
+
+test('validateIm and imTables guard throwing getters, sparse specs, inherited fields, Symbol, and Object.create(null)', () => {
+  const base = { channels: {}, routes: {} };
+  for (const thrown of [new TypeError('channels'), Symbol('channels'), Object.create(null)]) {
+    assertNotTypeError(() => validateIm(throwingGetter('channels', thrown)), /IM channels must be a plain object/);
+    assertNotTypeError(() => validateIm(throwingGetter('routes', thrown)), /IM routes must be a plain object/);
+    assertNotTypeError(() => imTables(throwingGetter('channels', thrown), {}), /IM channels must be a plain object/);
+  }
+  const throwingType = {};
+  Object.defineProperty(throwingType, 'type', { enumerable: true, get() { throw Symbol('type'); } });
+  Object.defineProperty(throwingType, 'urlEnv', { enumerable: true, value: 'OPS_URL' });
+  assertNotTypeError(() => validateIm({ channels: { ops: throwingType }, routes: {} }), /unknown type/);
+  const throwingEnv = { type: 'webhook' };
+  Object.defineProperty(throwingEnv, 'urlEnv', { enumerable: true, get() { throw Object.create(null); } });
+  assertNotTypeError(() => validateIm({ channels: { ops: throwingEnv }, routes: {} }), /urlEnv/);
+
+  withPrototype('type', 'webhook', () => {
+    withPrototype('urlEnv', 'OPS_URL', () => {
+      assertNotTypeError(() => validateIm({ channels: { ops: {} }, routes: {} }), /unknown type/);
+    });
+  });
+
+  const sparseNames = [];
+  sparseNames[2] = 'ops';
+  assertNotTypeError(() => validateIm({ channels: {}, routes: { digest: sparseNames } }), /must be an array of channel names/);
+  const throwingName = ['ops'];
+  Object.defineProperty(throwingName, '0', { enumerable: true, get() { throw Symbol('name'); } });
+  assertNotTypeError(() => validateIm({ channels: {}, routes: { digest: throwingName } }), /must be an array of channel names/);
+
+  const nullOpts = Object.create(null);
+  assert.deepEqual(imTables(base, nullOpts), base);
+  const sparseSpecs = [];
+  sparseSpecs[1] = 'ops=webhook:OPS_URL';
+  for (const bad of [sparseSpecs, [Symbol('ops=webhook:OPS_URL')], [Object.create(null)]]) {
+    assertNotTypeError(() => imTables(base, { channels: bad }), /IM channel specs must be an array of strings/);
+    assertNotTypeError(() => imTables(base, { routes: bad }), /IM route specs must be an array of strings/);
+  }
+  assertNotTypeError(() => imTables(base, throwingGetter('channels', Symbol('specs'))), /IM channel specs must be an array of strings/);
+  assertNotTypeError(() => imTables(base, throwingGetter('routes', new TypeError('specs'))), /IM route specs must be an array of strings/);
+  const nullChannel = Object.create(null);
+  nullChannel.type = 'webhook';
+  nullChannel.urlEnv = 'OPS_URL';
+  const nullChannels = Object.create(null);
+  nullChannels.ops = nullChannel;
+  assert.doesNotThrow(() => validateIm({ channels: nullChannels, routes: {} }));
+});
+
+test('validateE2e and e2eTable guard throwing getters, inherited command/timeoutMs, Symbol, and Object.create(null)', () => {
+  for (const thrown of [new TypeError('e2e'), Symbol('e2e'), Object.create(null)]) {
+    assertNotTypeError(() => validateE2e(throwingGetter('e2e', thrown)), /e2e must be a plain object/);
+    assertNotTypeError(() => e2eTable(throwingGetter('e2e', thrown), {}), /e2e must be a plain object/);
+  }
+  const throwingCommand = { timeoutMs: 1000 };
+  Object.defineProperty(throwingCommand, 'command', { enumerable: true, get() { throw Symbol('command'); } });
+  assertNotTypeError(() => validateE2e({ e2e: throwingCommand }), /e2e\.command/);
+  const throwingTimeout = { command: null };
+  Object.defineProperty(throwingTimeout, 'timeoutMs', { enumerable: true, get() { throw Object.create(null); } });
+  assertNotTypeError(() => validateE2e({ e2e: throwingTimeout }), /safe integer/);
+  assertNotTypeError(() => validateE2e({ e2e: { command: null, timeoutMs: Symbol('ms') } }), /safe integer/);
+  assertNotTypeError(() => validateE2e({ e2e: { command: null, timeoutMs: Object.create(null) } }), /safe integer/);
+
+  withPrototype('command', 'npm test', () => {
+    withPrototype('timeoutMs', 1000, () => {
+      assertNotTypeError(() => validateE2e({ e2e: {} }), /e2e\.command/);
+    });
+  });
+  const opts = {};
+  Object.defineProperty(opts, 'command', { enumerable: true, get() { throw new TypeError('command'); } });
+  assertNotTypeError(() => e2eTable({ e2e: { command: null, timeoutMs: 1000 } }, opts), /e2e\.command/);
+
+  const e2e = Object.create(null);
+  e2e.command = null;
+  e2e.timeoutMs = 1000;
+  const config = Object.create(null);
+  config.e2e = e2e;
+  assert.equal(validateE2e(config).e2e.timeoutMs, 1000);
+  assert.equal(e2eTable({ e2e: { command: 'npm test', timeoutMs: 1000 } }, Object.create(null)).e2e.command, 'npm test');
+});
+
+test('tightenAutonomy guards throwing getters, sparse specs, inherited keys, Symbol, and Object.create(null)', () => {
+  for (const thrown of [new TypeError('defaults'), Symbol('host'), Object.create(null)]) {
+    assertNotTypeError(() => tightenAutonomy(throwingGetter('kinds', thrown), {}, []), /plain object/);
+  }
+  const host = {};
+  Object.defineProperty(host, 'extra', { enumerable: true, get() { throw Symbol('extra'); } });
+  assertNotTypeError(() => tightenAutonomy(defaults, host, []), /autonomy host must be a plain object/);
+  const sparse = [];
+  sparse[2] = 'notifyTtlDays=1';
+  const huge = [];
+  huge[1_000_000_000] = 'notifyTtlDays=1';
+  for (const bad of [sparse, huge, [Symbol('notifyTtlDays=1')], [Object.create(null)]]) {
+    assertNotTypeError(() => tightenAutonomy(defaults, {}, bad), /autonomy specs must be an array of strings/);
+  }
+  withPrototype('extraAutonomy', 'inherited', () => {
+    assertNotTypeError(() => tightenAutonomy(defaults, {}, ['extraAutonomy=1']), /unknown autonomy key/);
+  });
+  const throwingDefault = { ...defaults };
+  Object.defineProperty(throwingDefault, 'notifyTtlDays', { enumerable: true, get() { throw Symbol('ttl'); } });
+  assertNotTypeError(() => tightenAutonomy(throwingDefault, {}, ['notifyTtlDays=1']), /plain object/);
+  const nullDefaults = Object.create(null);
+  Object.assign(nullDefaults, defaults);
+  const nullHost = Object.create(null);
+  const tightened = tightenAutonomy(nullDefaults, nullHost, ['notifyTtlDays=1']);
+  assert.equal(tightened.host.notifyTtlDays, 1);
+  assert.equal(Object.getPrototypeOf(tightened.host), Object.prototype);
+});
+
+test('checkConfigFiles guards throwing getters, Symbol, Object.create(null), and throwing message catches without leaking paths', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'rtw-init-check-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.ok((await checkConfigFiles(undefined)).every((file) => file.ok));
+  assert.ok((await checkConfigFiles(Object.create(null))).every((file) => file.ok));
+
+  for (const [key, thrown] of [['workspace', Symbol('ws')], ['runtimeDir', Object.create(null)], ['autonomyHost', new TypeError('host')]]) {
+    await assert.rejects(() => checkConfigFiles(throwingGetter(key, thrown)), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, new RegExp(`${key} must be a non-empty string without NUL`));
+      return true;
+    });
+    await assert.rejects(() => checkConfigFiles({ [key]: Symbol('path') }), (err) => {
+      assert.equal(err instanceof TypeError, false);
+      assert.match(err.message, new RegExp(`${key} must be a non-empty string without NUL`));
+      assert.doesNotMatch(err.message, /Symbol/);
+      return true;
+    });
+  }
+
+  const e2ePath = join(RUNTIME_DIR, 'e2e.config.json');
+  const throwingMessage = new Error('placeholder');
+  Object.defineProperty(throwingMessage, 'message', {
+    get() {
+      throw Symbol(e2ePath);
+    },
+  });
+  const results = await checkConfigFiles({}, async () => { throw throwingMessage; });
+  const e2e = results.find((file) => file.file === 'runtime/e2e.config.json');
+  assert.equal(e2e.ok, false);
+  assert.equal(typeof e2e.message, 'string');
+  assert.equal(e2e.message.includes(e2ePath), false);
+
+  const host = join(dir, 'autonomy.json');
+  writeFileSync(host, '{');
+  const [hostResult] = (await checkConfigFiles({ autonomyHost: host })).filter((file) => file.file === 'autonomy host override');
+  assert.equal(hostResult.ok, false);
+  assert.equal(hostResult.message.includes(dir), false);
+  assert.match(hostResult.message, /not valid JSON/);
 });
 
