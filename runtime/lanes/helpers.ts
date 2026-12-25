@@ -162,10 +162,12 @@ function isContainedError(err: unknown): boolean {
   return true;
 }
 
-function tokenRecord(value: unknown, step = ''): TokenUse {
+function tokenRecord(value: unknown, step: unknown): TokenUse {
   const rec = isRecord(value) ? value : {};
   return {
-    step,
+    // Lane stage is authoritative. Harness TokenUse has no step; defaulting
+    // this to "" made remember() store a blank step instead of implement/fix/review.
+    step: cleanString(step),
     input: finiteNumber(rec.input),
     output: finiteNumber(rec.output),
     thinking: finiteNumber(rec.thinking),
@@ -174,7 +176,7 @@ function tokenRecord(value: unknown, step = ''): TokenUse {
   };
 }
 
-function normalizeOutcome(outcome: unknown): HarnessOutcome | null {
+function normalizeOutcome(outcome: unknown, step: unknown): HarnessOutcome | null {
   if (!isRecord(outcome) || !isRecord(outcome.result)) return null;
   const result = outcome.result;
   const status = result.status === 'ok' || result.status === 'timeout' || result.status === 'error' || result.status === 'budget'
@@ -195,7 +197,7 @@ function normalizeOutcome(outcome: unknown): HarnessOutcome | null {
     retryable: outcome.retryable === true,
     // Missing or non-object tokens mean "no usage", not a measured zero.
     // Callers such as stage receipts distinguish null from a zeroed TokenUse.
-    tokens: (isRecord(outcome.tokens) ? tokenRecord(outcome.tokens) : null) as HarnessOutcome['tokens'],
+    tokens: (isRecord(outcome.tokens) ? tokenRecord(outcome.tokens, step) : null) as HarnessOutcome['tokens'],
     ...(typeof outcome.effectiveHarness === 'string' && !outcome.effectiveHarness.includes('\0')
       ? { effectiveHarness: outcome.effectiveHarness }
       : {}),
@@ -607,7 +609,7 @@ export async function runLaneHarness(
     if (isBudgetError(err) || !isContainedError(err)) throw err;
     return failedHarness(errorText(err));
   }
-  const normalized = normalizeOutcome(outcome);
+  const normalized = normalizeOutcome(outcome, stage);
   if (!normalized) return failedHarness('malformed harness outcome');
   try {
     recordDailyBudgetUsage(rt.state, isRecord(outcome) ? outcome.tokens as TokenUse : normalized.tokens, readTimestamp(rt.nowMs));
@@ -625,7 +627,8 @@ export async function remember(lane: LaneState, stage: string, outcome: HarnessO
   const tokens = outcomeRec && isRecord(outcomeRec.tokens) ? outcomeRec.tokens : null;
   if (Array.isArray(lane.tokens) && tokens) {
     try {
-      lane.tokens.push({ step, ...tokens } as TokenUse);
+      // Stage wins over a blank or stale tokens.step from normalizeOutcome.
+      lane.tokens.push({ ...tokens, step } as TokenUse);
     } catch {
       // Mutation failures must not surface as TypeError.
     }

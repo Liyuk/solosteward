@@ -486,6 +486,7 @@ test('forge, git, fallback, and harness helpers guard malformed payloads and thr
   assert.equal(happy.outcome.result.status, 'ok');
   assert.equal(happy.model, 'impl-model');
   assert.equal(happy.outcome.result.runId, 'run-1');
+  assert.equal(happy.outcome.tokens.step, 'implement');
   assert.equal(rt.state.dailyBudget.invocations, 1);
 
   const tripped = makeLane({ tokens: Array.from({ length: 12 }, () => ({ step: 'x', input: 1, output: 1, thinking: 0, cacheRead: 0, total: 2 })) });
@@ -545,7 +546,7 @@ test('forge, git, fallback, and harness helpers guard malformed payloads and thr
   }), makeLane(), 'implement', 'implementer', {
     role: 'implementer', prompt: 'p', worktree: '/tmp/wt', write: true, model: 'm', timeoutSec: 1,
   });
-  assert.deepEqual(finiteTokens.outcome.tokens, { step: '', input: 0, output: 0, thinking: 0, cacheRead: -1, total: 4 });
+  assert.deepEqual(finiteTokens.outcome.tokens, { step: 'implement', input: 0, output: 0, thinking: 0, cacheRead: -1, total: 4 });
 
   for (const worktree of ['/tmp/wt\0', '', '   ', '\t', sym, nil, 12, null, undefined]) {
     let harnessCalls = 0;
@@ -583,6 +584,103 @@ test('forge, git, fallback, and harness helpers guard malformed payloads and thr
     effectiveModel() { throw nil; },
     harnessFor() { throw nil; },
   }), makeLane(), 'implement', sym, sym));
+});
+
+test('remember applies runLaneHarness stage step instead of a blank token step', async () => {
+  const stages = [
+    ['implement', 'implementer'],
+    ['fix', 'fixer'],
+    ['review', 'reviewer'],
+  ];
+  for (const [stage, role] of stages) {
+    const lane = makeLane({ tokens: [], writerRunId: null, reviewRunId: null });
+    const ran = await runLaneHarness(harnessRuntime({
+      harnessFor() {
+        return {
+          name: 'stage-step',
+          supportsJsonSchema: false,
+          async run() {
+            const tokens = Object.create(null);
+            tokens.step = '';
+            tokens.input = 7;
+            tokens.output = 8;
+            tokens.thinking = Number.NaN;
+            tokens.cacheRead = 0;
+            tokens.total = 15;
+            return {
+              result: {
+                runId: `run-${stage}`,
+                status: 'ok',
+                verdict: stage === 'review' ? 'pass' : null,
+                head: 'abc',
+                artifacts: [],
+                evidence: ['kept'],
+                usage: null,
+              },
+              tokens,
+            };
+          },
+        };
+      },
+    }), lane, stage, role, {
+      role,
+      prompt: 'p',
+      worktree: '/tmp/wt',
+      write: stage !== 'review',
+      model: 'm',
+      timeoutSec: 1,
+    });
+    assert.equal(ran.outcome.tokens.step, stage);
+    assert.equal(ran.outcome.tokens.input, 7);
+    assert.equal(ran.outcome.tokens.thinking, 0);
+    await remember(lane, stage, ran.outcome);
+    assert.equal(lane.tokens.length, 1);
+    assert.equal(lane.tokens[0].step, stage);
+    assert.equal(lane.tokens[0].input, 7);
+    assert.equal(lane.tokens[0].output, 8);
+    assert.equal(JSON.stringify(lane.tokens).includes('NaN'), false);
+    if (stage === 'review') assert.equal(lane.reviewRunId, `run-${stage}`);
+    else assert.equal(lane.writerRunId, `run-${stage}`);
+  }
+
+  const blankLane = makeLane({ tokens: [] });
+  const blank = await runLaneHarness(harnessRuntime({
+    harnessFor() {
+      return {
+        name: 'blank-stage',
+        supportsJsonSchema: false,
+        async run() {
+          return {
+            result: { runId: 'run-blank', status: 'ok', evidence: [] },
+            tokens: { step: 'implement', input: 1, output: 1, thinking: 0, cacheRead: 0, total: 2 },
+          };
+        },
+      };
+    },
+  }), blankLane, 'fix\0', 'fixer', {
+    role: 'fixer', prompt: 'p', worktree: '/tmp/wt', write: true, model: 'm', timeoutSec: 1,
+  });
+  assert.equal(blank.outcome.tokens.step, '');
+  await remember(blankLane, 'fix\0', blank.outcome);
+  assert.equal(blankLane.tokens[0].step, '');
+  assert.equal(JSON.stringify(blankLane.tokens).includes('\0'), false);
+
+  const symLane = makeLane({ tokens: [] });
+  const symStage = await runLaneHarness(harnessRuntime(), symLane, sym, 'implementer', {
+    role: 'implementer', prompt: 'p', worktree: '/tmp/wt', write: true, model: 'm', timeoutSec: 1,
+  });
+  assert.equal(symStage.outcome.tokens.step, '');
+  await assert.doesNotReject(() => remember(symLane, sym, symStage.outcome));
+  assert.equal(symLane.tokens[0].step, '');
+
+  for (const stage of ['implement', 'fix', 'review']) {
+    const clobber = makeLane({ tokens: [] });
+    await remember(clobber, stage, {
+      result: { runId: `run-${stage}`, status: 'ok', evidence: [] },
+      tokens: { step: '', input: 1, output: 2, thinking: 0, cacheRead: 0, total: 3 },
+    });
+    assert.equal(clobber.tokens[0].step, stage);
+  }
 });
 
 test('remember and failureCause guard malformed outcomes and non-finite timeouts', async () => {
