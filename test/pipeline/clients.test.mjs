@@ -1361,3 +1361,282 @@ process.exit(1);
   assert.equal(cards[0].title, 'kept');
 });
 
+function assertNoCoercion(err) {
+  assert.equal(/Cannot convert/.test(String(err && err.message)), false);
+  return true;
+}
+
+const BAD_IDS = [undefined, null, 0, -1, 1.5, Number.NaN, Infinity, -Infinity, Symbol('id'), Object.create(null), '1', true, 1n];
+const BAD_STRINGS = [undefined, null, '', '   ', '\0', 'bad\0', '-flag', '--help', Symbol('s'), Object.create(null), 1, true, 1n];
+
+test('createForgeClient rejects malformed opts, workspace, gh, and env', async () => {
+  for (const opts of [undefined, null, 'workspace', 1, true, Symbol('opts'), [], new Date(), 1n]) {
+    await assert.rejects(() => createForgeClient(opts), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /opts must be a plain object/);
+      return assertNoCoercion(err);
+    });
+  }
+  const nullProto = Object.create(null);
+  nullProto.workspace = '   ';
+  await assert.rejects(() => createForgeClient(nullProto), /workspace must be a non-blank string/);
+  for (const workspace of ['', '   ', '\t\n', '\0', 'bad\0ws', Symbol('ws'), 1, null, Object.create(null)]) {
+    await assert.rejects(
+      () => createForgeClient({ workspace, gh: 'gh' }),
+      /workspace must be a non-blank string without NUL/,
+    );
+  }
+  for (const gh of ['', '   ', '\0', 'gh\0', Symbol('gh'), 1, null, Object.create(null)]) {
+    await assert.rejects(
+      () => createForgeClient({ workspace: '/tmp/ws', gh }),
+      /gh must be a non-blank string without NUL/,
+    );
+  }
+  for (const env of [null, 'PATH=/bin', 1, Symbol('env'), [], ['PATH'], new Map(), new Date()]) {
+    await assert.rejects(
+      () => createForgeClient({ workspace: '/tmp/ws', env }),
+      /env must be a plain object/,
+    );
+  }
+  await assert.rejects(
+    () => createForgeClient({ workspace: '/tmp/ws', env: { ...process.env, BAD: Symbol('bad') } }),
+    /env\.BAD must be a string/,
+  );
+  await assert.rejects(
+    () => createForgeClient({ workspace: '/tmp/ws', env: { ...process.env, BAD: 'a\0b' } }),
+    /NUL/,
+  );
+  const throwingEnv = { ...process.env };
+  Object.defineProperty(throwingEnv, 'EVIL', {
+    enumerable: true,
+    get() { throw new TypeError('env getter'); },
+  });
+  await assert.rejects(() => createForgeClient({ workspace: '/tmp/ws', env: throwingEnv }), /env is malformed/);
+  const throwingOpts = {};
+  Object.defineProperty(throwingOpts, 'workspace', {
+    enumerable: true,
+    get() { throw new TypeError('workspace getter'); },
+  });
+  await assert.rejects(() => createForgeClient(throwingOpts), /opts\.workspace is malformed/);
+  await createForgeClient({ workspace: '/tmp/ws', env: process.env });
+});
+
+test('createForgeClient accepts null-prototype opts and env', async (t) => {
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t);
+  const opts = Object.create(null);
+  opts.workspace = workspace;
+  opts.gh = ghPath;
+  opts.env = Object.assign(Object.create(null), parentEnv);
+  const forge = await createForgeClient(opts);
+  assert.equal(typeof forge.getIssue, 'function');
+  assert.equal(typeof forge.listCheckRuns, 'function');
+});
+
+test('forge methods reject unsafe ids, strings, labels, and run ids before invoking gh', async (t) => {
+  const { workspace, ghLog, parentEnv, ghPath } = await workspaceWithBareRemote(t);
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  const idCalls = [
+    (id) => forge.getIssue(id),
+    (id) => forge.addComment(id, 'body'),
+    (id) => forge.updateIssueBody(id, 'body'),
+    (id) => forge.getPullRequest(id),
+    (id) => forge.getPullRequestDiff(id),
+    (id) => forge.listPullRequestFiles(id),
+    (id) => forge.isPullRequestMerged(id),
+    (id) => forge.squashMerge(id, 'abc12345'),
+    (id) => forge.getSquashCommitSha(id, 'abc12345'),
+    (id) => forge.listChildIssues(id),
+    (id) => forge.closeIssue(id),
+    (id) => forge.addLabels(id, ['bug']),
+    (id) => forge.removeLabels(id, ['bug']),
+    (id) => forge.listComments(id),
+    (id) => forge.squashMergeEmpty(id),
+  ];
+  for (const id of BAD_IDS) {
+    for (const call of idCalls) {
+      await assert.rejects(() => call(id), (err) => {
+        assert.equal(err instanceof TypeError, true);
+        assert.match(err.message, /positive safe integer/);
+        return assertNoCoercion(err);
+      });
+    }
+  }
+  for (const body of BAD_STRINGS) {
+    await assert.rejects(() => forge.addComment(1, body), /body/);
+    await assert.rejects(() => forge.updateIssueBody(1, body), /body/);
+  }
+  for (const value of BAD_STRINGS) {
+    await assert.rejects(() => forge.createPullRequest({ branch: value, title: 't', body: 'b' }), /branch/);
+    await assert.rejects(() => forge.createPullRequest({ branch: 'rt/1', title: value, body: 'b' }), /title/);
+    await assert.rejects(() => forge.createPullRequest({ branch: 'rt/1', title: 't', body: value }), /body/);
+    await assert.rejects(() => forge.listCheckRuns(value), /headSha/);
+    await assert.rejects(() => forge.squashMerge(1, value), /expectedHead/);
+    await assert.rejects(() => forge.createIssue({ title: value, body: 'b', labels: [] }), /title/);
+    await assert.rejects(() => forge.createIssue({ title: 't', body: value, labels: [] }), /body/);
+  }
+  for (const branch of ['rt/1 extra', 'rt/1\n', 'rt/1\t']) {
+    await assert.rejects(() => forge.createPullRequest({ branch, title: 't', body: 'b' }), /whitespace/);
+  }
+  for (const labels of [undefined, null, 'bug', Symbol('labels'), Object.create(null), { length: 1 }, new Set(['bug'])]) {
+    await assert.rejects(() => forge.addLabels(1, labels), /labels must be an array/);
+    await assert.rejects(() => forge.removeLabels(1, labels), /labels must be an array/);
+    await assert.rejects(() => forge.createIssue({ title: 't', body: 'b', labels }), /labels must be an array/);
+  }
+  for (const label of ['', '   ', '\0', 'bad\0', '-bug', Symbol('bug'), 1, Object.create(null)]) {
+    await assert.rejects(() => forge.addLabels(1, [label]), /labels\[0\]/);
+    await assert.rejects(() => forge.removeLabels(1, ['ok', label]), /labels\[1\]/);
+  }
+  for (const runId of ['', '  ', 'abc', '-1', '1.5', '1\0', Symbol('9'), Object.create(null), 99, null]) {
+    await assert.rejects(() => forge.rerunWorkflowRun(runId), /runId must be a numeric string/);
+    await assert.rejects(() => forge.getFailedCheckLog(runId), /runId must be a numeric string/);
+  }
+  for (const path of [Symbol('p'), 1, Object.create(null), null, 'bad\0', '-secret', '--force']) {
+    await assert.rejects(() => forge.fileExistsOnDefaultBranch(path), /path/);
+  }
+  for (const input of [null, undefined, 'pr', Symbol('in'), [], new Date()]) {
+    await assert.rejects(() => forge.createPullRequest(input), /plain object/);
+    await assert.rejects(() => forge.createIssue(input), /plain object/);
+  }
+  await assert.rejects(() => forge.createPullRequest(Object.create(null)), /branch must be a string/);
+  await assert.rejects(() => forge.createIssue(Object.create(null)), /title must be a string/);
+  for (const sha of [Symbol('sha'), Object.create(null), 1, null]) {
+    await assert.rejects(() => forge.prepareRevertBranch(sha), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /40-hex/);
+      return assertNoCoercion(err);
+    });
+  }
+  assert.equal(await forge.findPullRequestForBranch('-evil'), null);
+  assert.equal(await forge.findPullRequestForBranch('bad\0'), null);
+  assert.equal(await forge.fileExistsOnDefaultBranch(''), false);
+  assert.equal(await forge.fileExistsOnDefaultBranch('///'), false);
+  assert.equal(existsSync(ghLog), false);
+});
+
+test('forge normalizes malformed issue, pull request, comment, and check payloads', async (t) => {
+  const ghBody = `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const log = process.env.FAKE_GH_LOG;
+const args = process.argv.slice(2);
+appendFileSync(log, JSON.stringify(args) + '\\n');
+if (args[0] === 'repo' && args[1] === 'view') {
+  writeFileSync(1, JSON.stringify({ nameWithOwner: 'o/r', defaultBranchRef: { name: 'main' } }));
+  process.exit(0);
+}
+if (args[0] === 'issue' && args[1] === 'view' && !args.includes('--json') === false) {
+  const number = args[2];
+  if (number === '1') { writeFileSync(1, 'null'); process.exit(0); }
+  if (number === '2') { writeFileSync(1, JSON.stringify('nope')); process.exit(0); }
+  if (number === '3') { writeFileSync(1, JSON.stringify({ number: 3, body: 12, labels: 'bug' })); process.exit(0); }
+  if (number === '4') { writeFileSync(1, JSON.stringify({ number: '4', body: 'x' })); process.exit(0); }
+  if (args.includes('comments')) {
+    writeFileSync(1, JSON.stringify({ comments: [null, 1, { body: 2, createdAt: false }, { body: 'hi', createdAt: 't' }] }));
+    process.exit(0);
+  }
+}
+if (args[0] === 'issue' && args[1] === 'list') {
+  writeFileSync(1, JSON.stringify([
+    { number: 8, title: 2, body: null, labels: null, createdAt: false, state: 1 },
+    { number: 9, title: 'Closed', body: 'b', labels: [], createdAt: '2026-01-01T00:00:00Z', state: 'CLOSED' },
+  ]));
+  process.exit(0);
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  const number = args[2];
+  if (number === '1') { writeFileSync(1, 'null'); process.exit(0); }
+  if (number === '2') { writeFileSync(1, JSON.stringify([])); process.exit(0); }
+  if (number === '3') { writeFileSync(1, JSON.stringify({ number: 3, body: 1, headRefName: 2, headRefOid: null, isDraft: 1, mergedAt: null })); process.exit(0); }
+}
+if (args[0] === 'api' && String(args[1]).includes('check-runs/9') && !String(args[1]).includes('annotations')) {
+  writeFileSync(1, JSON.stringify({
+    details_url: { job: 1 },
+    html_url: 4,
+    output: { title: 1, summary: null, text: { nope: true } },
+  }));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1]).includes('actions/jobs/9')) {
+  writeFileSync(1, 'null');
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1]).includes('/check-runs') && !String(args[1]).includes('annotations')) {
+  writeFileSync(1, JSON.stringify({
+    check_runs: [
+      null,
+      'ci',
+      { name: 1, id: 1, status: 'completed', conclusion: 'success' },
+      { name: '', id: 2, status: 'completed', conclusion: 'success' },
+      {
+        name: 'lint',
+        id: 4,
+        status: 'completed',
+        conclusion: 'failure',
+        started_at: 1,
+        details_url: 5,
+        html_url: { url: 'nope' },
+        steps_count: null,
+        steps: [1, 2],
+        runner_name: 9,
+      },
+      {
+        name: 'ci',
+        id: 9,
+        status: 'completed',
+        conclusion: 'cancelled',
+        started_at: 'not-a-date',
+        details_url: 'https://github.com/o/r/actions/runs/3/job/9',
+      },
+    ],
+  }).replace('"steps_count":null', '"steps_count":1e309'));
+  process.exit(0);
+}
+if (args[0] === 'api' && String(args[1]).includes('annotations')) {
+  writeFileSync(1, JSON.stringify({ notes: [{ message: 'nope' }] }));
+  process.exit(0);
+}
+process.stderr.write('unhandled ' + args.join(' ') + '\\n');
+process.exit(1);
+`;
+  const { workspace, parentEnv, ghPath } = await workspaceWithBareRemote(t, { ghBody });
+  const forge = await createForgeClient({ workspace, gh: ghPath, env: parentEnv });
+  assert.equal(await forge.getIssue(1), null);
+  assert.equal(await forge.getIssue(2), null);
+  assert.deepEqual(await forge.getIssue(3), { number: 3, body: '', labels: [] });
+  assert.equal(await forge.getIssue(4), null);
+  assert.equal(await forge.getPullRequest(1), null);
+  assert.equal(await forge.getPullRequest(2), null);
+  assert.deepEqual(await forge.getPullRequest(3), {
+    number: 3,
+    headSha: '',
+    headRef: '',
+    draft: false,
+    merged: false,
+    body: '',
+  });
+  const cards = await forge.listIssueCards();
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].title, '');
+  assert.equal(cards[0].body, '');
+  assert.equal(cards[0].createdAt, '');
+  assert.equal(cards[0].state, 'open');
+  assert.equal(cards[1].state, 'closed');
+  assert.deepEqual(await forge.listComments(5), [
+    { body: '', createdAt: '' },
+    { body: '', createdAt: '' },
+    { body: '', createdAt: '' },
+    { body: 'hi', createdAt: 't' },
+  ]);
+  const checks = await forge.listCheckRuns('headsha');
+  assert.deepEqual(checks.map((check) => check.name).sort(), ['ci', 'lint']);
+  const lint = checks.find((check) => check.name === 'lint');
+  assert.equal(lint.runId, '4');
+  assert.equal(lint.jobId, '4');
+  assert.equal(lint.stepsCount, 2);
+  assert.equal(lint.runnerName, undefined);
+  const ci = checks.find((check) => check.name === 'ci');
+  assert.equal(ci.runId, '9');
+  assert.equal(ci.jobId, '9');
+  assert.equal(ci.stepsCount, undefined);
+  assert.equal(await forge.getFailedCheckLog('9'), '');
+});
+
