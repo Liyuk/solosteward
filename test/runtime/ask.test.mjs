@@ -479,3 +479,352 @@ test('settleAsks does not throw when ask createdAt is a Symbol or null-prototype
   assert.equal(forge.postedComments.length, 1);
   assert.equal(forge.postedComments[0].number, 73);
 });
+
+async function withInherited(key, value, run) {
+  const descriptor = Object.getOwnPropertyDescriptor(Object.prototype, key);
+  Object.defineProperty(Object.prototype, key, { value, configurable: true, enumerable: true });
+  try {
+    return await run();
+  } finally {
+    if (descriptor) Object.defineProperty(Object.prototype, key, descriptor);
+    else delete Object.prototype[key];
+  }
+}
+
+const plainAsk = {
+  question: 'Proceed?',
+  options: ['continue', 'block'],
+  defaultOption: 'block',
+  timeout: '1h',
+};
+
+test('formatAsk rejects non-plain built-ins and ignores prototype-inherited ask fields', async () => {
+  const builtins = [new Date(), new Map(), new Set(), /ask/, new Error('ask'), Object.create({ question: 'inherited' })];
+  for (const ask of builtins) {
+    assert.throws(
+      () => formatAsk(ask),
+      (err) => err instanceof TypeError && err.message === 'ask must be a plain object',
+      `expected TypeError for ${Object.prototype.toString.call(ask)}`,
+    );
+  }
+
+  const hostile = {};
+  for (const key of ['question', 'options', 'defaultOption', 'timeout']) {
+    Object.defineProperty(hostile, key, {
+      get() {
+        throw new TypeError(`boom ${key}`);
+      },
+    });
+  }
+  assert.doesNotThrow(() => formatAsk(hostile));
+  assert.equal(formatAsk(hostile).split('\n')[3], 'Timeout: 24h');
+
+  const own = { options: ['continue'], defaultOption: 'continue', timeout: '1h' };
+  const formatted = await withInherited('question', 'inherited question', () => formatAsk(own));
+  assert.equal(formatted.startsWith('Question: inherited'), false);
+  assert.equal(formatted.split('\n')[0], 'Question: ');
+  const ownedQuestion = await withInherited('question', 'inherited question', () => formatAsk({
+    ...own,
+    question: 'Owned question',
+  }));
+  assert.equal(ownedQuestion.split('\n')[0], 'Question: Owned question');
+
+  const nullProto = Object.assign(Object.create(null), {
+    question: 'From null proto',
+    options: ['continue', Symbol('nope'), 'block'],
+    defaultOption: 'continue',
+    timeout: '1h',
+  });
+  assert.equal(formatAsk(nullProto).split('\n')[0], 'Question: From null proto');
+  assert.equal(formatAsk(nullProto).split('\n')[1], 'Options: continue | block');
+});
+
+test('parseAsk and timeoutMs ignore nullish, non-plain, Symbol, and Object.create(null) inputs', () => {
+  const bodies = [
+    null,
+    undefined,
+    1,
+    1n,
+    false,
+    Symbol('Question: keep going'),
+    Object.create(null),
+    new Date(),
+    new Map(),
+    new Set(),
+    /Question/,
+    new Error('Question: keep going\nDefault: a\nTimeout: 24h'),
+    ['Question: keep going'],
+    { toString() { return 'Question: keep going\nDefault: a\nTimeout: 24h'; } },
+  ];
+  for (const body of bodies) {
+    assert.equal(parseAsk(body), null);
+    assert.equal(timeoutMs(body), DAY_MS);
+  }
+  assert.equal(timeoutMs(`${Number.MAX_SAFE_INTEGER}h`), DAY_MS);
+  assert.equal(timeoutMs('9007199254740993s'), DAY_MS);
+  assert.equal(parseAsk('Question: keep going\nOptions: a | b\nDefault: a\nTimeout: 24h').question, 'keep going');
+});
+
+test('postAsk rejects a bad forge or non-positive issue and guards malformed options', async () => {
+  const ask = plainAsk;
+  const badForges = [null, undefined, 0, 'forge', Symbol('forge'), 1n, Object.create(null)];
+  for (const forge of badForges) {
+    await assert.rejects(
+      () => postAsk(forge, 1, ask),
+      (err) => err instanceof TypeError && err.message === 'forge must be an object with callable comment and addLabels methods',
+    );
+  }
+
+  const missing = makeForge();
+  missing.addLabels = 'nope';
+  await assert.rejects(
+    () => postAsk(missing, 1, ask),
+    (err) => err instanceof TypeError && /callable comment and addLabels/.test(err.message),
+  );
+  assert.equal(missing.postedComments.length, 0);
+
+  const throwing = makeForge();
+  Object.defineProperty(throwing, 'comment', {
+    get() {
+      throw new TypeError('comment getter');
+    },
+  });
+  await assert.rejects(
+    () => postAsk(throwing, 1, ask),
+    (err) => err instanceof TypeError && err.message !== 'comment getter',
+  );
+
+  const forge = makeForge();
+  const badIssues = [
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.MAX_SAFE_INTEGER + 1,
+    '1',
+    Symbol('1'),
+    null,
+    undefined,
+    1n,
+    Object.create(null),
+    new Date(),
+  ];
+  for (const issue of badIssues) {
+    await assert.rejects(
+      () => postAsk(forge, issue, ask),
+      (err) => err instanceof TypeError && err.message === 'issue must be a positive safe integer',
+    );
+  }
+  assert.equal(forge.postedComments.length, 0);
+
+  await assert.rejects(
+    () => postAsk(forge, 1, new Date()),
+    (err) => err instanceof TypeError && err.message === 'ask must be a plain object',
+  );
+  assert.equal(forge.postedComments.length, 0);
+
+  class Forge {
+    constructor() {
+      this.posted = [];
+      this.labels = [];
+    }
+    async comment(number, body) {
+      this.posted.push({ number, body });
+    }
+    async addLabels(number, labels) {
+      this.labels.push({ number, labels });
+    }
+  }
+  const classForge = new Forge();
+  await postAsk(classForge, 8, ask);
+  assert.equal(classForge.posted.length, 1);
+  assert.equal(classForge.posted[0].number, 8);
+
+  const enqueued = [];
+  const inbox = {
+    enqueue(entry) {
+      enqueued.push(entry);
+      return entry;
+    },
+  };
+  const nullProtoOptions = Object.assign(Object.create(null), {
+    inbox,
+    slug: 'proj',
+    laneId: 'lane-1',
+    title: 'Owned',
+    now: () => Date.parse('2026-05-01T12:00:00.000Z'),
+  });
+  const nullForge = makeForge();
+  await postAsk(nullForge, 9, ask, nullProtoOptions);
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].slug, 'proj');
+  assert.equal(enqueued[0].laneId, 'lane-1');
+  assert.equal(enqueued[0].title, 'Owned');
+  assert.equal(enqueued[0].createdAt, '2026-05-01T12:00:00.000Z');
+
+  const nonPlainOptions = [new Date(), new Map(), new Set(), /opts/, new Error('opts'), ['opts'], Object.create({ slug: 'inherited', title: 'inherited' })];
+  for (const options of nonPlainOptions) {
+    const quiet = makeForge();
+    await postAsk(quiet, 10, ask, options);
+    assert.equal(quiet.postedComments.length, 1);
+  }
+
+  const inheritedEnqueued = [];
+  const inheritedInbox = {
+    enqueue(entry) {
+      inheritedEnqueued.push(entry);
+      return entry;
+    },
+  };
+  await withInherited('slug', 'inherited-slug', async () => {
+    const quiet = makeForge();
+    await postAsk(quiet, 11, ask, {
+      inbox: inheritedInbox,
+      laneId: 12,
+      title: Symbol('title'),
+      now: () => Date.parse('2026-05-01T12:00:00.000Z'),
+    });
+  });
+  assert.equal(inheritedEnqueued.length, 1);
+  assert.equal(inheritedEnqueued[0].slug, undefined);
+  assert.equal(inheritedEnqueued[0].laneId, undefined);
+  assert.equal(inheritedEnqueued[0].title, undefined);
+  assert.equal(inheritedEnqueued[0].createdAt, '2026-05-01T12:00:00.000Z');
+
+  const hostileOptions = {};
+  for (const key of ['inbox', 'slug', 'laneId', 'title', 'now']) {
+    Object.defineProperty(hostileOptions, key, {
+      get() {
+        throw new TypeError(`boom ${key}`);
+      },
+    });
+  }
+  const hostileForge = makeForge();
+  await postAsk(hostileForge, 12, ask, hostileOptions);
+  assert.equal(hostileForge.postedComments.length, 1);
+  assert.equal(hostileForge.addedLabels.at(-1).labels.includes('ss:ask'), true);
+});
+
+test('settleAsks rejects a bad forge and ignores non-plain, inherited, and non-safe-integer payloads', async () => {
+  const askBody = formatAsk(plainAsk);
+  const badForges = [null, undefined, 1, 'forge', Symbol('forge'), 1n, Object.create(null), new Date(), new Map()];
+  for (const forge of badForges) {
+    await assert.rejects(
+      () => settleAsks(forge, Date.parse('2026-06-01T00:00:00.000Z')),
+      (err) => err instanceof TypeError && err.message === 'forge must be an object with callable listIssues, listComments, comment, addLabels, and removeLabels methods',
+    );
+  }
+
+  let listed = false;
+  const partial = {
+    async listIssues() {
+      listed = true;
+      return [];
+    },
+    async listComments() {
+      return [];
+    },
+    async comment() {},
+    async addLabels() {},
+  };
+  await assert.rejects(() => settleAsks(partial, 1), /removeLabels/);
+  assert.equal(listed, false);
+
+  class SettleForge {
+    async listIssues() {
+      return [];
+    }
+    async listComments() {
+      return [];
+    }
+    async comment() {}
+    async addLabels() {}
+    async removeLabels() {}
+  }
+  assert.equal(await settleAsks(new SettleForge(), Symbol('now')), 0);
+
+  const inheritedIssue = Object.create({
+    number: 81,
+    state: 'open',
+    labels: ['ss:ask'],
+    body: '',
+  });
+  const builtinIssue = new Date();
+  builtinIssue.number = 82;
+  builtinIssue.state = 'open';
+  builtinIssue.labels = ['ss:ask'];
+  const unsafeIssues = [
+    { number: 0, state: 'open', labels: ['ss:ask'], body: '' },
+    { number: -3, state: 'open', labels: ['ss:ask'], body: '' },
+    { number: 1.5, state: 'open', labels: ['ss:ask'], body: '' },
+    { number: Number.MAX_SAFE_INTEGER + 1, state: 'open', labels: ['ss:ask'], body: '' },
+    { number: '83', state: 'open', labels: ['ss:ask'], body: '' },
+    { number: Symbol(84), state: 'open', labels: ['ss:ask'], body: '' },
+  ];
+  const valid = { number: 85, title: 'Valid', body: '', labels: ['ss:ask', 'ss:go'], state: 'open' };
+  const nullProtoIssue = Object.assign(Object.create(null), {
+    number: 86,
+    state: 'open',
+    labels: ['rt:ask'],
+    body: '',
+  });
+  const polluted = { number: 87, state: 'open', body: '' };
+  const inheritedCommentIssue = { number: 88, state: 'open', labels: ['ss:ask'], body: '' };
+  const replyIssue = { number: 89, state: 'open', labels: ['ss:ask'], body: '' };
+  const commentsByIssue = new Map([
+    [85, [{ body: askBody, createdAt: '2020-01-01T00:00:00.000Z' }]],
+    [86, [Object.assign(Object.create(null), { body: askBody, createdAt: '2020-01-01T00:00:00.000Z' })]],
+    [88, [Object.create({ body: askBody, createdAt: '2020-01-01T00:00:00.000Z' }), new Date()]],
+    [89, [
+      { body: askBody, createdAt: Symbol('createdAt') },
+      { body: 'owner says continue', createdAt: '2020-01-01T00:05:00.000Z' },
+    ]],
+  ]);
+  const forge = makeForge({
+    issues: [
+      inheritedIssue,
+      builtinIssue,
+      new Map(),
+      new Set(),
+      /issue/,
+      new Error('issue'),
+      ...unsafeIssues,
+      polluted,
+      inheritedCommentIssue,
+      nullProtoIssue,
+      replyIssue,
+      valid,
+    ],
+    commentsByIssue,
+  });
+
+  const lookedUp = [];
+  const listComments = forge.listComments;
+  forge.listComments = async (number) => {
+    lookedUp.push(number);
+    return listComments(number);
+  };
+
+  const settled = await withInherited('labels', ['ss:ask'], () => settleAsks(forge, Symbol('now')));
+  assert.equal(settled, 1);
+  assert.equal(replyIssue.labels.includes('ss:ask'), false);
+  assert.equal(valid.labels.includes('ss:ask'), true);
+  assert.equal(nullProtoIssue.labels.includes('rt:ask'), true);
+  assert.equal(forge.postedComments.length, 0);
+  assert.equal(lookedUp.includes(87), false);
+  assert.equal(lookedUp.includes(81), false);
+  assert.equal(lookedUp.includes(0), false);
+  assert.equal(lookedUp.includes(1.5), false);
+  assert.deepEqual(lookedUp.filter((number) => number === 89).length, 1);
+
+  assert.equal(await settleAsks(forge, 1n), 0);
+  assert.equal(await settleAsks(forge, new Date()), 0);
+  assert.equal(await settleAsks(forge, Date.parse('2026-06-01T00:00:00.000Z')), 2);
+  assert.equal(valid.labels.includes('ss:ask'), false);
+  assert.equal(valid.labels.includes('ss:blocked'), true);
+  assert.equal(nullProtoIssue.labels.includes('rt:ask'), false);
+  assert.equal(inheritedCommentIssue.labels.includes('ss:ask'), true);
+  assert.equal(polluted.labels, undefined);
+  assert.deepEqual(forge.postedComments.map((entry) => entry.number).sort((a, b) => a - b), [85, 86]);
+});
