@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseUsage, sumUsage } from '../../runtime/usage-parse.ts';
+import { PARSERS, parseUsage, sumUsage } from '../../runtime/usage-parse.ts';
 
 const jsonl = (...events) => events.map((e) => JSON.stringify(e)).join('\n');
 
@@ -202,5 +202,245 @@ test('sumUsage ignores inherited properties and invalid numbers (string, NaN, In
     ],
     { input: 'input', cached: 'cached', output: 'output' },
   );
-  assert.deepEqual(result, { inputTokens: 15, cachedInputTokens: 3, outputTokens: 2 });
+  // A custom prototype is not a plain object, so its own fields do not count.
+  assert.deepEqual(result, { inputTokens: 5, cachedInputTokens: 3, outputTokens: 2 });
+});
+
+function withPrototype(descriptors, fn) {
+  const prior = new Map();
+  for (const [key, descriptor] of Object.entries(descriptors)) {
+    prior.set(key, Object.getOwnPropertyDescriptor(Object.prototype, key));
+    Object.defineProperty(Object.prototype, key, { configurable: true, enumerable: false, ...descriptor });
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [key, desc] of prior) {
+      if (desc) Object.defineProperty(Object.prototype, key, desc);
+      else delete Object.prototype[key];
+    }
+  }
+}
+
+test('PARSERS is a frozen null-prototype map of codex and pi', () => {
+  assert.equal(Object.getPrototypeOf(PARSERS), null);
+  assert.equal(Object.isFrozen(PARSERS), true);
+  assert.equal(Object.isExtensible(PARSERS), false);
+  assert.deepEqual(Object.keys(PARSERS).sort(), ['codex', 'pi']);
+  assert.equal(Object.hasOwn(PARSERS, 'toString'), false);
+  assert.equal(Object.hasOwn(PARSERS, 'constructor'), false);
+  assert.equal('toString' in PARSERS, false);
+  assert.equal(typeof PARSERS.codex, 'function');
+  assert.equal(typeof PARSERS.pi, 'function');
+  assert.throws(() => { PARSERS.extra = () => null; }, TypeError);
+  assert.equal(Object.hasOwn(PARSERS, 'extra'), false);
+});
+
+test('sumUsage rejects non-plain rows and fields but accepts null-prototype dictionaries', () => {
+  const zero = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  const fields = { input: 'input', cached: 'cached', output: 'output' };
+  class Usage {
+    constructor() {
+      this.input = 9;
+      this.cached = 8;
+      this.output = 7;
+    }
+  }
+  const dated = new Date();
+  dated.input = 9;
+  dated.cached = 8;
+  dated.output = 7;
+  const boxed = Object(4);
+  boxed.input = 9;
+  boxed.cached = 8;
+  boxed.output = 7;
+  const rows = [
+    new Usage(),
+    dated,
+    new Map([['input', 9], ['cached', 8], ['output', 7]]),
+    new Set([9]),
+    /input/,
+    new Error('usage'),
+    boxed,
+    Object('9'),
+    Object(false),
+    () => 1,
+  ];
+  for (const row of rows) {
+    assert.deepEqual(sumUsage([row], fields), zero);
+  }
+  for (const badFields of [
+    new Usage(),
+    dated,
+    new Map(),
+    new Set(),
+    /x/,
+    new Error('fields'),
+    boxed,
+    Object.create({ input: 'input', cached: 'cached', output: 'output' }),
+  ]) {
+    assert.deepEqual(sumUsage([{ input: 4, cached: 1, output: 2 }], badFields), zero);
+  }
+
+  const nullRow = Object.assign(Object.create(null), { input: 4, cached: 1, output: 2 });
+  const nullFields = Object.assign(Object.create(null), fields);
+  assert.deepEqual(sumUsage([nullRow], fields), { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 });
+  assert.deepEqual(sumUsage([{ input: 4, cached: 1, output: 2 }], nullFields), { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 });
+});
+
+test('sumUsage snapshots field names and treats throwing getters and sparse rows as 0', () => {
+  const fields = { input: 'input', cached: 'cached', output: 'output' };
+  const sparse = [];
+  sparse[2] = { input: 4, cached: 1, output: 2 };
+  assert.deepEqual(sumUsage(sparse, fields), { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 });
+
+  const throwing = [];
+  Object.defineProperty(throwing, 0, {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('row'); },
+  });
+  Object.defineProperty(throwing, 1, {
+    enumerable: false,
+    configurable: true,
+    get() { throw Symbol('row'); },
+  });
+  throwing[3] = { input: 3, cached: 1, output: 1 };
+  assert.deepEqual(sumUsage(throwing, fields), { inputTokens: 3, cachedInputTokens: 1, outputTokens: 1 });
+
+  const row = { cached: 2, output: 1 };
+  Object.defineProperty(row, 'input', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('input'); },
+  });
+  assert.deepEqual(sumUsage([row], fields), { inputTokens: 0, cachedInputTokens: 2, outputTokens: 1 });
+
+  const badFields = { cached: 'cached', output: 'output' };
+  Object.defineProperty(badFields, 'input', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('fields.input'); },
+  });
+  Object.defineProperty(badFields, 'cached', {
+    enumerable: true,
+    configurable: true,
+    get() { throw null; },
+  });
+  assert.deepEqual(sumUsage([{ input: 5, cached: 1, output: 2 }], badFields), {
+    inputTokens: 0, cachedInputTokens: 0, outputTokens: 2,
+  });
+
+  const mutable = { input: 'input', cached: 'cached', output: 'output' };
+  const mutating = {
+    get input() {
+      mutable.input = 'evil';
+      mutable.cached = 'evil';
+      mutable.output = 'evil';
+      return 7;
+    },
+    cached: 2,
+    output: 1,
+  };
+  assert.deepEqual(sumUsage([mutating, { input: 3, cached: 1, output: 1, evil: 99 }], mutable), {
+    inputTokens: 10, cachedInputTokens: 3, outputTokens: 2,
+  });
+
+  const proxy = new Proxy([{ input: 9, cached: 1, output: 1 }, { input: 2, cached: 1, output: 1 }], {
+    get(target, prop, receiver) {
+      if (prop === '0') throw new Error('element');
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  assert.deepEqual(sumUsage(proxy, fields), { inputTokens: 2, cachedInputTokens: 1, outputTokens: 1 });
+  const keysThrow = new Proxy([{ input: 1, cached: 1, output: 1 }], {
+    ownKeys() { throw new Error('keys'); },
+  });
+  assert.deepEqual(sumUsage(keysThrow, fields), { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
+});
+
+test('sumUsage ignores prototype-inherited field names and token counts, including throwing getters', () => {
+  const zero = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  const row = { input: 4, cached: 1, output: 2 };
+  withPrototype({
+    input: { get() { throw new Error('inherited input'); } },
+    cached: { value: 'cached' },
+    output: { value: 'output' },
+  }, () => {
+    assert.deepEqual(sumUsage([row], {}), zero);
+  });
+  withPrototype({
+    input: { value: 999 },
+    cached: { get() { throw Symbol('cached'); } },
+    output: { value: 777 },
+  }, () => {
+    assert.deepEqual(sumUsage([{}], { input: 'input', cached: 'cached', output: 'output' }), zero);
+    assert.deepEqual(sumUsage([{ input: 4 }], { input: 'input', cached: 'cached', output: 'output' }), {
+      inputTokens: 4, cachedInputTokens: 0, outputTokens: 0,
+    });
+  });
+});
+
+test('parseUsage ignores inherited and throwing type, usage, message, and role', () => {
+  const codex = jsonl({ type: 'turn.completed', usage: { input_tokens: 4, cached_input_tokens: 1, output_tokens: 2 } });
+  const pi = jsonl({ type: 'message_end', message: { role: 'assistant', usage: { input: 6, cacheRead: 2, output: 1 } } });
+  const counted = { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 };
+  withPrototype({
+    type: { value: 'turn.completed' },
+    usage: { value: { input_tokens: 9, cached_input_tokens: 9, output_tokens: 9 } },
+  }, () => {
+    assert.equal(parseUsage('codex', jsonl({ usage: { input_tokens: 4, cached_input_tokens: 1, output_tokens: 2 } })), null);
+    assert.equal(parseUsage('codex', jsonl({ type: 'turn.completed' })), null);
+    assert.deepEqual(parseUsage('codex', codex), counted);
+  });
+  withPrototype({
+    type: { get() { throw new Error('type'); } },
+    usage: { get() { throw Symbol('usage'); } },
+    message: { get() { throw null; } },
+    role: { get() { throw new Error('role'); } },
+  }, () => {
+    assert.equal(parseUsage('codex', jsonl({ usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } })), null);
+    assert.equal(parseUsage('codex', jsonl({ type: 'turn.completed' })), null);
+    assert.equal(parseUsage('pi', jsonl({ type: 'message_end' })), null);
+    assert.equal(parseUsage('pi', jsonl({ type: 'message_end', message: { usage: { input: 1, cacheRead: 0, output: 1 } } })), null);
+    assert.deepEqual(parseUsage('codex', codex), counted);
+    assert.deepEqual(parseUsage('pi', pi), { inputTokens: 6, cachedInputTokens: 2, outputTokens: 1 });
+  });
+  withPrototype({
+    role: { value: 'assistant' },
+    message: { value: { role: 'assistant', usage: { input: 9, cacheRead: 9, output: 9 } } },
+  }, () => {
+    assert.equal(parseUsage('pi', jsonl({ type: 'message_end', message: { usage: { input: 6, cacheRead: 2, output: 1 } } })), null);
+    assert.equal(parseUsage('pi', jsonl({ type: 'message_end' })), null);
+    assert.deepEqual(parseUsage('pi', pi), { inputTokens: 6, cachedInputTokens: 2, outputTokens: 1 });
+  });
+});
+
+test('parseUsage returns null for a Buffer with an overridden or throwing toString', () => {
+  const codex = jsonl({ type: 'turn.completed', usage: { input_tokens: 4, cached_input_tokens: 1, output_tokens: 2 } });
+  const pi = jsonl({ type: 'message_end', message: { role: 'assistant', usage: { input: 6, cacheRead: 2, output: 1 } } });
+  const throwing = Buffer.from(codex, 'utf8');
+  Object.defineProperty(throwing, 'toString', {
+    configurable: true,
+    get() { throw new Error('toString'); },
+  });
+  assert.equal(parseUsage('codex', throwing), null);
+
+  const overridden = Buffer.from(codex, 'utf8');
+  overridden.toString = () => codex;
+  assert.equal(parseUsage('codex', overridden), null);
+
+  const throwsOnCall = Buffer.from(pi, 'utf8');
+  throwsOnCall.toString = () => { throw Symbol('boom'); };
+  assert.equal(parseUsage('pi', throwsOnCall), null);
+
+  const original = Buffer.prototype.toString;
+  Buffer.prototype.toString = function tampered() { throw new Error('prototype toString'); };
+  try {
+    assert.equal(parseUsage('codex', Buffer.from(codex, 'utf8')), null);
+    assert.equal(parseUsage('pi', Buffer.from(pi, 'utf8')), null);
+  } finally {
+    Buffer.prototype.toString = original;
+  }
+  assert.deepEqual(parseUsage('codex', Buffer.from(codex, 'utf8')), { inputTokens: 4, cachedInputTokens: 1, outputTokens: 2 });
 });
