@@ -18,8 +18,11 @@ import {
 } from '../runtime/supervisor-control/decisions.ts';
 import {
   applyInboxResolutions,
+  clearSupervisorInboxCursor,
   createInMemorySupervisorInbox,
+  hasLabel,
   loadSupervisorInboxCursor,
+  matchingLabels,
   openSupervisorInbox,
   parseJournalLine,
   resolveClosedIssueNotices,
@@ -1066,4 +1069,319 @@ test('resolveActionProjects sanitizes skippedReason and only includes issueLabel
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+function assertNoSymbolCrash(error) {
+  assert.equal(error instanceof RangeError, false);
+  assert.equal(/Cannot convert a Symbol value to a string/.test(error.message), false);
+  assert.equal(/Cannot read properties of/.test(error.message), false);
+  return true;
+}
+
+test('path, cursor, and store helpers reject Symbol, NUL, built-ins, and inherited fields without RangeError', async () => {
+  const symbol = Symbol('inbox');
+  const nullHome = Object.create(null);
+  for (const home of [symbol, null, undefined, 1, nullHome, new Date(), 'bad\0home', '']) {
+    for (const fn of [supervisorInboxPath, supervisorInboxCursorPath]) {
+      assert.throws(() => fn(home), (error) => error instanceof Error && !(error instanceof TypeError) && !(error instanceof RangeError) && assertNoSymbolCrash(error));
+    }
+    await assert.rejects(loadSupervisorInboxCursor(home), (error) => error instanceof Error && !(error instanceof TypeError) && assertNoSymbolCrash(error));
+    await assert.rejects(clearSupervisorInboxCursor(home), (error) => error instanceof Error && !(error instanceof TypeError) && assertNoSymbolCrash(error));
+  }
+  assert.throws(() => supervisorInboxPath('/tmp/x', symbol), /invalid supervisor name/);
+  assert.throws(() => supervisorInboxCursorPath('/tmp/x', 'a\0b'), /invalid supervisor name/);
+  assert.throws(() => openSupervisorInbox(symbol), (error) => error instanceof Error && !(error instanceof TypeError) && assertNoSymbolCrash(error));
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-guard-cursor-'));
+  try {
+    const inherited = Object.create({ updatedAt: '2026-01-01T00:00:00.000Z', lastId: 'ask:1' });
+    await assert.rejects(saveSupervisorInboxCursor(home, inherited), TypeError);
+    await assert.rejects(saveSupervisorInboxCursor(home, null), TypeError);
+    await assert.rejects(saveSupervisorInboxCursor(home, symbol), TypeError);
+    await assert.rejects(saveSupervisorInboxCursor(home, new Date()), TypeError);
+    await assert.rejects(saveSupervisorInboxCursor(home, Object.create(null)), TypeError);
+
+    const nullCursor = Object.create(null);
+    nullCursor.updatedAt = '2026-01-01T00:00:00.000Z';
+    nullCursor.lastId = null;
+    nullCursor.extra = 'kept';
+    await saveSupervisorInboxCursor(home, nullCursor);
+    const loaded = await loadSupervisorInboxCursor(home);
+    assert.equal(loaded.updatedAt, nullCursor.updatedAt);
+    assert.equal(loaded.lastId, null);
+    assert.equal(loaded.extra, 'kept');
+    await clearSupervisorInboxCursor(home);
+    assert.equal(await loadSupervisorInboxCursor(home), null);
+
+    const cursorPath = supervisorInboxCursorPath(home);
+    mkdirSync(dirname(cursorPath), { recursive: true });
+    writeFileSync(cursorPath, `${JSON.stringify({ updatedAt: '2026-01-01T00:00:00.000Z', lastId: symbol.description }) }\n`);
+    assert.equal((await loadSupervisorInboxCursor(home)).lastId, 'inbox');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('parseJournalLine guards non-buffer slices, throwing formatters, inherited fields, and Object.create(null)', () => {
+  assert.throws(() => parseJournalLine(Symbol('slice')), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  assert.throws(() => parseJournalLine(1), TypeError);
+  assert.throws(() => parseJournalLine(null), TypeError);
+  assert.throws(() => parseJournalLine(new Date()), TypeError);
+  class ThrowingSlice {
+    toString() { throw new Error('slice-throw'); }
+    valueOf() { throw new Error('slice-throw'); }
+  }
+  assert.throws(() => parseJournalLine(new ThrowingSlice()), (error) => (
+    error instanceof TypeError && !/slice-throw/.test(error.message)
+  ));
+
+  const inherited = Object.create({
+    id: 'ask:inherited:1:1',
+    kind: 'ask',
+    status: 'pending',
+    issue: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    slug: 'inherited',
+  });
+  inherited.id = 'ask:own:1:1';
+  assert.throws(() => parseJournalLine({ type: 'enqueue', entry: inherited }), TypeError);
+
+  const kind = {
+    toString() { throw new Error('kind-throw'); },
+    valueOf() { throw new Error('kind-throw'); },
+  };
+  assert.throws(() => parseJournalLine({
+    type: 'enqueue',
+    entry: { id: 'ask:x:1:1', kind, status: 'pending', issue: 1, createdAt: '2026-01-01T00:00:00.000Z' },
+  }), (error) => error instanceof TypeError && !/kind-throw/.test(error.message) && assertNoSymbolCrash(error));
+
+  const entry = Object.create(null);
+  entry.id = 'ask:acme:1:1';
+  entry.kind = 'ask';
+  entry.status = 'pending';
+  entry.issue = 1;
+  entry.createdAt = '2026-01-01T00:00:00.000Z';
+  const ask = Object.create(null);
+  ask.options = ['yes'];
+  ask.question = 'Q?';
+  entry.ask = ask;
+  const parsed = parseJournalLine({ type: 'enqueue', entry });
+  assert.equal(parsed.type, 'enqueue');
+  assert.equal(parsed.entry.id, 'ask:acme:1:1');
+  assert.deepEqual(parsed.entry.ask.options, ['yes']);
+  assert.equal(parsed.entry.slug, undefined);
+
+  const resolve = Object.create(null);
+  resolve.type = 'resolve';
+  resolve.id = 'ask:acme:1:1';
+  resolve.resolution = Object.create({ by: 'owner', reply: 'ok', action: 'resume', resolvedAt: '2026-01-01T00:00:00.000Z' });
+  assert.throws(() => parseJournalLine(resolve), TypeError);
+  resolve.resolution = Object.create(null);
+  resolve.resolution.by = '';
+  resolve.resolution.reply = '';
+  resolve.resolution.action = 'block';
+  resolve.resolution.resolvedAt = '2026-01-01T00:00:00.000Z';
+  assert.equal(parseJournalLine(resolve).resolution.action, 'block');
+});
+
+test('inbox methods ignore malformed filters, targets, Symbol fields, and throwing or non-function clocks', () => {
+  const fixed = Date.UTC(2026, 0, 3, 4, 5, 6);
+  const inbox = createInMemorySupervisorInbox(Object.create(null));
+  const nullInput = Object.create(null);
+  nullInput.kind = 'ask';
+  nullInput.issue = 7;
+  nullInput.slug = 'acme__widget';
+  nullInput.reason = 'null proto';
+  nullInput.createdAt = new Date(fixed).toISOString();
+  const ask = Object.create(null);
+  ask.question = 'Q?';
+  ask.options = ['a', 'b'];
+  nullInput.ask = ask;
+  const notice = inbox.enqueue(nullInput);
+  assert.equal(notice.kind, 'ask');
+  assert.equal(notice.createdAt, nullInput.createdAt);
+  assert.deepEqual(notice.ask.options, ['a', 'b']);
+
+  const inherited = Object.create({ kind: 'block', issue: 8, slug: 'other', status: 'resolved' });
+  assert.throws(() => inbox.enqueue(inherited), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  for (const bad of [null, undefined, Symbol('enqueue'), new Date(), new Map(), [], 1]) {
+    assert.throws(() => inbox.enqueue(bad), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  }
+  assert.throws(() => inbox.enqueue({ kind: Symbol('ask'), issue: 1 }), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  assert.throws(() => inbox.enqueue({ kind: 'ask', issue: 1, slug: Symbol('slug') }), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  assert.throws(() => inbox.enqueue({ kind: 'ask', issue: 1, ask: { options: [Symbol('opt')] } }), TypeError);
+  assert.equal(inbox.list().length, 1);
+
+  const filter = Object.create({ status: 'resolved', kind: 'message' });
+  assert.deepEqual(inbox.list(filter).map((entry) => entry.id), [notice.id]);
+  assert.equal(inbox.list(null).length, 1);
+  assert.equal(inbox.list(Symbol('filter')).length, 1);
+  assert.equal(inbox.list(new Date()).length, 1);
+  assert.equal(inbox.pending(Symbol('slug')).some((entry) => entry.id === notice.id), false);
+  assert.equal(inbox.pending().some((entry) => entry.id === notice.id), true);
+  assert.equal(inbox.hasPending(Symbol('issue'), Object.create(null)), false);
+  assert.equal(inbox.hasPending(7, 'acme__widget'), true);
+  assert.equal(inbox.get(Symbol('id')), undefined);
+  assert.equal(inbox.get(Object.create(null)), undefined);
+  assert.equal(inbox.reply(Symbol('target'), { reply: 'nope' }), null);
+  assert.equal(inbox.reply(new Date(), { reply: 'nope' }), null);
+  assert.equal(inbox.reply({ id: Symbol('id'), issue: 7 }, { reply: 'nope' }), null);
+  assert.equal(inbox.markApplied(Symbol('id')), false);
+  assert.equal(inbox.markApplied(notice.id, Symbol('at')), true);
+  assert.ok(!Number.isNaN(Date.parse(inbox.get(notice.id).appliedAt)));
+
+  const throwing = createInMemorySupervisorInbox({ now() { throw new Error('clock-down'); } });
+  const thrown = throwing.enqueue({ kind: 'message', issue: 1, reason: 'clock' });
+  assert.ok(!Number.isNaN(Date.parse(thrown.createdAt)));
+  const nonFunction = createInMemorySupervisorInbox({ now: Symbol('now') });
+  const symbolNow = nonFunction.enqueue({ kind: 'block', issue: 2 });
+  assert.ok(!Number.isNaN(Date.parse(symbolNow.createdAt)));
+  const boundary = createInMemorySupervisorInbox({ now: () => 8.64e15 });
+  assert.equal(boundary.enqueue({ kind: 'message', issue: 3 }).createdAt, new Date(8.64e15).toISOString());
+  const negative = createInMemorySupervisorInbox({ now: () => -8.64e15 });
+  assert.equal(negative.enqueue({ kind: 'message', issue: 4 }).createdAt, new Date(-8.64e15).toISOString());
+
+  const replyInbox = createInMemorySupervisorInbox({ now: () => fixed });
+  const pending = replyInbox.enqueue({ kind: 'ask', issue: 9, slug: 'acme__widget' });
+  const replyInput = Object.create(null);
+  replyInput.reply = '  Block  ';
+  replyInput.by = '  owner  ';
+  const target = Object.create(null);
+  target.issue = 9;
+  target.slug = 'acme__widget';
+  const resolvedOwn = replyInbox.reply(target, replyInput);
+  assert.equal(resolvedOwn?.id, pending.id);
+  assert.equal(resolvedOwn?.resolution?.action, 'block');
+  assert.equal(resolvedOwn?.resolution?.by, 'owner');
+  assert.equal(resolvedOwn?.resolution?.resolvedAt, new Date(fixed).toISOString());
+  assert.equal(replyInbox.reply('missing', { reply: 'x', action: Symbol('resume') }), null);
+  const again = replyInbox.enqueue({ kind: 'block', issue: 10, slug: 'acme__widget' });
+  assert.throws(() => replyInbox.reply(again.id, null), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  assert.throws(() => replyInbox.reply(again.id, { reply: Symbol('reply') }), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  assert.throws(() => replyInbox.reply(again.id, { reply: 'x', action: Symbol('resume') }), (error) => error instanceof TypeError && assertNoSymbolCrash(error));
+  assert.equal(replyInbox.get(again.id)?.status, 'pending');
+});
+
+test('openSupervisorInbox accepts nullish and null-prototype options and ignores inherited now or supervisor', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-guard-open-'));
+  try {
+    assert.doesNotThrow(() => openSupervisorInbox(home, null));
+    assert.doesNotThrow(() => openSupervisorInbox(home, Symbol('options')));
+    const options = Object.create({ supervisor: 'nope', now: () => 1 });
+    const inbox = openSupervisorInbox(home, options);
+    const notice = inbox.enqueue({ kind: 'message', issue: 1, reason: 'default clock' });
+    assert.equal(inbox.path, supervisorInboxPath(home));
+    assert.ok(Math.abs(Date.parse(notice.createdAt) - Date.now()) < 5000);
+    const memory = createInMemorySupervisorInbox(null);
+    assert.equal(memory.path, null);
+    assert.equal(memory.enqueue({ kind: 'ask', issue: 1 }).kind, 'ask');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('hasLabel and matchingLabels ignore non-arrays, Symbol names, Object.create(null), and inherited indexes', () => {
+  assert.equal(hasLabel(null, 'go'), false);
+  assert.equal(hasLabel(undefined, 'go'), false);
+  assert.equal(hasLabel('ss:go', 'go'), false);
+  assert.equal(hasLabel(Symbol('labels'), 'go'), false);
+  assert.equal(hasLabel(Object.create(null), 'go'), false);
+  assert.equal(hasLabel(new Set(['ss:go']), 'go'), false);
+  assert.equal(hasLabel(['ss:go'], Symbol('go')), false);
+  assert.equal(hasLabel(['ss:go'], Object.create(null)), false);
+  assert.equal(hasLabel(['ss:go', 'rt:ask'], 'go'), true);
+  assert.equal(hasLabel(['rt:blocked'], 'blocked'), true);
+
+  const inheritedLabels = [];
+  inheritedLabels.length = 1;
+  Object.setPrototypeOf(inheritedLabels, ['ss:go']);
+  assert.equal(hasLabel(inheritedLabels, 'go'), false);
+
+  assert.deepEqual(matchingLabels(null, ['go']), []);
+  assert.deepEqual(matchingLabels(['ss:go'], Symbol('names')), []);
+  assert.deepEqual(matchingLabels(['ss:go'], Object.create(null)), []);
+  assert.deepEqual(matchingLabels(Symbol('labels'), ['go']), []);
+  assert.deepEqual(
+    matchingLabels(['ss:go', 'rt:ask', 'other', Symbol('label')], [Symbol('go'), Object.create(null), 'go', 'ask']),
+    ['ss:go', 'rt:ask'],
+  );
+});
+
+test('resolveClosedIssueNotices and applyInboxResolutions guard malformed inbox, forge, labels, and issue rows', async () => {
+  assert.deepEqual(resolveClosedIssueNotices(null), []);
+  assert.deepEqual(resolveClosedIssueNotices(Symbol('input')), []);
+  assert.deepEqual(resolveClosedIssueNotices(Object.create(null)), []);
+  assert.deepEqual(resolveClosedIssueNotices({ inbox: null, openIssues: new Set() }), []);
+  assert.deepEqual(resolveClosedIssueNotices({ inbox: { list() { throw new TypeError('bad list'); } }, openIssues: new Set() }), []);
+
+  const inbox = createInMemorySupervisorInbox({ now: () => 1_700_000_000_000 });
+  const block = inbox.enqueue({ kind: 'block', issue: 30, slug: 'acme__widget', reason: 'Stuck' });
+  const ask = inbox.enqueue({ kind: 'ask', issue: 31, slug: 'acme__widget', reason: 'Open' });
+  inbox.enqueue({ kind: 'message', issue: 30, slug: 'acme__widget', reason: 'note' });
+  const inheritedOpen = Object.create({ openIssues: new Set() });
+  inheritedOpen.inbox = inbox;
+  assert.deepEqual(resolveClosedIssueNotices(inheritedOpen), []);
+
+  const resolved = resolveClosedIssueNotices({
+    inbox,
+    openIssues: [31, Symbol('31'), Object.create(null)],
+    slug: 'acme__widget',
+    now: 8.64e15 + 1,
+    by: Symbol('by'),
+    reply: Symbol('reply'),
+  });
+  assert.deepEqual(resolved.map((entry) => entry.id), [block.id]);
+  assert.equal(resolved[0].status, 'resolved');
+  assert.ok(!Number.isNaN(Date.parse(resolved[0].appliedAt)));
+  assert.equal(inbox.get(ask.id)?.status, 'pending');
+  assert.equal(resolved[0].resolution?.by, 'system');
+  assert.equal(resolved[0].resolution?.reply, 'Issue closed');
+
+  assert.deepEqual(await applyInboxResolutions(null), { resumed: [], blocked: [] });
+  assert.deepEqual(await applyInboxResolutions(Symbol('apply')), { resumed: [], blocked: [] });
+  assert.deepEqual(await applyInboxResolutions(Object.create(null)), { resumed: [], blocked: [] });
+  assert.deepEqual(await applyInboxResolutions({ inbox: null, forge: null }), { resumed: [], blocked: [] });
+
+  const applyInbox = createInMemorySupervisorInbox({ now: () => 1_700_000_000_000 });
+  const pending = applyInbox.enqueue({ kind: 'ask', issue: 92, slug: 'acme__widget', reason: 'Apply' });
+  applyInbox.reply(pending.id, { by: 'owner', reply: 'Go', action: 'resume' });
+  const brokenForge = {
+    async listIssues() { return null; },
+    async removeLabels() {},
+    async addLabels() {},
+    async comment() {},
+  };
+  assert.deepEqual(await applyInboxResolutions({ inbox: applyInbox, forge: brokenForge, slug: 'acme__widget' }), { resumed: [], blocked: [] });
+  assert.equal(applyInbox.get(pending.id)?.appliedAt, undefined);
+
+  const inheritedIssue = Object.create({ number: 92, state: 'open', labels: ['ss:ask'] });
+  const malformed = {
+    async listIssues() {
+      return [
+        null,
+        Symbol('row'),
+        new Date(),
+        inheritedIssue,
+        { number: 92, state: 'open', labels: ['ss:ask', Symbol('label'), Object.create(null)] },
+      ];
+    },
+    async removeLabels(issue, labels) { malformed.removed = { issue, labels }; },
+    async addLabels(issue, labels) { malformed.added = { issue, labels }; },
+    async comment(issue, body) { malformed.comment = { issue, body }; },
+  };
+  const applied = await applyInboxResolutions({
+    inbox: applyInbox,
+    forge: malformed,
+    slug: 'acme__widget',
+    now: Number.NaN,
+    mirrorLabels: Object.create({ valueOf() { return false; } }) ? true : false,
+  });
+  assert.deepEqual(applied, { resumed: [92], blocked: [] });
+  assert.deepEqual(malformed.removed, { issue: 92, labels: ['ss:ask'] });
+  assert.deepEqual(malformed.added, { issue: 92, labels: ['ss:go'] });
+  assert.ok(!Number.isNaN(Date.parse(applyInbox.get(pending.id).appliedAt)));
+  assert.deepEqual(
+    await applyInboxResolutions({ inbox: applyInbox, forge: Symbol('forge'), slug: 'acme__widget' }),
+    { resumed: [], blocked: [] },
+  );
 });
