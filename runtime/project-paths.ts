@@ -24,27 +24,66 @@ function resolvedHome(home: unknown): string {
   return trimmed || homedir();
 }
 
-function isPlainObject(value: unknown): boolean {
+/** Plain objects and `Object.create(null)` dictionaries. Arrays, dates, and class instances are not. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
 }
 
-function envRecord(env: unknown): Record<string, unknown> {
-  if (env === null || typeof env !== 'object' || Array.isArray(env)) return {};
-  return env as Record<string, unknown>;
+type OwnRead = { present: boolean; value: unknown; threw: boolean };
+
+/** Own-property read. A throwing getter or `Object.hasOwn` is a failed read, never an unhandled throw. */
+function readOwn(record: object, key: string): OwnRead {
+  try {
+    if (!Object.hasOwn(record, key)) return { present: false, value: undefined, threw: false };
+  } catch {
+    return { present: false, value: undefined, threw: true };
+  }
+  try {
+    return { present: true, value: (record as Record<string, unknown>)[key], threw: false };
+  } catch {
+    return { present: true, value: undefined, threw: true };
+  }
 }
 
-/** Ignore non-string, blank, or NUL overrides instead of resolving them. */
+function readOwnOrThrow(record: object, key: string, label: string): OwnRead {
+  const read = readOwn(record, key);
+  if (read.threw) throw new TypeError(`${label} is unreadable`);
+  return read;
+}
+
+/**
+ * Own enumerable env overrides only.
+ * `process.env` is not a plain object, but it is the production env record.
+ * Inherited keys, non-enumerable keys, throwing getters, and built-ins are ignored.
+ */
 function envOverride(env: unknown, key: string): string | undefined {
-  const value = envRecord(env)[key];
+  if (env !== process.env && !isPlainObject(env)) return undefined;
+  const record = env as object;
+  try {
+    if (!Object.prototype.propertyIsEnumerable.call(record, key)) return undefined;
+  } catch {
+    return undefined;
+  }
+  let value: unknown;
+  try {
+    value = (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
   if (typeof value !== 'string' || value.includes('\0')) return undefined;
   const trimmed = value.trim();
   return trimmed || undefined;
 }
 
-function gitPath(git: GitRunner, args: string[], cwd: string): string {
-  let output: string;
+function gitPath(git: unknown, args: string[], cwd: string): string {
+  if (typeof git !== 'function') throw notARepo();
+  let output: unknown;
   try {
     output = git(args, cwd);
   } catch {
@@ -54,8 +93,48 @@ function gitPath(git: GitRunner, args: string[], cwd: string): string {
   return output.trim();
 }
 
-function hasOwnEnumerableKeys(value: unknown): value is Record<string, unknown> {
-  return isPlainObject(value) && Object.keys(value as Record<string, unknown>).length > 0;
+function realGitDir(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    throw notARepo();
+  }
+}
+
+function assertPathField(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.includes('\0') || value.trim() === '') {
+    throw new TypeError(`${label} must be a non-empty string without NUL`);
+  }
+  return value;
+}
+
+function errnoCode(err: unknown): string | undefined {
+  if (err === null || typeof err !== 'object') return undefined;
+  try {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function serializeLimits(limits: object): string {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(limits, null, 2);
+  } catch {
+    throw new TypeError('limits must be JSON-serializable');
+  }
+  if (typeof text !== 'string') throw new TypeError('limits must be JSON-serializable');
+  return text;
+}
+
+function ownEnumerableCount(value: object): number {
+  try {
+    return Object.keys(value).length;
+  } catch {
+    throw new TypeError('limits is unreadable');
+  }
 }
 
 export interface ProjectPaths {
@@ -99,7 +178,9 @@ export function stateBase(env: unknown = process.env, home: unknown = homedir())
 /** Derived project id: slug of the main checkout name plus a hash of the git common dir (see the issue). */
 export function deriveProjectId(input: { commonDir: string }): string {
   if (!isPlainObject(input)) throw new TypeError('input must be a plain object');
-  const commonDir = input.commonDir;
+  const read = readOwn(input, 'commonDir');
+  if (read.threw) throw new TypeError('commonDir is unreadable');
+  const commonDir = read.value;
   if (typeof commonDir !== 'string' || commonDir.includes('\0') || commonDir.trim() === '') {
     throw new TypeError('commonDir must be a non-empty string without NUL');
   }
@@ -122,15 +203,19 @@ export async function resolveProjectPaths(options: {
   git?: GitRunner;
 } | null): Promise<ProjectPaths> {
   if (options == null || !isPlainObject(options)) throw new TypeError('options must be a plain object');
-  const workspace = options.workspace;
-  const env = options.env === undefined ? process.env : options.env;
-  const home = options.home === undefined ? homedir() : options.home;
-  const git = options.git === undefined ? defaultGit : options.git;
+  const workspaceRead = readOwnOrThrow(options, 'workspace', 'options.workspace');
+  const envRead = readOwnOrThrow(options, 'env', 'options.env');
+  const homeRead = readOwnOrThrow(options, 'home', 'options.home');
+  const gitRead = readOwnOrThrow(options, 'git', 'options.git');
+  const workspace = workspaceRead.present ? workspaceRead.value : undefined;
+  const env = !envRead.present || envRead.value === undefined ? process.env : envRead.value;
+  const home = !homeRead.present || homeRead.value === undefined ? homedir() : homeRead.value;
+  const git = !gitRead.present || gitRead.value === undefined ? defaultGit : gitRead.value;
   if (typeof workspace !== 'string' || workspace.includes('\0')) throw notARepo();
   const trimmedWorkspace = workspace.trim();
   if (!trimmedWorkspace) throw notARepo();
   const repoRoot = gitPath(git, ['rev-parse', '--show-toplevel'], trimmedWorkspace);
-  const commonDir = realpathSync(resolve(repoRoot, gitPath(git, ['rev-parse', '--git-common-dir'], repoRoot)));
+  const commonDir = realGitDir(resolve(repoRoot, gitPath(git, ['rev-parse', '--git-common-dir'], repoRoot)));
   const pin = await readProjectId(repoRoot);
   const pinned = typeof pin === 'string' && PROJECT_ID.test(pin);
   const projectId = pinned ? pin : deriveProjectId({ commonDir });
@@ -177,24 +262,65 @@ export async function ensureProjectRoots(
 ): Promise<{ written: string[] }> {
   if (!isPlainObject(paths)) throw new TypeError('paths must be a plain object');
   if (options != null && !isPlainObject(options)) throw new TypeError('options must be a plain object');
-  const inRepo = options?.inRepo ?? false;
-  const limits = options?.limits;
+  const layout = readOwnOrThrow(paths, 'layout', 'paths.layout').value;
+  const projectId = readOwnOrThrow(paths, 'projectId', 'paths.projectId').value;
+  const stateDir = readOwnOrThrow(paths, 'stateDir', 'paths.stateDir').value;
+  const logsDir = readOwnOrThrow(paths, 'logsDir', 'paths.logsDir').value;
+  const ticketsDir = readOwnOrThrow(paths, 'ticketsDir', 'paths.ticketsDir').value;
+  const memoryDir = readOwnOrThrow(paths, 'memoryDir', 'paths.memoryDir').value;
+  const sessionsDir = readOwnOrThrow(paths, 'sessionsDir', 'paths.sessionsDir').value;
+  const worktreesDir = readOwnOrThrow(paths, 'worktreesDir', 'paths.worktreesDir').value;
+  const projectConfigDir = readOwnOrThrow(paths, 'projectConfigDir', 'paths.projectConfigDir').value;
+  const inRepoDir = readOwnOrThrow(paths, 'inRepoDir', 'paths.inRepoDir').value;
+  const optionRecord = options == null ? null : options;
+  const inRepo = optionRecord ? readOwnOrThrow(optionRecord, 'inRepo', 'options.inRepo').value : undefined;
+  const limits = optionRecord ? readOwnOrThrow(optionRecord, 'limits', 'options.limits').value : undefined;
+  if (typeof inRepo === 'symbol') throw new TypeError('options.inRepo is malformed');
+  const inRepoValue = inRepo ?? false;
+  const writeInRepo = Boolean(inRepoValue);
+  const external = layout === 'external';
+
+  let externalDirs: string[] | undefined;
+  let configDir: string | undefined;
+  let id: string | undefined;
+  let repoDir: string | undefined;
+  if (external || writeInRepo) {
+    id = assertPathField(projectId, 'paths.projectId');
+  }
+  if (external) {
+    externalDirs = [
+      assertPathField(stateDir, 'paths.stateDir'),
+      assertPathField(logsDir, 'paths.logsDir'),
+      assertPathField(ticketsDir, 'paths.ticketsDir'),
+      assertPathField(memoryDir, 'paths.memoryDir'),
+      assertPathField(sessionsDir, 'paths.sessionsDir'),
+      assertPathField(worktreesDir, 'paths.worktreesDir'),
+    ];
+    configDir = assertPathField(projectConfigDir, 'paths.projectConfigDir');
+  }
+  if (writeInRepo) repoDir = assertPathField(inRepoDir, 'paths.inRepoDir');
+
+  let limitsText: string | undefined;
+  if (writeInRepo && isPlainObject(limits) && ownEnumerableCount(limits) > 0) {
+    limitsText = serializeLimits(limits);
+  }
+
   const written: string[] = [];
   const write = async (file: string, text: string): Promise<void> => {
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, text);
     written.push(file);
   };
-  if (paths.layout === 'external') {
-    for (const dir of [paths.stateDir, paths.logsDir, paths.ticketsDir, paths.memoryDir, paths.sessionsDir, paths.worktreesDir]) {
+  if (external && externalDirs && configDir && id) {
+    for (const dir of externalDirs) {
       if (!existsSync(dir)) { await mkdir(dir, { recursive: true, mode: 0o700 }); written.push(dir); }
     }
-    const meta = join(paths.projectConfigDir, 'project.json');
-    if (!existsSync(meta)) await write(meta, JSON.stringify({ version: 1, projectId: paths.projectId, inRepo }, null, 2));
+    const meta = join(configDir, 'project.json');
+    if (!existsSync(meta)) await write(meta, JSON.stringify({ version: 1, projectId: id, inRepo: inRepoValue }, null, 2));
   }
-  if (inRepo) {
-    await write(join(paths.inRepoDir, 'project.json'), JSON.stringify({ projectId: paths.projectId }));
-    if (hasOwnEnumerableKeys(limits)) await write(join(paths.inRepoDir, 'limits.json'), JSON.stringify(limits, null, 2));
+  if (writeInRepo && repoDir && id) {
+    await write(join(repoDir, 'project.json'), JSON.stringify({ projectId: id }));
+    if (limitsText !== undefined) await write(join(repoDir, 'limits.json'), limitsText);
   }
   return { written };
 }
@@ -207,7 +333,7 @@ export async function readProjectId(repoRoot: string): Promise<unknown> {
   const root = repoRoot.trim();
   let text: string;
   try { text = await readFile(join(root, IN_REPO_DIR, 'project.json'), 'utf8'); } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if (errnoCode(err) === 'ENOENT') return undefined;
     throw err;
   }
   let value: unknown;
