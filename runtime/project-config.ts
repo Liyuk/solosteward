@@ -42,12 +42,13 @@ export type FallbackChainEntry = RoleConfig;
  * Built-in CLI harness presets that expand to `harness: 'command'` with a
  * default command template using `{model}`, `{worktree}`, `{promptFile}`, and
  * optional `{effort}` unless the user explicitly provides `command:`.
+ * Null prototype so inherited keys (`toString`, `constructor`) cannot resolve as presets.
  */
-export const HARNESS_PRESETS: Record<string, string> = {
+export const HARNESS_PRESETS: Readonly<Record<string, string>> = Object.freeze(Object.assign(Object.create(null), {
   claude: `sh -c 'claude -p "$(cat "{promptFile}")" --model "{model}" --add-dir "{worktree}" --output-format json --permission-mode bypassPermissions'`,
   codex: `sh -c 'cat "{promptFile}" | codex exec -m "{model}" -C "{worktree}" --full-auto -'`,
   pi: `sh -c 'cd "{worktree}" && if [ -n "{effort}" ]; then pi -p --no-session --model "{model}" --thinking "{effort}" "@{promptFile}"; else pi -p --no-session --model "{model}" "@{promptFile}"; fi'`,
-};
+}));
 
 export type ProjectConfig = {
   checkCommand: string;
@@ -105,13 +106,69 @@ export function clampLanes(value: unknown): number {
   return Math.min(MAX_LANES, Math.max(1, Math.floor(n)));
 }
 
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
+function describe(value: unknown): string {
+  try {
+    if (typeof value === 'string') return value.replaceAll('\0', '\\0');
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value == null) return String(value);
+    if (typeof value === 'number') {
+      if (Number.isNaN(value)) return 'NaN';
+      if (!Number.isFinite(value)) return value > 0 ? 'Infinity' : '-Infinity';
+      return String(value);
+    }
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Non-null objects, including null-prototype dictionaries. Arrays are not records. */
+function isDataRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Own-property read. A throwing getter is a missing field, never an unhandled TypeError. */
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function ownString(record: object, key: string): string {
+  const value = readOwn(record, key);
+  return typeof value === 'string' ? value : '';
+}
+
+function isSafePath(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && !value.includes('\0');
+}
+
+function assertSafePath(value: unknown, label: string): string {
+  if (!isSafePath(value)) {
+    throw new Error(`${label} must be a non-blank string without NUL (${describe(value)})`);
+  }
+  return value;
+}
+
 function emptyRole(): RoleConfig {
   return { harness: '', model: '' };
 }
 
-function hasRoleConfig(role: RoleConfig | undefined): role is RoleConfig {
-  if (!role) return false;
-  return Boolean(role.harness || role.model || role.effort || role.command || role.jsonSchema);
+function hasRoleConfig(role: unknown): role is RoleConfig {
+  if (!isDataRecord(role)) return false;
+  return Boolean(
+    ownString(role, 'harness')
+    || ownString(role, 'model')
+    || ownString(role, 'effort')
+    || ownString(role, 'command')
+    || readOwn(role, 'jsonSchema') === true
+  );
 }
 
 export function defaultProjectConfig(): ProjectConfig {
@@ -193,7 +250,11 @@ function parseScalar(scalar: string): Yaml {
   if (scalar === 'true') return true;
   if (scalar === 'false') return false;
   if (scalar === 'null' || scalar === '~') return null;
-  if (/^-?\d+$/.test(scalar)) return Number(scalar);
+  if (/^-?\d+$/.test(scalar)) {
+    const n = Number(scalar);
+    // Huge integer strings become Infinity. Keep the original text instead of a non-finite number.
+    return Number.isFinite(n) ? n : scalar;
+  }
   return scalar;
 }
 
@@ -300,6 +361,9 @@ function parseYamlAt(lines: YamlLine[], index: number, indent: number): { value:
 }
 
 export function parseConfigDocument(text: string): Yaml {
+  if (typeof text !== 'string') {
+    throw new Error(`config document must be a string (${describe(text)})`);
+  }
   const trimmed = text.trim();
   if (trimmed.startsWith('{')) return JSON.parse(trimmed) as Yaml;
   const lines = tokenizeYaml(text);
@@ -315,8 +379,8 @@ function asMap(value: Yaml | undefined, label: string): { [key: string]: Yaml } 
 
 /** Read a config field only when it is an own data property. Inherited keys, including a YAML `__proto__` map, are ignored. */
 function ownYaml(map: object | null | undefined, key: string): Yaml | undefined {
-  if (!map || !Object.hasOwn(map, key)) return undefined;
-  return (map as { [key: string]: Yaml })[key];
+  if (!map || typeof map !== 'object') return undefined;
+  return readOwn(map, key) as Yaml | undefined;
 }
 
 function asString(value: Yaml | undefined, fallback = ''): string {
@@ -331,12 +395,20 @@ function asStringList(value: Yaml | undefined): string[] {
 }
 
 export function applyHarnessPreset(role: RoleConfig): RoleConfig {
-  if (!Object.hasOwn(HARNESS_PRESETS, role.harness)) return role;
-  const preset = HARNESS_PRESETS[role.harness];
+  if (!isDataRecord(role)) return emptyRole();
+  const harness = ownString(role, 'harness');
+  const model = ownString(role, 'model');
+  const effort = ownString(role, 'effort');
+  const command = ownString(role, 'command');
+  const next: RoleConfig = { harness, model };
+  if (effort) next.effort = effort;
+  if (command) next.command = command;
+  if (readOwn(role, 'jsonSchema') === true) next.jsonSchema = true;
+  if (!harness || !Object.hasOwn(HARNESS_PRESETS, harness)) return next;
   return {
-    ...role,
+    ...next,
     harness: 'command',
-    command: role.command || preset,
+    command: command || HARNESS_PRESETS[harness],
   };
 }
 
@@ -486,11 +558,13 @@ function asMapOrEmpty(value: Yaml | undefined): { [key: string]: Yaml } | undefi
 }
 
 export function configCandidates(checkout: string): string[] {
-  return CONFIG_FILES.map((name) => join(checkout, name));
+  const root = assertSafePath(checkout, 'checkout');
+  return CONFIG_FILES.map((name) => join(root, name));
 }
 
 export function globalConfigCandidates(home: string): string[] {
-  return GLOBAL_CONFIG_FILES.map((name) => join(home, '.solosteward', name));
+  const root = assertSafePath(home, 'home');
+  return GLOBAL_CONFIG_FILES.map((name) => join(root, '.solosteward', name));
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -536,12 +610,26 @@ export async function loadGlobalConfig(home: string): Promise<GlobalConfig> {
   return globalConfigFromDocument(parseConfigDocument(text));
 }
 
+function supervisorFromProject(projectConfig: unknown): unknown {
+  if (!isDataRecord(projectConfig)) return undefined;
+  const roles = readOwn(projectConfig, 'roles');
+  if (!isDataRecord(roles)) return undefined;
+  return readOwn(roles, 'supervisor');
+}
+
+function supervisorFromGlobal(globalConfig: unknown): unknown {
+  if (!isDataRecord(globalConfig)) return undefined;
+  return readOwn(globalConfig, 'supervisor');
+}
+
 export function resolveSupervisorRole(
   projectConfig?: ProjectConfig,
   globalConfig?: GlobalConfig,
 ): RoleConfig | undefined {
-  if (hasRoleConfig(projectConfig?.roles.supervisor)) return projectConfig.roles.supervisor;
-  if (hasRoleConfig(globalConfig?.supervisor)) return globalConfig.supervisor;
+  const projectSupervisor = supervisorFromProject(projectConfig);
+  if (hasRoleConfig(projectSupervisor)) return projectSupervisor;
+  const globalSupervisor = supervisorFromGlobal(globalConfig);
+  if (hasRoleConfig(globalSupervisor)) return globalSupervisor;
   return undefined;
 }
 
@@ -553,6 +641,7 @@ export async function loadProjectConfig(checkout: string): Promise<ProjectConfig
 }
 
 function yamlQuote(value: string): string {
+  if (typeof value !== 'string') return '""';
   if (
     /[:#\n\r\t"\\']/.test(value) ||
     value === '' ||
@@ -572,113 +661,160 @@ function yamlQuote(value: string): string {
   return value;
 }
 
-function emitRole(name: string, role: RoleConfig): string[] {
-  const lines = [`  ${name}:`, `    harness: ${yamlQuote(role.harness)}`, `    model: ${yamlQuote(role.model)}`];
-  if (role.effort) lines.push(`    effort: ${yamlQuote(role.effort)}`);
-  if (role.command) lines.push(`    command: ${yamlQuote(role.command)}`);
-  if (role.jsonSchema) lines.push('    jsonSchema: true');
+function pushOptionalRoleFields(lines: string[], role: unknown, fieldIndent: string): void {
+  if (!isDataRecord(role)) return;
+  const harness = readOwn(role, 'harness');
+  if (typeof harness === 'string' && harness) lines.push(`${fieldIndent}harness: ${yamlQuote(harness)}`);
+  const model = readOwn(role, 'model');
+  if (typeof model === 'string' && model) lines.push(`${fieldIndent}model: ${yamlQuote(model)}`);
+  const effort = readOwn(role, 'effort');
+  if (typeof effort === 'string' && effort) lines.push(`${fieldIndent}effort: ${yamlQuote(effort)}`);
+  const command = readOwn(role, 'command');
+  if (typeof command === 'string' && command) lines.push(`${fieldIndent}command: ${yamlQuote(command)}`);
+  if (readOwn(role, 'jsonSchema') === true) lines.push(`${fieldIndent}jsonSchema: true`);
+}
+
+function emitRole(name: string, role: unknown): string[] {
+  const rec = isDataRecord(role) ? role : undefined;
+  const lines = [
+    `  ${name}:`,
+    `    harness: ${yamlQuote(rec ? ownString(rec, 'harness') : '')}`,
+    `    model: ${yamlQuote(rec ? ownString(rec, 'model') : '')}`,
+  ];
+  if (!rec) return lines;
+  const effort = ownString(rec, 'effort');
+  if (effort) lines.push(`    effort: ${yamlQuote(effort)}`);
+  const command = ownString(rec, 'command');
+  if (command) lines.push(`    command: ${yamlQuote(command)}`);
+  if (readOwn(rec, 'jsonSchema') === true) lines.push('    jsonSchema: true');
   return lines;
 }
 
+function formatStringList(lines: string[], key: string, raw: unknown): void {
+  const items = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : [];
+  if (items.length) {
+    lines.push(`${key}:`, ...items.map((item) => `  - ${yamlQuote(item)}`));
+  } else {
+    lines.push(`${key}: []`);
+  }
+}
+
+function pushFallbackChain(lines: string[], raw: unknown): void {
+  if (!Array.isArray(raw) || raw.length === 0) return;
+  const entries: string[] = [];
+  for (const entry of raw) {
+    if (!isDataRecord(entry)) continue;
+    const harness = readOwn(entry, 'harness');
+    const model = readOwn(entry, 'model');
+    if (typeof harness !== 'string' || typeof model !== 'string') continue;
+    entries.push(`  - harness: ${yamlQuote(harness)}`);
+    entries.push(`    model: ${yamlQuote(model)}`);
+    const effort = readOwn(entry, 'effort');
+    if (typeof effort === 'string' && effort) entries.push(`    effort: ${yamlQuote(effort)}`);
+    const command = readOwn(entry, 'command');
+    if (typeof command === 'string' && command) entries.push(`    command: ${yamlQuote(command)}`);
+    if (readOwn(entry, 'jsonSchema') === true) entries.push('    jsonSchema: true');
+  }
+  if (entries.length) lines.push('fallbackChain:', ...entries);
+}
+
+function pushProfiles(lines: string[], raw: unknown): void {
+  if (!isDataRecord(raw)) return;
+  const blocks: string[] = [];
+  for (const profileName of ['standard', 'deep'] as const) {
+    const profile = readOwn(raw, profileName);
+    if (!isDataRecord(profile)) continue;
+    const body: string[] = [];
+    pushOptionalRoleFields(body, profile, '    ');
+    const roles = readOwn(profile, 'roles');
+    if (isDataRecord(roles)) {
+      const roleBlocks: string[] = [];
+      for (const roleName of ['implementer', 'reviewer', 'fixer', 'splitter'] as const) {
+        const entry = readOwn(roles, roleName);
+        if (!isDataRecord(entry)) continue;
+        const roleLines = [`      ${roleName}:`];
+        pushOptionalRoleFields(roleLines, entry, '        ');
+        roleBlocks.push(...roleLines);
+      }
+      if (roleBlocks.length) body.push('    roles:', ...roleBlocks);
+    }
+    if (body.length) blocks.push(`  ${profileName}:`, ...body);
+  }
+  if (blocks.length) lines.push('profiles:', ...blocks);
+}
+
 export function formatProjectConfig(config: ProjectConfig): string {
+  if (!isDataRecord(config)) {
+    throw new Error(`config must be an object (${describe(config)})`);
+  }
+  const checkCommand = readOwn(config, 'checkCommand');
+  const lanesRaw = readOwn(config, 'lanes');
+  const lanes = typeof lanesRaw === 'number' && Number.isFinite(lanesRaw) ? lanesRaw : DEFAULT_LANES;
   const lines = [
-    `checkCommand: ${yamlQuote(config.checkCommand)}`,
-    `lanes: ${config.lanes}`,
-    ...(config.sensitivePaths.length
-      ? ['sensitivePaths:', ...config.sensitivePaths.map((p) => `  - ${yamlQuote(p)}`)]
-      : ['sensitivePaths: []']),
-    ...(config.requiredChecks.length
-      ? ['requiredChecks:', ...config.requiredChecks.map((p) => `  - ${yamlQuote(p)}`)]
-      : ['requiredChecks: []']),
-    `pinAfterMerge: ${config.pinAfterMerge ? 'true' : 'false'}`,
+    `checkCommand: ${yamlQuote(typeof checkCommand === 'string' ? checkCommand : '')}`,
+    `lanes: ${lanes}`,
   ];
+  formatStringList(lines, 'sensitivePaths', readOwn(config, 'sensitivePaths'));
+  formatStringList(lines, 'requiredChecks', readOwn(config, 'requiredChecks'));
+  lines.push(`pinAfterMerge: ${readOwn(config, 'pinAfterMerge') === true ? 'true' : 'false'}`);
   for (const key of ['implementTimeoutSec', 'fixTimeoutSec', 'reviewTimeoutSec', 'maxLaneInvocations', 'maxLaneTokens', 'maxDailyInvocations', 'maxDailyTokens'] as const) {
-    const val = config[key];
+    const val = readOwn(config, key);
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) lines.push(`${key}: ${Math.floor(val)}`);
   }
-  if (config.fallbackModel) lines.push(`fallbackModel: ${yamlQuote(config.fallbackModel)}`);
-  if (config.escalationModel) lines.push(`escalationModel: ${yamlQuote(config.escalationModel)}`);
-  if (config.fallbackChain?.length) {
-    lines.push('fallbackChain:');
-    for (const entry of config.fallbackChain) {
-      lines.push(`  - harness: ${yamlQuote(entry.harness)}`);
-      lines.push(`    model: ${yamlQuote(entry.model)}`);
-      if (entry.effort) lines.push(`    effort: ${yamlQuote(entry.effort)}`);
-      if (entry.command) lines.push(`    command: ${yamlQuote(entry.command)}`);
-      if (entry.jsonSchema) lines.push('    jsonSchema: true');
-    }
-  }
+  const fallbackModel = readOwn(config, 'fallbackModel');
+  if (typeof fallbackModel === 'string' && fallbackModel) lines.push(`fallbackModel: ${yamlQuote(fallbackModel)}`);
+  const escalationModel = readOwn(config, 'escalationModel');
+  if (typeof escalationModel === 'string' && escalationModel) lines.push(`escalationModel: ${yamlQuote(escalationModel)}`);
+  pushFallbackChain(lines, readOwn(config, 'fallbackChain'));
   lines.push('roles:');
+  const roles = readOwn(config, 'roles');
+  const roleMap = isDataRecord(roles) ? roles : undefined;
   for (const name of ['implementer', 'reviewer', 'fixer', 'splitter'] as const) {
-    lines.push(...emitRole(name, config.roles[name]));
+    lines.push(...emitRole(name, roleMap ? readOwn(roleMap, name) : undefined));
   }
-  if (hasRoleConfig(config.roles.supervisor)) {
-    lines.push(...emitRole('supervisor', config.roles.supervisor));
-  }
-  if (config.profiles && (config.profiles.standard || config.profiles.deep)) {
-    lines.push('profiles:');
-    for (const profileName of ['standard', 'deep'] as const) {
-      const profile = config.profiles[profileName];
-      if (!profile) continue;
-      lines.push(`  ${profileName}:`);
-      if (profile.harness) lines.push(`    harness: ${yamlQuote(profile.harness)}`);
-      if (profile.model) lines.push(`    model: ${yamlQuote(profile.model)}`);
-      if (profile.effort) lines.push(`    effort: ${yamlQuote(profile.effort)}`);
-      if (profile.command) lines.push(`    command: ${yamlQuote(profile.command)}`);
-      if (profile.jsonSchema) lines.push('    jsonSchema: true');
-      if (profile.roles) {
-        const roleNames = (['implementer', 'reviewer', 'fixer', 'splitter'] as const).filter(
-          (n) => profile.roles?.[n],
-        );
-        if (roleNames.length) {
-          lines.push('    roles:');
-          for (const roleName of roleNames) {
-            const entry = profile.roles[roleName]!;
-            lines.push(`      ${roleName}:`);
-            if (entry.harness) lines.push(`        harness: ${yamlQuote(entry.harness)}`);
-            if (entry.model) lines.push(`        model: ${yamlQuote(entry.model)}`);
-            if (entry.effort) lines.push(`        effort: ${yamlQuote(entry.effort)}`);
-            if (entry.command) lines.push(`        command: ${yamlQuote(entry.command)}`);
-            if (entry.jsonSchema) lines.push('        jsonSchema: true');
-          }
-        }
-      }
-    }
-  }
+  const supervisor = roleMap ? readOwn(roleMap, 'supervisor') : undefined;
+  if (hasRoleConfig(supervisor)) lines.push(...emitRole('supervisor', supervisor));
+  pushProfiles(lines, readOwn(config, 'profiles'));
   lines.push('');
   return lines.join('\n');
 }
 
 export async function writeProjectConfig(checkout: string, config: ProjectConfig): Promise<string> {
-  const path = join(checkout, '.solosteward.yml');
-  await writeFile(path, formatProjectConfig(config));
+  const root = assertSafePath(checkout, 'checkout');
+  const body = formatProjectConfig(config);
+  const path = join(root, '.solosteward.yml');
+  await writeFile(path, body);
   return path;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : {};
+  return isDataRecord(value) ? value : {};
+}
+
+function ownStringList(record: object, key: string): string[] {
+  const value = readOwn(record, key);
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string');
 }
 
 export function projectConfigFromSettings(raw: unknown): ProjectConfig {
   const settings = asRecord(raw);
-  const e2e = asRecord(settings.e2e);
-  const merge = asRecord(settings.merge);
-  const roles = asRecord(settings.roles);
+  const e2e = asRecord(readOwn(settings, 'e2e'));
+  const merge = asRecord(readOwn(settings, 'merge'));
+  const roles = asRecord(readOwn(settings, 'roles'));
+  const upgrade = asRecord(readOwn(settings, 'upgrade'));
   const config = defaultProjectConfig();
-  config.checkCommand = typeof e2e.command === 'string' ? e2e.command : '';
-  const required = Array.isArray(merge.requiredChecks) ? merge.requiredChecks.filter((n) => typeof n === 'string') as string[] : [];
-  config.requiredChecks = required.length ? required : (typeof e2e.checkName === 'string' && e2e.checkName ? [e2e.checkName] : []);
-  config.sensitivePaths = Array.isArray(merge.safetyPaths) ? merge.safetyPaths.filter((n) => typeof n === 'string') as string[] : [];
+  config.checkCommand = ownString(e2e, 'command');
+  const required = ownStringList(merge, 'requiredChecks');
+  const checkName = ownString(e2e, 'checkName');
+  config.requiredChecks = required.length ? required : (checkName ? [checkName] : []);
+  config.sensitivePaths = ownStringList(merge, 'safetyPaths');
   const read = (name: LaneRoleName | 'supervisor'): RoleConfig => {
-    if (!Object.hasOwn(roles, name)) return emptyRole();
-    const row = roles[name];
-    if (!row || typeof row !== 'object' || Array.isArray(row)) return emptyRole();
-    const rec = row as Record<string, unknown>;
+    const row = readOwn(roles, name);
+    if (!isDataRecord(row)) return emptyRole();
     return applyHarnessPreset({
-      harness: typeof rec.harness === 'string' ? rec.harness : '',
-      model: typeof rec.model === 'string' ? rec.model : '',
+      harness: ownString(row, 'harness'),
+      model: ownString(row, 'model'),
     });
   };
   config.roles.implementer = read('implementer');
@@ -687,22 +823,28 @@ export function projectConfigFromSettings(raw: unknown): ProjectConfig {
   config.roles.splitter = { ...config.roles.implementer };
   const supervisor = read('supervisor');
   if (hasRoleConfig(supervisor)) config.roles.supervisor = supervisor;
-  const upgrade = asRecord(settings.upgrade);
-  config.pinAfterMerge = upgrade.follow === true;
+  config.pinAfterMerge = readOwn(upgrade, 'follow') === true;
   return config;
 }
 
 /** Copy `.roundtable/settings.json` into `.solosteward.yml` once. Returns true when it wrote the file. */
 export async function migrateWorkspaceSettings(checkout: string): Promise<boolean> {
-  if (await findConfigPath(checkout)) return false;
-  const settingsPath = join(checkout, '.roundtable', 'settings.json');
+  const root = assertSafePath(checkout, 'checkout');
+  if (await findConfigPath(root)) return false;
+  const settingsPath = join(root, '.roundtable', 'settings.json');
   let text: string;
   try {
     text = await readFile(settingsPath, 'utf8');
   } catch {
     return false;
   }
-  const config = projectConfigFromSettings(JSON.parse(text));
-  await writeProjectConfig(checkout, config);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  const config = projectConfigFromSettings(parsed);
+  await writeProjectConfig(root, config);
   return true;
 }
