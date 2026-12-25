@@ -513,6 +513,12 @@ test('splitOpenRequirements returns 0 when listIssues is not an array and ignore
         async listIssues() {
           return listed;
         },
+        async createIssue() {
+          throw new Error('createIssue should not run');
+        },
+        async removeLabels() {
+          throw new Error('removeLabels should not run');
+        },
       },
       harness,
       worktree: tmpdir(),
@@ -624,4 +630,589 @@ test('splitOpenRequirements returns 0 when listIssues is not an array and ignore
   assert.deepEqual(enqueued.map((entry) => entry.title), ['', '']);
   assert.equal(comments.length, 2);
   assert.deepEqual(seen.map((prompt) => prompt.includes('Proceed?')), [false, false]);
+});
+
+function withInherited(props, fn) {
+  const prior = new Map();
+  for (const [key, value] of Object.entries(props)) {
+    prior.set(key, Object.getOwnPropertyDescriptor(Object.prototype, key));
+    Object.defineProperty(Object.prototype, key, {
+      value,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    });
+  }
+  const restore = () => {
+    for (const [key, desc] of prior) {
+      if (desc) Object.defineProperty(Object.prototype, key, desc);
+      else delete Object.prototype[key];
+    }
+  };
+  try {
+    const result = fn();
+    if (result && typeof result.then === 'function') return Promise.resolve(result).finally(restore);
+    restore();
+    return result;
+  } catch (err) {
+    restore();
+    throw err;
+  }
+}
+
+function splitterConfig() {
+  const config = defaultProjectConfig();
+  config.roles.splitter = { harness: 'command', model: 'any-model', command: 'fake' };
+  return config;
+}
+
+function readyForge(listIssues, extra = {}) {
+  return {
+    async listIssues() {
+      return listIssues();
+    },
+    async createIssue() {
+      throw new Error('createIssue should not run');
+    },
+    async removeLabels() {
+      throw new Error('removeLabels should not run');
+    },
+    ...extra,
+  };
+}
+
+function throwingPrimitive(label) {
+  return {
+    toString() {
+      throw new Error(`${label} toString`);
+    },
+    valueOf() {
+      throw new Error(`${label} valueOf`);
+    },
+    [Symbol.toPrimitive]() {
+      throw new Error(`${label} primitive`);
+    },
+  };
+}
+
+test('childBody formats Symbol, null-prototype, and throwing toString parents without TypeError', () => {
+  const child = { body: 'Body', files: ['runtime/split.ts'] };
+  for (const badParent of [Symbol('parent'), Symbol(), Object.create(null), throwingPrimitive('parent')]) {
+    assert.throws(
+      () => childBody(badParent, child),
+      (err) => err instanceof Error
+        && !(err instanceof TypeError)
+        && err.message.startsWith('Invalid parent issue number:')
+        && !/toString|valueOf|primitive/.test(err.message),
+    );
+  }
+  assert.throws(
+    () => childBody(Symbol('parent'), child),
+    (err) => err.message.includes('Symbol(parent)'),
+  );
+  assert.throws(
+    () => childBody(Object.create(null), child),
+    (err) => err.message.includes('[object Object]'),
+  );
+});
+
+test('childBody ignores prototype-inherited body, files, and acceptance, including throwing getters', () => {
+  const inherited = withInherited(
+    { body: 'inherited body', files: ['evil.ts'], acceptance: 'inherited acceptance' },
+    () => childBody(1800, { title: 'Own' }),
+  );
+  assert.equal(inherited, 'Parent: #1800');
+
+  const child = {};
+  for (const key of ['body', 'files', 'acceptance']) {
+    Object.defineProperty(child, key, {
+      enumerable: true,
+      get() {
+        throw new Error(`${key} getter`);
+      },
+    });
+  }
+  assert.equal(childBody(1800, child), 'Parent: #1800');
+
+  const proto = { body: 'proto body', files: ['proto.ts'], acceptance: 'proto acceptance' };
+  assert.throws(
+    () => childBody(1800, Object.create(proto)),
+    (err) => err instanceof TypeError && err.message === 'child must be a plain object',
+  );
+});
+
+test('parseSplitPayload rejects non-plain results and ignores inherited evidence, children, and ask fields', () => {
+  class ResultBag {}
+  const evidence = [JSON.stringify({
+    children: [{ title: 'Leaked', body: 'no', files: ['evil.ts'], acceptance: 'nope' }],
+    ask: { question: 'Leak?', options: ['yes'], default: 'yes', timeout: '1h' },
+  })];
+  for (const bad of [null, undefined, 'result', 1, false, Symbol('result'), 1n, [], evidence, new Date(), new ResultBag(), new Map(), throwingPrimitive('result')]) {
+    assert.deepEqual(parseSplitPayload(bad), { children: [], ask: null });
+  }
+  const dated = new Date();
+  dated.evidence = evidence;
+  assert.deepEqual(parseSplitPayload(dated), { children: [], ask: null });
+
+  const nullProto = Object.assign(Object.create(null), {
+    evidence: [JSON.stringify({
+      children: [{ title: 'Null proto child', body: ' kept ', files: [' runtime/split.ts ', 'runtime/split.ts'] }],
+      ask: null,
+    })],
+  });
+  assert.deepEqual(parseSplitPayload(nullProto), {
+    children: [{ title: 'Null proto child', body: 'kept', files: ['runtime/split.ts'] }],
+    ask: null,
+  });
+
+  const inheritedEvidence = withInherited({ evidence }, () => parseSplitPayload({ status: 'ok' }));
+  assert.deepEqual(inheritedEvidence, { children: [], ask: null });
+
+  const inheritedChildren = withInherited(
+    { children: [{ title: 'Inherited child', body: 'no', files: ['evil.ts'] }] },
+    () => parseSplitPayload(roleResult(['{}'])),
+  );
+  assert.deepEqual(inheritedChildren, { children: [], ask: null });
+
+  const inheritedFields = withInherited(
+    {
+      title: 'Inherited title',
+      body: 'inherited body',
+      files: ['evil.ts'],
+      acceptance: 'inherited acceptance',
+      question: 'Inherited question?',
+      default: 'yes',
+      options: ['yes', 'no'],
+      timeout: '1h',
+    },
+    () => parseSplitPayload(roleResult([JSON.stringify({
+      children: [{ title: 'Own child' }, { body: 'missing own title', files: ['a.ts'] }],
+      ask: { options: ['yes', 'yes'] },
+    })])),
+  );
+  assert.deepEqual(inheritedFields, {
+    children: [{ title: 'Own child', body: '', files: [] }],
+    ask: null,
+  });
+  assert.equal('acceptance' in inheritedFields.children[0], false);
+});
+
+test('splitOpenRequirements rejects malformed collaborators, NUL worktrees, and inherited input fields', async () => {
+  const config = splitterConfig();
+  const harness = { async run() { throw new Error('harness should not run'); } };
+  const forge = readyForge(() => { throw new Error('listIssues should not run'); });
+  const worktree = tmpdir();
+  const base = { config, forge, harness, worktree };
+
+  await assert.rejects(
+    () => splitOpenRequirements(Object.create({ config, forge, harness, worktree })),
+    (err) => err instanceof TypeError && err.message === 'split input must be a plain object',
+  );
+
+  const throwingInput = {};
+  Object.defineProperty(throwingInput, 'config', {
+    enumerable: true,
+    get() {
+      throw new Error('config getter');
+    },
+  });
+  await assert.rejects(
+    () => splitOpenRequirements(throwingInput),
+    (err) => err instanceof TypeError && err.message === 'split input.config must be a plain object' && !/config getter/.test(err.message),
+  );
+
+  await assert.rejects(
+    () => withInherited({ config, forge, harness, worktree }, () => splitOpenRequirements({})),
+    (err) => err instanceof TypeError && err.message === 'split input.config must be a plain object',
+  );
+
+  for (const [input, message] of [
+    [{ ...base, config: null }, 'split input.config must be a plain object'],
+    [{ ...base, config: [] }, 'split input.config must be a plain object'],
+    [{ ...base, config: new Date() }, 'split input.config must be a plain object'],
+    [{ ...base, config: { roles: null } }, 'split input.config.roles must be a plain object'],
+    [{ ...base, config: { roles: { implementer: { model: 'x' } } } }, 'split input.config.roles.splitter must be a plain object'],
+    [{ ...base, forge: null }, 'split input.forge must be an object'],
+    [{ ...base, forge: 'forge' }, 'split input.forge must be an object'],
+    [{ ...base, forge: [] }, 'split input.forge must be an object'],
+    [{ ...base, forge: { createIssue() {}, removeLabels() {}, listIssues: 'no' } }, 'split input.forge.listIssues must be a function'],
+    [{ ...base, forge: { listIssues() {}, removeLabels() {} } }, 'split input.forge.createIssue must be a function'],
+    [{ ...base, forge: { listIssues() {}, createIssue() {} } }, 'split input.forge.removeLabels must be a function'],
+    [{ ...base, harness: null }, 'split input.harness must be an object'],
+    [{ ...base, harness: Object.create({ run() {} }) }, 'split input.harness.run must be a function'],
+    [{ ...base, worktree: '' }, 'split input.worktree must be a non-blank string without NUL bytes'],
+    [{ ...base, worktree: '   ' }, 'split input.worktree must be a non-blank string without NUL bytes'],
+    [{ ...base, worktree: `ok\0bad` }, 'split input.worktree must be a non-blank string without NUL bytes'],
+    [{ ...base, worktree: Symbol('path') }, 'split input.worktree must be a non-blank string without NUL bytes'],
+    [{ ...base, worktree: Object.create(null) }, 'split input.worktree must be a non-blank string without NUL bytes'],
+    [{ ...base, worktree: throwingPrimitive('worktree') }, 'split input.worktree must be a non-blank string without NUL bytes'],
+    [{ ...base, inbox: 'inbox' }, 'split input.inbox must be an object'],
+    [{ ...base, inbox: Object.create({ hasPending() { return false; } }) }, 'split input.inbox.hasPending must be a function'],
+    [{ ...base, slug: Symbol('slug') }, 'split input.slug must be a string without NUL bytes'],
+    [{ ...base, slug: `bad\0slug` }, 'split input.slug must be a string without NUL bytes'],
+    [{ ...base, slug: throwingPrimitive('slug') }, 'split input.slug must be a string without NUL bytes'],
+  ]) {
+    await assert.rejects(
+      () => splitOpenRequirements(input),
+      (err) => err instanceof TypeError && err.message === message,
+    );
+  }
+
+  const getterWorktree = { ...base };
+  Object.defineProperty(getterWorktree, 'worktree', {
+    enumerable: true,
+    get() {
+      throw new Error('worktree getter');
+    },
+  });
+  await assert.rejects(
+    () => splitOpenRequirements(getterWorktree),
+    (err) => err instanceof TypeError && /without NUL bytes/.test(err.message) && !/worktree getter/.test(err.message),
+  );
+});
+
+test('splitOpenRequirements guards issue cards, outcomes, and null-prototype inputs without dropping ask or label removal', async () => {
+  const config = splitterConfig();
+  let ran = false;
+  const skipped = await splitOpenRequirements({
+    config,
+    forge: readyForge(() => [
+      null,
+      'card',
+      [],
+      new Date(),
+      Object.create({
+        state: 'open',
+        number: 9,
+        labels: ['ss:requirement', 'ss:go'],
+        title: 'inherited title',
+        body: 'inherited body',
+      }),
+      {
+        get state() {
+          throw new Error('state getter');
+        },
+        number: 10,
+        labels: ['ss:requirement', 'ss:go'],
+        title: 'throwing state',
+        body: 'body',
+      },
+    ]),
+    harness: {
+      async run() {
+        ran = true;
+        throw new Error('harness should not run');
+      },
+    },
+    worktree: tmpdir(),
+  });
+  assert.equal(skipped, 0);
+  assert.equal(ran, false);
+
+  const inheritedCard = await withInherited(
+    {
+      state: 'open',
+      number: 11,
+      labels: ['ss:requirement', 'ss:go'],
+      title: 'inherited title',
+      body: 'inherited body',
+    },
+    () => splitOpenRequirements({
+      config,
+      forge: readyForge(() => [{ title: 'own only' }]),
+      harness: {
+        async run() {
+          throw new Error('inherited card should not run');
+        },
+      },
+      worktree: tmpdir(),
+    }),
+  );
+  assert.equal(inheritedCard, 0);
+
+  const prompts = [];
+  const created = [];
+  const removed = [];
+  const comments = [];
+  const labelsAdded = [];
+  const enqueued = [];
+  const evidenceFor = (title) => JSON.stringify({
+    children: [{ title, body: 'Do it', files: ['runtime/split.ts'], acceptance: 'npm test passes' }],
+    ask: null,
+  });
+  const forge = {
+    async listIssues() {
+      return [
+        Object.assign(Object.create(null), {
+          state: 'open',
+          number: 1856,
+          labels: ['ss:requirement', 'SS:GO'],
+          title: 'Null proto issue',
+          body: 'Split from null proto',
+        }),
+        {
+          state: 'open',
+          number: 1857,
+          labels: ['ss:requirement', 'rt:go', 'note'],
+          get title() {
+            throw new Error('title getter');
+          },
+          get body() {
+            throw new Error('body getter');
+          },
+        },
+      ];
+    },
+    async createIssue(input) {
+      created.push(input);
+      return { number: 3000 + created.length };
+    },
+    async removeLabels(issueNumber, labels) {
+      removed.push({ issueNumber, labels });
+    },
+    async comment(issue, body) {
+      comments.push({ issue, body });
+    },
+    async addLabels(issue, labels) {
+      labelsAdded.push({ issue, labels });
+    },
+  };
+  const filed = await splitOpenRequirements(Object.assign(Object.create(null), {
+    config: Object.assign(Object.create(null), {
+      checkTimeoutSec: 600,
+      roles: Object.assign(Object.create(null), {
+        splitter: Object.assign(Object.create(null), { model: 'any-model', effort: 'low' }),
+      }),
+    }),
+    forge,
+    harness: {
+      async run(req) {
+        prompts.push(req.prompt);
+        const issue = req.prompt.includes('Issue #1856') ? 1856 : 1857;
+        return {
+          result: {
+            runId: `split-${issue}`,
+            status: 'ok',
+            verdict: null,
+            head: null,
+            artifacts: [],
+            evidence: [evidenceFor(`Child ${issue}`)],
+            usage: null,
+          },
+          retryable: false,
+          tokens: { input: 1, output: 1, thinking: 0, cacheRead: 0, total: 2 },
+        };
+      },
+    },
+    worktree: tmpdir(),
+    inbox: Object.assign(Object.create(null), {
+      hasPending() {
+        return false;
+      },
+      enqueue(input) {
+        enqueued.push(input);
+        return input;
+      },
+    }),
+    slug: 'null-proto',
+  }));
+  assert.equal(filed, 2);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /Issue #1856/);
+  assert.match(prompts[0], /Null proto issue/);
+  assert.match(prompts[1], /Issue #1857/);
+  assert.equal(prompts[1].endsWith('\n\n\n\n'), true);
+  assert.doesNotMatch(prompts[1], /title getter|body getter/);
+  assert.equal(created.length, 2);
+  assert.match(created[0].body, /Parent: #1856/);
+  assert.match(created[0].body, /Acceptance: npm test passes/);
+  assert.deepEqual(removed, [
+    { issueNumber: 1856, labels: ['SS:GO'] },
+    { issueNumber: 1857, labels: ['rt:go'] },
+  ]);
+
+  const askForge = {
+    async listIssues() {
+      return [{
+        state: 'open',
+        number: 1858,
+        labels: ['SS:REQUIREMENT', 'ss:go'],
+        title: 'Need a choice',
+        body: 'Ask first',
+      }];
+    },
+    async createIssue() {
+      throw new Error('createIssue should not run for ask');
+    },
+    async removeLabels() {
+      throw new Error('removeLabels should not run for ask');
+    },
+    async comment(issue, body) {
+      comments.length = 0;
+      comments.push({ issue, body });
+    },
+    async addLabels(issue, labels) {
+      labelsAdded.length = 0;
+      labelsAdded.push({ issue, labels });
+    },
+  };
+  const asked = await splitOpenRequirements({
+    config,
+    forge: askForge,
+    harness: {
+      async run() {
+        return {
+          result: {
+            runId: 'split-ask',
+            status: 'ok',
+            verdict: null,
+            head: null,
+            artifacts: [],
+            evidence: [JSON.stringify({
+              children: [],
+              ask: { question: 'Proceed?', options: ['yes', 'no'], default: 'yes', timeout: '1h' },
+            })],
+            usage: null,
+          },
+          retryable: false,
+          tokens: { input: 1, output: 1, thinking: 0, cacheRead: 0, total: 2 },
+        };
+      },
+    },
+    worktree: tmpdir(),
+    inbox: {
+      hasPending() {
+        return false;
+      },
+      enqueue(input) {
+        enqueued.push(input);
+        return input;
+      },
+    },
+    slug: 'ask-still-works',
+  });
+  assert.equal(asked, 0);
+  assert.equal(comments.at(-1).issue, 1858);
+  assert.match(comments.at(-1).body, /Proceed\?/);
+  assert.deepEqual(labelsAdded.at(-1), { issue: 1858, labels: ['ss:ask'] });
+  assert.equal(enqueued.at(-1).slug, 'ask-still-works');
+
+  let pendingCreates = 0;
+  const pendingFiled = await splitOpenRequirements({
+    config,
+    forge: {
+      async listIssues() {
+        return [
+          { state: 'open', number: 1859, labels: ['ss:requirement', 'ss:go'], title: 'Pending', body: 'skip' },
+          { state: 'open', number: 1860, labels: ['ss:requirement', 'ss:go'], title: 'Throwing pending', body: 'skip' },
+        ];
+      },
+      async createIssue() {
+        pendingCreates += 1;
+      },
+      async removeLabels() {
+        throw new Error('removeLabels should not run');
+      },
+    },
+    harness: {
+      async run() {
+        throw new Error('pending issues should not run');
+      },
+    },
+    worktree: tmpdir(),
+    inbox: {
+      hasPending(issue) {
+        if (issue === 1860) throw new Error('hasPending failed');
+        return issue === 1859;
+      },
+    },
+  });
+  assert.equal(pendingFiled, 0);
+  assert.equal(pendingCreates, 0);
+
+  const outcomes = [null, undefined, 'bad', { result: null }, { result: 'nope' }];
+  const hostileOutcome = {};
+  Object.defineProperty(hostileOutcome, 'result', {
+    enumerable: true,
+    get() {
+      throw new Error('result getter');
+    },
+  });
+  outcomes.push(hostileOutcome);
+  const statusBomb = { retryable: false, tokens: null };
+  const statusResult = {};
+  Object.defineProperty(statusResult, 'status', {
+    enumerable: true,
+    get() {
+      throw new Error('status getter');
+    },
+  });
+  statusResult.evidence = [evidenceFor('Should not file')];
+  statusBomb.result = statusResult;
+  outcomes.push(statusBomb);
+  let outcomeCalls = 0;
+  const guarded = await splitOpenRequirements({
+    config,
+    forge: {
+      async listIssues() {
+        return outcomes.map((_, index) => ({
+          state: 'open',
+          number: 1900 + index,
+          labels: ['ss:requirement', 'ss:go'],
+          title: `Outcome ${index}`,
+          body: 'guard me',
+        }));
+      },
+      async createIssue() {
+        throw new Error('createIssue should not run for malformed outcome');
+      },
+      async removeLabels() {
+        throw new Error('removeLabels should not run for malformed outcome');
+      },
+    },
+    harness: {
+      async run() {
+        const next = outcomes[outcomeCalls];
+        outcomeCalls += 1;
+        return next;
+      },
+    },
+    worktree: tmpdir(),
+  });
+  assert.equal(guarded, 0);
+  assert.equal(outcomeCalls, outcomes.length);
+
+  const inheritedStatus = await withInherited({ status: 'ok' }, () => splitOpenRequirements({
+    config,
+    forge: {
+      async listIssues() {
+        return [{
+          state: 'open',
+          number: 1910,
+          labels: ['ss:requirement', 'ss:go'],
+          title: 'Inherited status',
+          body: 'do not file',
+        }];
+      },
+      async createIssue() {
+        throw new Error('inherited status must not file');
+      },
+      async removeLabels() {
+        throw new Error('inherited status must not remove labels');
+      },
+    },
+    harness: {
+      async run() {
+        return {
+          result: {
+            evidence: [evidenceFor('Inherited status child')],
+          },
+          retryable: false,
+          tokens: null,
+        };
+      },
+    },
+    worktree: tmpdir(),
+  }));
+  assert.equal(inheritedStatus, 0);
 });
