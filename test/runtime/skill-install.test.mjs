@@ -5,7 +5,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { IN_REPO_DIR } from '../../runtime/project-paths.ts';
-import { installSkill, missingDirs, readManifest, uninstallSkill } from '../../runtime/skill-install.ts';
+import { installSkill, missingDirs, readManifest, SHIPPED, uninstallSkill } from '../../runtime/skill-install.ts';
 
 const MANIFEST_REL = join('.claude/skills/roundtable-work', `${IN_REPO_DIR}-manifest.json`);
 
@@ -507,7 +507,7 @@ test('installSkill rejects blank, non-string, and NUL shipped.thinDir before tou
     }
     await assert.rejects(
       () => installSkill({ skillRoot, shipped: null }),
-      (err) => err instanceof TypeError && /shipped\.thinDir/.test(err.message),
+      (err) => err instanceof TypeError && /shipped must be a plain object/.test(err.message),
     );
     assert.equal(existsSync(skillRoot), false);
     assert.equal(existsSync(join(agentsDir, 'rt-worker.md')), true);
@@ -564,3 +564,256 @@ test('uninstallSkill rejects NUL and whitespace-only manifest entries without de
     }
   }
 });
+
+test('SHIPPED is a frozen null-prototype object', () => {
+  assert.equal(Object.getPrototypeOf(SHIPPED), null);
+  assert.equal(Object.isFrozen(SHIPPED), true);
+  assert.deepEqual(Object.keys(SHIPPED).sort(), ['agentsDir', 'solostewardDir', 'thinDir']);
+  for (const key of ['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__']) {
+    assert.equal(Object.hasOwn(SHIPPED, key), false, key);
+    assert.equal(key in SHIPPED, false, key);
+    assert.equal(SHIPPED[key], undefined, key);
+  }
+  for (const key of ['thinDir', 'agentsDir', 'solostewardDir']) {
+    assert.equal(typeof SHIPPED[key], 'string', key);
+    assert.ok(SHIPPED[key].trim().length > 0, key);
+    assert.equal(SHIPPED[key].includes('\0'), false, key);
+  }
+  assert.throws(() => {
+    SHIPPED.thinDir = 'mutated';
+  }, TypeError);
+  assert.throws(() => {
+    SHIPPED.extra = 'x';
+  }, TypeError);
+  assert.match(SHIPPED.thinDir, /roundtable-work/);
+  assert.match(SHIPPED.solostewardDir, /solosteward/);
+});
+
+test('missingDirs trims non-blank dirs and rejects a non-function exists callback', () => {
+  const root = resolve('/');
+  const target = join(root, 'no-such-skill-install', 'child');
+  const seen = [];
+  const dirs = missingDirs(`  ${target}  `, (path) => {
+    seen.push(path);
+    return false;
+  });
+  assert.deepEqual(dirs, [root, join(root, 'no-such-skill-install'), target]);
+  assert.equal(seen[0], target);
+  assert.equal(seen.includes(`  ${target}  `), false);
+
+  assert.deepEqual(missingDirs('   ', undefined), []);
+  assert.deepEqual(missingDirs(Symbol('dir')), []);
+
+  const badExists = [null, 0, 1, false, true, '', 'fn', {}, [], Symbol('exists'), Object.create(null), 1n, new Date(), new Map()];
+  for (const exists of badExists) {
+    assert.throws(
+      () => missingDirs(target, exists),
+      (err) => err instanceof TypeError && /exists callback must be a function/.test(err.message) && !/is not a function/.test(err.message),
+      `expected exists rejection for ${typeof exists}`,
+    );
+    assert.throws(
+      () => missingDirs(null, exists),
+      (err) => err instanceof TypeError && /exists callback must be a function/.test(err.message),
+    );
+  }
+});
+
+test('missingDirs ignores Symbol, bigint, null-prototype, and non-string dirs without calling exists', () => {
+  const badDirs = [Symbol('dir'), 1n, Object.create(null), new Date(), new Map(), /x/, () => '/tmp'];
+  for (const dir of badDirs) {
+    let called = false;
+    assert.deepEqual(
+      missingDirs(dir, () => {
+        called = true;
+        return false;
+      }),
+      [],
+    );
+    assert.equal(called, false);
+  }
+});
+
+test('installSkill and uninstallSkill reject non-plain options and accept null-prototype objects', async () => {
+  const badOptions = [new Date(), new Map(), new RegExp('x'), Object.create({ skillRoot: '/tmp' }), () => ({})];
+  await withTempRoot(async (base) => {
+    for (const options of badOptions) {
+      await assert.rejects(
+        () => installSkill(options),
+        (err) => err instanceof TypeError && /installSkill options must be a plain object/.test(err.message),
+      );
+      await assert.rejects(
+        () => uninstallSkill(options),
+        (err) => err instanceof TypeError && /uninstallSkill options must be a plain object/.test(err.message),
+      );
+    }
+    assert.deepEqual(await readdir(base), []);
+
+    const skillRoot = join(base, 'project');
+    const thinDir = join(base, 'thin');
+    const agentsDir = join(base, 'agents');
+    await mkdir(thinDir, { recursive: true });
+    await mkdir(agentsDir, { recursive: true });
+    await writeFile(join(thinDir, 'SKILL.md'), 'skill\n');
+
+    const installOpts = Object.create(null);
+    installOpts.skillRoot = skillRoot;
+    installOpts.shipped = Object.assign(Object.create(null), { thinDir, agentsDir });
+    await installSkill(installOpts);
+    assert.equal(await readFile(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md'), 'utf8'), 'skill\n');
+
+    const uninstallOpts = Object.create(null);
+    uninstallOpts.skillRoot = `  ${skillRoot}  `;
+    const removed = await uninstallSkill(uninstallOpts);
+    assert.ok(removed.removed.length > 0);
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+  });
+});
+
+test('installSkill rejects non-plain, Symbol, blank, and NUL shipped paths before filesystem writes', async () => {
+  const nonPlain = [new Date(), new Map(), /thin/, ['thin'], Object.create({ thinDir: '/tmp' }), () => '/tmp'];
+  const badPaths = [undefined, null, 0, 1, 1n, false, true, {}, [], '', '   ', '\t', '\0', 'bad\0path', ' \0 ', Symbol('path'), new Date(), Object.create(null)];
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const thinDir = join(base, 'thin');
+    const agentsDir = join(base, 'agents');
+    const primaryDir = join(base, 'primary');
+    await mkdir(thinDir, { recursive: true });
+    await mkdir(agentsDir, { recursive: true });
+    await mkdir(primaryDir, { recursive: true });
+    await writeFile(join(thinDir, 'SKILL.md'), 'skill\n');
+    await writeFile(join(agentsDir, 'rt-worker.md'), 'agent\n');
+    await writeFile(join(primaryDir, 'SKILL.md'), 'primary\n');
+
+    for (const shipped of [null, 1, 'shipped', Symbol('shipped'), 1n, ...nonPlain]) {
+      await assert.rejects(
+        () => installSkill({ skillRoot, shipped }),
+        (err) => err instanceof TypeError && /shipped must be a plain object/.test(err.message) && err.code !== 'ERR_INVALID_ARG_TYPE',
+      );
+      assert.equal(existsSync(skillRoot), false);
+    }
+
+    for (const value of badPaths) {
+      const label = typeof value === 'symbol' ? value.toString() : typeof value;
+      await assert.rejects(
+        () => installSkill({ skillRoot, shipped: { thinDir: value, agentsDir } }),
+        (err) => err instanceof TypeError && /shipped\.thinDir/.test(err.message) && err.code !== 'ERR_INVALID_ARG_TYPE' && err.code !== 'ERR_INVALID_ARG_VALUE',
+        `thinDir ${label}`,
+      );
+      if (value !== undefined) {
+        await assert.rejects(
+          () => installSkill({ skillRoot, withAgents: true, shipped: { thinDir, agentsDir: value } }),
+          (err) => err instanceof TypeError && /shipped\.agentsDir/.test(err.message) && err.code !== 'ERR_INVALID_ARG_TYPE',
+          `agentsDir ${label}`,
+        );
+        await assert.rejects(
+          () => installSkill({ skillRoot, withAgents: false, shipped: { thinDir, agentsDir: value } }),
+          (err) => err instanceof TypeError && /shipped\.agentsDir/.test(err.message),
+          `defined agentsDir ${label}`,
+        );
+        await assert.rejects(
+          () => installSkill({ skillRoot, shipped: { thinDir, agentsDir, solostewardDir: value } }),
+          (err) => err instanceof TypeError && /shipped\.solostewardDir/.test(err.message) && err.code !== 'ERR_INVALID_ARG_TYPE',
+          `solostewardDir ${label}`,
+        );
+      }
+      assert.equal(existsSync(skillRoot), false);
+    }
+
+    await assert.rejects(
+      () => installSkill({ skillRoot, withAgents: true, shipped: { thinDir } }),
+      (err) => err instanceof TypeError && /shipped\.agentsDir/.test(err.message),
+    );
+    assert.equal(existsSync(skillRoot), false);
+    assert.equal(existsSync(join(thinDir, 'SKILL.md')), true);
+    assert.equal(existsSync(join(agentsDir, 'rt-worker.md')), true);
+  });
+});
+
+test('installSkill trims shipped paths and installs from null-prototype shipped maps', async () => {
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const thinDir = join(base, 'thin');
+    const agentsDir = join(base, 'agents');
+    const primaryDir = join(base, 'primary');
+    await mkdir(thinDir, { recursive: true });
+    await mkdir(agentsDir, { recursive: true });
+    await mkdir(primaryDir, { recursive: true });
+    await writeFile(join(thinDir, 'SKILL.md'), 'skill\n');
+    await writeFile(join(agentsDir, 'rt-worker.md'), 'agent\n');
+    await writeFile(join(primaryDir, 'SKILL.md'), 'primary\n');
+
+    const shipped = Object.create(null);
+    shipped.thinDir = `  ${thinDir}  `;
+    shipped.agentsDir = `\n${agentsDir}\t`;
+    shipped.solostewardDir = ` ${primaryDir} `;
+    await installSkill({ skillRoot: `  ${skillRoot}  `, withAgents: true, shipped });
+    assert.equal(await readFile(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md'), 'utf8'), 'skill\n');
+    assert.equal(await readFile(join(skillRoot, '.claude/skills/solosteward/SKILL.md'), 'utf8'), 'primary\n');
+    assert.equal(await readFile(join(skillRoot, '.claude/agents/rt-worker.md'), 'utf8'), 'agent\n');
+
+    await uninstallSkill(Object.assign(Object.create(null), { skillRoot }));
+    assert.equal(existsSync(join(skillRoot, '.claude')), false);
+    assert.equal(existsSync(skillRoot), true);
+  });
+});
+
+test('installSkill allows omitted agentsDir when withAgents is not set', async () => {
+  await withTempRoot(async (base) => {
+    const skillRoot = join(base, 'project');
+    const thinDir = join(base, 'thin');
+    await mkdir(thinDir, { recursive: true });
+    await writeFile(join(thinDir, 'SKILL.md'), 'skill\n');
+    const shipped = Object.create(null);
+    shipped.thinDir = thinDir;
+    await installSkill({ skillRoot, shipped });
+    assert.equal(existsSync(join(skillRoot, '.claude/skills/roundtable-work/SKILL.md')), true);
+    assert.equal(existsSync(join(skillRoot, '.claude/agents')), false);
+    await uninstallSkill({ skillRoot });
+  });
+});
+
+test('readManifest and uninstallSkill guard throwing getters and non-Error property reads', async () => {
+  const hostileInstall = {};
+  Object.defineProperty(hostileInstall, 'skillRoot', {
+    get() {
+      throw Symbol('root');
+    },
+  });
+  await assert.rejects(
+    () => installSkill(hostileInstall),
+    (err) => err instanceof TypeError && /skillRoot is malformed/.test(err.message) && /Symbol\(root\)/.test(err.message),
+  );
+
+  const hostileShipped = Object.create(null);
+  hostileShipped.skillRoot = '/tmp/skill-install-hostile';
+  Object.defineProperty(hostileShipped, 'shipped', {
+    get() {
+      throw null;
+    },
+  });
+  await assert.rejects(
+    () => installSkill(hostileShipped),
+    (err) => err instanceof TypeError && /shipped is malformed/.test(err.message),
+  );
+
+  await withTempRoot(async (root) => {
+    const manifestPath = join(root, MANIFEST_REL);
+    await mkdir(manifestPath, { recursive: true });
+    await assert.rejects(
+      () => readManifest(root),
+      (err) => err instanceof Error && err.code === 'EISDIR' && typeof err.message === 'string',
+    );
+  });
+
+  const hostileUninstall = Object.create(null);
+  Object.defineProperty(hostileUninstall, 'skillRoot', {
+    get() {
+      throw Object.create(null);
+    },
+  });
+  await assert.rejects(
+    () => uninstallSkill(hostileUninstall),
+    (err) => err instanceof TypeError && /skillRoot is malformed/.test(err.message) && /\[object Object\]/.test(err.message),
+  );
+});
+
