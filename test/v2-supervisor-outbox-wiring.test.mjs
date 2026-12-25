@@ -812,7 +812,7 @@ test('loadWebhookAdapters and createDefaultOutboxSink reject bad home and trim p
       JSON.stringify({ channels: { slack: 'https://hooks.example.com/slack' } }),
     );
 
-    for (const bad of [undefined, null, 1, false, '', '   ', '\t\n', '\0', ' \0 ', `ok\0`, [], {}, new Date()]) {
+    for (const bad of [undefined, null, 1, false, '', '   ', '\t\n', '\0', ' \0 ', `ok\0`, [], {}, new Date(), Symbol('home'), Object.create(null)]) {
       await assert.rejects(() => loadWebhookAdapters(bad, {}, {}), assertHomeTypeError);
       assert.throws(() => createDefaultOutboxSink(bad, {}), assertHomeTypeError);
     }
@@ -838,7 +838,7 @@ test('loadWebhookAdapters and createDefaultOutboxSink reject bad home and trim p
 test('loadWebhookAdapters and createDefaultOutboxSink reject null and non-plain options', async () => {
   const home = mkdtempSync(join(tmpdir(), 'rt-outbox-options-guard-'));
   try {
-    const badOptions = [null, 1, 'opts', true, [], new Date(), /re/, new Map(), new Set(), () => {}];
+    const badOptions = [null, 1, 'opts', true, [], new Date(), /re/, new Map(), new Set(), () => {}, Symbol('opts')];
     for (const options of badOptions) {
       await assert.rejects(() => loadWebhookAdapters(home, {}, options), assertOptionsTypeError);
       assert.throws(() => createDefaultOutboxSink(home, options), assertOptionsTypeError);
@@ -880,7 +880,7 @@ test('loadWebhookAdapters treats bad env as empty, ignores inherited urls, and d
       createdAt: new Date(0).toISOString(),
     };
 
-    for (const env of [null, 1, 'env', true, [], new Date(), /re/, new Map(), new Set()]) {
+    for (const env of [null, 1, 'env', true, [], new Date(), /re/, new Map(), new Set(), Symbol('env'), Object.create(null)]) {
       const adapters = await loadWebhookAdapters(home, env, { fetch });
       assert.equal(adapters.default, undefined);
     }
@@ -1103,6 +1103,363 @@ if (!notes.some((line) => line.includes('channel nil') && line.includes('[object
 if (notes.some((line) => /[\\r\\n]/.test(line))) {
   console.error('note was not one line');
   process.exit(1);
+}
+console.log('ok');
+`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('createDefaultOutboxSink rejects non-function options.now including Symbol and Object.create(null)', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-now-guard-'));
+  try {
+    const badNow = [
+      null,
+      1,
+      0,
+      false,
+      '',
+      'now',
+      Symbol('now'),
+      Object.create(null),
+      [],
+      new Date(),
+      /re/,
+      new Map(),
+      { call: true },
+    ];
+    for (const now of badNow) {
+      assert.throws(() => createDefaultOutboxSink(home, { now }), (err) => {
+        assert.equal(err instanceof TypeError, true);
+        assert.equal(err.message, 'options.now must be a function');
+        return true;
+      });
+      assert.equal(existsSync(outboxPath(home)), false);
+    }
+
+    const sink = createDefaultOutboxSink(home, {
+      now: () => 1_700_000_000_000,
+      onNote: 'still-ignored',
+    });
+    sink.enqueue({ id: 'n-now', channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+    assert.equal(openOutbox(outboxPath(home)).get('n-now')?.createdAt, new Date(1_700_000_000_000).toISOString());
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('malformed supervisor values do not throw and stay on the default outbox', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-bad-supervisor-'));
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({ channels: { slack: 'https://hooks.example.com/default-slack' } }),
+    );
+    const opsConfigPath = supervisorConfigPath(home, 'ops');
+    mkdirSync(join(opsConfigPath, '..'), { recursive: true });
+    writeFileSync(
+      opsConfigPath,
+      JSON.stringify({ channels: { ops: 'https://hooks.example.com/ops' } }),
+    );
+
+    const supervisors = [Symbol('ops'), Object.create(null), 'ops\0', '\0', ' \0ops ', 1, null, false];
+    for (let i = 0; i < supervisors.length; i += 1) {
+      const supervisor = supervisors[i];
+      const adapters = await loadWebhookAdapters(home, {}, { supervisor });
+      assert.ok(adapters.slack);
+      assert.equal(adapters.ops, undefined);
+      const sink = createDefaultOutboxSink(home, {
+        supervisor,
+        now: () => 1_700_000_000_000,
+      });
+      const id = `n-bad-sup-${i}`;
+      sink.enqueue({ id, channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+      assert.equal(openOutbox(outboxPath(home)).get(id)?.status, 'pending');
+      assert.equal(existsSync(outboxPath(home, 'ops')), false);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('createDefaultOutboxSink snapshots options so later mutations do not affect flush', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-option-snapshot-'));
+  const calls = [];
+  const notes = [];
+  const mutatedNotes = [];
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          slack: 'https://hooks.example.com/slack',
+          broken: 'not-a-valid-url',
+        },
+      }),
+    );
+    const opsConfigPath = supervisorConfigPath(home, 'ops');
+    mkdirSync(join(opsConfigPath, '..'), { recursive: true });
+    writeFileSync(
+      opsConfigPath,
+      JSON.stringify({ channels: { ops: 'https://hooks.example.com/ops' } }),
+    );
+
+    const options = {
+      supervisor: 'ops',
+      env: { SOLOSTEWARD_WEBHOOK_URL: 'https://hooks.example.com/from-env' },
+      now: () => 1_700_000_000_000,
+      timeoutMs: 25,
+      fetch: async (url) => {
+        calls.push(url);
+        return { ok: false, status: 500 };
+      },
+      onNote: (line) => {
+        notes.push(line);
+      },
+    };
+    const sink = createDefaultOutboxSink(home, options);
+    options.supervisor = 'other';
+    options.env = { SOLOSTEWARD_WEBHOOK_URL: 'https://hooks.example.com/mutated' };
+    options.now = () => 9;
+    options.timeoutMs = -1;
+    options.fetch = async () => {
+      throw new Error('mutated fetch');
+    };
+    options.onNote = (line) => {
+      mutatedNotes.push(line);
+    };
+
+    sink.enqueue({ id: 'n-ops', channel: 'ops', kind: 'ask', payload: { issue: 1 } });
+    sink.enqueue({ id: 'n-fallback', channel: 'telegram', kind: 'ask', payload: { issue: 2 } });
+    const res = await sink.flush();
+    assert.deepEqual(res.retried.sort(), ['n-fallback', 'n-ops']);
+    assert.deepEqual(calls.sort(), [
+      'https://hooks.example.com/from-env',
+      'https://hooks.example.com/ops',
+    ]);
+    assert.equal(openOutbox(outboxPath(home, 'ops')).get('n-ops')?.lastAttemptAt, new Date(1_700_000_000_000).toISOString());
+    assert.ok(notes.some((line) => line.includes('n-ops')));
+    assert.deepEqual(mutatedNotes, []);
+    assert.equal(existsSync(outboxPath(home)), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('throwing getters and proxies on options and env are missing values', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-throwing-getters-'));
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({ channels: { slack: 'https://hooks.example.com/slack' } }),
+    );
+    const opsConfigPath = supervisorConfigPath(home, 'ops');
+    mkdirSync(join(opsConfigPath, '..'), { recursive: true });
+    writeFileSync(
+      opsConfigPath,
+      JSON.stringify({ channels: { ops: 'https://hooks.example.com/ops' } }),
+    );
+
+    const env = {};
+    Object.defineProperty(env, 'SOLOSTEWARD_WEBHOOK_URL', {
+      enumerable: true,
+      get() {
+        throw new Error('solo getter');
+      },
+    });
+    Object.defineProperty(env, 'ROUNDTABLE_WEBHOOK_URL', {
+      enumerable: true,
+      get() {
+        throw new Error('round getter');
+      },
+    });
+    const options = {};
+    for (const key of ['fetch', 'timeoutMs', 'supervisor', 'onNote', 'now', 'env']) {
+      Object.defineProperty(options, key, {
+        enumerable: true,
+        get() {
+          throw new Error(`${key} getter`);
+        },
+      });
+    }
+
+    const adapters = await loadWebhookAdapters(home, env, options);
+    assert.ok(adapters.slack);
+    assert.equal(adapters.ops, undefined);
+    assert.equal(adapters.default, undefined);
+
+    const sink = createDefaultOutboxSink(home, options);
+    sink.enqueue({ id: 'n-throw', channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+    assert.equal(openOutbox(outboxPath(home)).get('n-throw')?.status, 'pending');
+
+    const proxy = new Proxy({}, {
+      get() {
+        throw new Error('get');
+      },
+      getOwnPropertyDescriptor() {
+        throw new Error('desc');
+      },
+    });
+    const proxyAdapters = await loadWebhookAdapters(home, proxy, proxy);
+    assert.ok(proxyAdapters.slack);
+    assert.equal(proxyAdapters.default, undefined);
+    assert.doesNotThrow(() => createDefaultOutboxSink(home, proxy));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('inherited option, env, and config properties cannot configure webhooks', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-outbox-inherited-'));
+  try {
+    mkdirSync(dataRoot(home), { recursive: true });
+    writeFileSync(
+      join(dataRoot(home), 'supervisor.json'),
+      JSON.stringify({
+        channels: {
+          slack: { url: 'https://hooks.example.com/own-slack' },
+          bare: {},
+          broken: 'not-a-valid-url',
+        },
+        webhookUrl: 'https://hooks.example.com/own-webhook',
+      }),
+    );
+    const opsConfigPath = supervisorConfigPath(home, 'ops');
+    mkdirSync(join(opsConfigPath, '..'), { recursive: true });
+    writeFileSync(
+      opsConfigPath,
+      JSON.stringify({ channels: { ops: 'https://hooks.example.com/ops' } }),
+    );
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, '../runtime/supervisor-outbox.ts')).href;
+    const code = `
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createDefaultOutboxSink, loadWebhookAdapters } from ${JSON.stringify(moduleUrl)};
+const home = ${JSON.stringify(home)};
+const inheritedNotes = [];
+delete process.env.SOLOSTEWARD_WEBHOOK_URL;
+delete process.env.ROUNDTABLE_WEBHOOK_URL;
+const keys = ['fetch', 'timeoutMs', 'supervisor', 'onNote', 'now', 'env', 'url', 'headers', 'webhookUrl', 'outbox', 'channels', 'SOLOSTEWARD_WEBHOOK_URL', 'ROUNDTABLE_WEBHOOK_URL'];
+const previous = new Map();
+for (const key of keys) previous.set(key, Object.getOwnPropertyDescriptor(Object.prototype, key));
+Object.defineProperty(Object.prototype, 'fetch', { value: 'inherited-fetch', configurable: true });
+Object.defineProperty(Object.prototype, 'timeoutMs', { value: 1, configurable: true });
+Object.defineProperty(Object.prototype, 'supervisor', { value: 'ops', configurable: true });
+Object.defineProperty(Object.prototype, 'onNote', { value: () => inheritedNotes.push('inherited'), configurable: true });
+Object.defineProperty(Object.prototype, 'now', { value: 1, configurable: true });
+Object.defineProperty(Object.prototype, 'env', {
+  value: { SOLOSTEWARD_WEBHOOK_URL: 'https://inherited.example/env' },
+  configurable: true,
+});
+Object.defineProperty(Object.prototype, 'url', { value: 'https://inherited.example/url', configurable: true });
+Object.defineProperty(Object.prototype, 'headers', { value: { 'x-inherited': 'nope' }, configurable: true });
+Object.defineProperty(Object.prototype, 'webhookUrl', { value: 'https://inherited.example/webhook', configurable: true });
+Object.defineProperty(Object.prototype, 'outbox', {
+  value: { webhookUrl: 'https://inherited.example/outbox', channels: { inherited: 'https://inherited.example/ch' } },
+  configurable: true,
+});
+Object.defineProperty(Object.prototype, 'channels', {
+  value: { proto: 'https://inherited.example/proto' },
+  configurable: true,
+});
+Object.defineProperty(Object.prototype, 'SOLOSTEWARD_WEBHOOK_URL', {
+  value: 'https://inherited.example/solo',
+  configurable: true,
+});
+Object.defineProperty(Object.prototype, 'ROUNDTABLE_WEBHOOK_URL', {
+  value: 'https://inherited.example/round',
+  configurable: true,
+});
+try {
+  const calls = [];
+  const adapters = await loadWebhookAdapters(home, {}, {
+    fetch: async (url, init) => {
+      calls.push({ url, headers: init.headers });
+      return { ok: true, status: 200 };
+    },
+  });
+  if (!adapters.slack || adapters.bare || adapters.proto || adapters.inherited || adapters.ops || !adapters.default) {
+    console.error('inherited config leaked', Object.keys(adapters));
+    process.exit(1);
+  }
+  if (inheritedNotes.length !== 0) {
+    console.error('inherited onNote was called', inheritedNotes);
+    process.exit(1);
+  }
+  const entry = {
+    id: 'e1',
+    channel: 'slack',
+    kind: 'ask',
+    payload: {},
+    status: 'pending',
+    attempts: 0,
+    createdAt: new Date(0).toISOString(),
+  };
+  await adapters.slack.send(entry);
+  await adapters.default.send({ ...entry, id: 'e2', channel: 'default' });
+  if (calls[0].url !== 'https://hooks.example.com/own-slack' || calls[0].headers['x-inherited']) {
+    console.error('slack adapter used inherited fields', calls[0]);
+    process.exit(1);
+  }
+  if (calls[1].url !== 'https://hooks.example.com/own-webhook') {
+    console.error('own webhookUrl lost to inherited value', calls[1]);
+    process.exit(1);
+  }
+  const envCalls = [];
+  const envAdapters = await loadWebhookAdapters(home, {}, {
+    fetch: async (url) => {
+      envCalls.push(url);
+      return { ok: true, status: 200 };
+    },
+  });
+  await envAdapters.default.send(entry);
+  if (envCalls.at(-1) !== 'https://hooks.example.com/own-webhook') {
+    console.error('inherited env url replaced own webhookUrl', envCalls);
+    process.exit(1);
+  }
+  const sinkCalls = [];
+  const sink = createDefaultOutboxSink(home, {
+    fetch: async (url) => {
+      sinkCalls.push(url);
+      return { ok: true, status: 200 };
+    },
+  });
+  sink.enqueue({ id: 'n-own', channel: 'slack', kind: 'ask', payload: { issue: 1 } });
+  sink.enqueue({ id: 'n-missing', channel: 'missing', kind: 'ask', payload: { issue: 3 } });
+  const flushed = await sink.flush();
+  if (flushed.delivered.slice().sort().join(',') !== 'n-missing,n-own' || inheritedNotes.length !== 0) {
+    console.error('inherited options affected sink', flushed, inheritedNotes, sinkCalls);
+    process.exit(1);
+  }
+  if (sinkCalls.some((url) => String(url).includes('inherited.example'))) {
+    console.error('sink used inherited webhook', sinkCalls);
+    process.exit(1);
+  }
+  const throwing = {};
+  Object.defineProperty(throwing, 'env', { get() { throw new Error('env getter'); } });
+  Object.defineProperty(throwing, 'now', { get() { throw new Error('now getter'); } });
+  Object.defineProperty(throwing, 'fetch', { get() { throw new Error('fetch getter'); } });
+  const empty = mkdtempSync(join(tmpdir(), 'rt-outbox-throwing-'));
+  const throwingSink = createDefaultOutboxSink(empty, throwing);
+  throwingSink.enqueue({ id: 'n-skip', channel: 'missing', kind: 'ask', payload: { issue: 2 } });
+  const skipped = await throwingSink.flush();
+  if (skipped.skipped.join(',') !== 'n-skip') {
+    console.error('throwing option getters escaped', skipped);
+    process.exit(1);
+  }
+} finally {
+  for (const key of keys) {
+    const descriptor = previous.get(key);
+    if (descriptor) Object.defineProperty(Object.prototype, key, descriptor);
+    else delete Object.prototype[key];
+  }
 }
 console.log('ok');
 `;
