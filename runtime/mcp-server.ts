@@ -556,11 +556,18 @@ async function resolveOptionalSupervisor(
   return assertSafeSupervisorName(raw);
 }
 
+function probeNow(now: McpServerOptions['now']): void {
+  // Status formatting swallows clock throws. Probe here so tool errors still
+  // redact home and format Symbol or null-prototype throws.
+  if (typeof now === 'function') now();
+}
+
 async function callStatusTool(
   args: Record<string, unknown>,
   opts: McpServerOptions,
 ): Promise<McpToolResult> {
   const supervisor = await resolveOptionalSupervisor(args, opts.supervisor);
+  probeNow(opts.now);
   const { formatRegistryStatus } = await import('./supervisor.ts');
   const status = await formatRegistryStatus(opts.home, {
     now: opts.now,
