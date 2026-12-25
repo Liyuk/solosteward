@@ -5,7 +5,7 @@ import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 
-import { createGitClient } from '../../runtime/git-github.ts';
+import { assertLanePush, createGitClient } from '../../runtime/git-github.ts';
 
 function git(args, cwd) {
   return execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' });
@@ -375,4 +375,255 @@ test('pushBranch trims the branch, refuses a padded default, rejects unsafe name
   assert.ok(pushes.some((args) => args.includes('HEAD:refs/heads/ss/24')));
   assert.ok(pushes.some((args) => args.includes('HEAD:refs/heads/ss/25')));
   assert.equal(pushes.some((args) => args.some((arg) => /refs\/heads\/\s/.test(arg) || arg.includes('refs/heads/  '))), false);
+});
+
+const NON_STRINGS = [undefined, null, 1, 1.5, true, false, 1n, Symbol('value'), Object.create(null), [], {}, new Date()];
+const BAD_PATHS = [undefined, null, '', '   ', '\t\n', '\0', 'bad\0path', Symbol('wt'), 1, true, false, 1n, Object.create(null), [], {}];
+const BAD_BRANCHES = [
+  undefined,
+  null,
+  '',
+  '   ',
+  '\t',
+  '-ss/1',
+  '--force',
+  ' ss/1',
+  'ss/1 ',
+  'ss/1 extra',
+  'ss/1\nss',
+  'ss/1\0',
+  'ss/1\u007f',
+  'ss/1\u0085',
+  Symbol('ss/1'),
+  1,
+  true,
+  Object.create(null),
+  [],
+];
+
+function assertNoCoercion(err) {
+  const message = err instanceof Error ? err.message : String(err);
+  assert.equal(message.includes('Cannot convert a Symbol'), false);
+  assert.equal(message.includes('Cannot convert object to primitive'), false);
+  return true;
+}
+
+test('assertLanePush rejects non-strings before regex or equality and keeps lane errors', () => {
+  assert.doesNotThrow(() => assertLanePush('ss/12', 'main'));
+  assert.doesNotThrow(() => assertLanePush('rt/12', 'main'));
+  assert.throws(() => assertLanePush('main', 'main'), /default branch/);
+  assert.throws(() => assertLanePush('', 'main'), /default branch/);
+  assert.throws(() => assertLanePush('feature/42', 'main'), /ss\/<issue> or rt\/<issue>/);
+
+  for (const bad of NON_STRINGS) {
+    assert.throws(() => assertLanePush(bad, 'main'), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /branch and base must be strings/);
+      return assertNoCoercion(err);
+    });
+    assert.throws(() => assertLanePush('ss/12', bad), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /branch and base must be strings/);
+      return assertNoCoercion(err);
+    });
+  }
+});
+
+test('createGitClient rejects malformed opts, paths, and env before creating directories', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ss-git-opts-'));
+  const missing = join(root, 'missing-worktrees');
+  const workspace = join(root, 'ws');
+  mkdirSync(workspace, { recursive: true });
+
+  for (const opts of [undefined, null, 'workspace', 1, true, Symbol('opts'), [], new Date()]) {
+    await assert.rejects(() => createGitClient(opts), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /opts must be a plain object/);
+      return assertNoCoercion(err);
+    });
+  }
+  assert.equal(existsSync(missing), false);
+
+  const nullProto = Object.create(null);
+  nullProto.workspace = '   ';
+  await assert.rejects(() => createGitClient(nullProto), /workspace must be a non-blank string/);
+  for (const workspaceValue of ['', '   ', '\t\n', '\0', 'bad\0ws', Symbol('ws'), 1, Object.create(null), null]) {
+    await assert.rejects(
+      () => createGitClient({ workspace: workspaceValue, worktreesRoot: missing }),
+      /workspace must be a non-blank string without NUL/,
+    );
+  }
+  for (const rootValue of ['', '   ', 'bad\0root', Symbol('root'), 1, null, Object.create(null)]) {
+    await assert.rejects(
+      () => createGitClient({ workspace, worktreesRoot: rootValue }),
+      /worktreesRoot must be a non-blank string without NUL/,
+    );
+  }
+  assert.equal(existsSync(missing), false);
+
+  for (const env of [null, 'PATH=/bin', 1, Symbol('env'), [], ['PATH'], new Map()]) {
+    await assert.rejects(
+      () => createGitClient({ workspace, worktreesRoot: missing, env }),
+      /env must be a plain object/,
+    );
+  }
+  const symbolEnv = { ...process.env, BAD: Symbol('bad') };
+  await assert.rejects(() => createGitClient({ workspace, worktreesRoot: missing, env: symbolEnv }), /env\.BAD must be a string/);
+  const nulEnv = { ...process.env, BAD: 'a\0b' };
+  await assert.rejects(() => createGitClient({ workspace, worktreesRoot: missing, env: nulEnv }), /NUL/);
+  const throwingEnv = { ...process.env };
+  Object.defineProperty(throwingEnv, 'EVIL', {
+    enumerable: true,
+    get() { throw new TypeError('env getter'); },
+  });
+  await assert.rejects(() => createGitClient({ workspace, worktreesRoot: missing, env: throwingEnv }), /env is malformed/);
+  const throwingOpts = {};
+  Object.defineProperty(throwingOpts, 'workspace', {
+    enumerable: true,
+    get() { throw new TypeError('workspace getter'); },
+  });
+  await assert.rejects(() => createGitClient(throwingOpts), /opts\.workspace is malformed/);
+  assert.equal(existsSync(missing), false);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('createGitClient accepts null-prototype opts and env records', async (t) => {
+  const shim = installGitShim(t);
+  const { workspace, worktreesRoot } = makeRepo(t, 'main');
+  const opts = Object.create(null);
+  opts.workspace = workspace;
+  opts.worktreesRoot = worktreesRoot;
+  opts.env = Object.assign(Object.create(null), shim.env);
+  const client = await createGitClient(opts);
+  assert.equal(await client.defaultBranchName(), 'main');
+  const live = await createGitClient({ workspace, worktreesRoot, env: process.env });
+  assert.equal(await live.defaultBranchName(), 'main');
+});
+
+test('ensureWorktree rejects unsafe branch names before git worktree add', async (t) => {
+  const shim = installGitShim(t);
+  const { workspace, worktreesRoot } = makeRepo(t, 'main');
+  const client = await createGitClient({ workspace, worktreesRoot, env: shim.env });
+  const before = shim.calls().length;
+  for (const branch of BAD_BRANCHES) {
+    await assert.rejects(() => client.ensureWorktree(99, branch), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /branch/);
+      return assertNoCoercion(err);
+    });
+  }
+  await assert.rejects(() => client.ensureWorktree(Symbol('99'), 'ss/99'), (err) => {
+    assert.equal(err instanceof TypeError, true);
+    assert.match(err.message, /invalid issue id/);
+    return assertNoCoercion(err);
+  });
+  assert.equal(shim.calls().length, before);
+  assert.equal(existsSync(join(worktreesRoot, '99')), false);
+});
+
+test('worktree path and commit message guards reject malformed inputs before git', async (t) => {
+  const shim = installGitShim(t);
+  const { workspace, worktreesRoot } = makeRepo(t, 'main');
+  const client = await createGitClient({ workspace, worktreesRoot, env: shim.env });
+  const wt = await client.ensureWorktree(30, 'ss/30');
+  const sha = git(['rev-parse', 'HEAD'], wt).trim();
+  const before = shim.calls().length;
+  const calls = [
+    (path) => client.pushBranch('ss/30', path),
+    (path) => client.checkoutHead(path, sha),
+    (path) => client.pushLaneBranch('ss/30', path),
+    (path) => client.updateFromDefault(path),
+    (path) => client.head(path),
+    (path) => client.ahead(path, 'origin/main'),
+    (path) => client.changedFiles(path, 'origin/main'),
+    (path) => client.commitAll(path, 'ok'),
+    (path) => client.diffRange(path, 'origin/main'),
+    (path) => client.status(path),
+    (path) => client.porcelainStatus(path),
+    (path) => client.restoreClean(path),
+  ];
+  for (const path of BAD_PATHS) {
+    for (const call of calls) {
+      await assert.rejects(() => call(path), (err) => {
+        assert.equal(err instanceof TypeError, true);
+        assert.match(err.message, /worktree must be a non-blank string without NUL/);
+        return assertNoCoercion(err);
+      });
+    }
+  }
+  for (const message of ['', '   ', '\t\n', '\0', 'bad\0msg', Symbol('msg'), 1, null, Object.create(null)]) {
+    await assert.rejects(() => client.commitAll(wt, message), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /message must be a non-blank string without NUL/);
+      return assertNoCoercion(err);
+    });
+  }
+  assert.equal(shim.calls().length, before);
+
+  writeFileSync(join(wt, 'noted.txt'), 'note\n');
+  const head = await client.commitAll(wt, 'note: add file');
+  assert.equal(head, git(['rev-parse', 'HEAD'], wt).trim());
+  assert.match(git(['log', '-1', '--format=%s'], wt), /note: add file/);
+});
+
+test('removeWorktree rejects non-string branches without deleting the worktree or coercing Symbol', async (t) => {
+  const { workspace, worktreesRoot } = makeRepo(t, 'main');
+  const client = await createGitClient({ workspace, worktreesRoot });
+  const wt = await client.ensureWorktree(31, 'ss/31');
+  for (const branch of [Symbol('ss/31'), 1, true, Object.create(null), [], {}]) {
+    await assert.rejects(() => client.removeWorktree(31, branch), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /branch must be a string/);
+      return assertNoCoercion(err);
+    });
+  }
+  assert.equal(existsSync(wt), true);
+  await client.removeWorktree(31, '');
+  assert.equal(existsSync(wt), false);
+  assert.doesNotThrow(() => git(['show-ref', '--verify', '--quiet', 'refs/heads/ss/31'], workspace));
+  await assert.rejects(() => client.removeWorktree(Symbol('31')), (err) => {
+    assert.match(err.message, /invalid issue id/);
+    return assertNoCoercion(err);
+  });
+});
+
+test('pruneWorktrees rejects malformed activeIssues and skips non-safe directory names', async (t) => {
+  const { workspace, worktreesRoot } = makeRepo(t, 'main');
+  const client = await createGitClient({ workspace, worktreesRoot });
+  const wt = await client.ensureWorktree(32, 'ss/32');
+  writeFileSync(join(wt, 'merged.txt'), 'merged\n');
+  await client.commitAll(wt, 'feat: merged');
+  git(['merge', '--ff-only', 'ss/32'], workspace);
+  git(['push', 'origin', 'main'], workspace);
+
+  const unsafeNames = ['0', '01', '00', '9007199254740993', '9'.repeat(40)];
+  for (const name of unsafeNames) {
+    const dir = join(worktreesRoot, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'keep'), 'x');
+  }
+  const active = await client.ensureWorktree(33, 'ss/33');
+
+  for (const bad of [undefined, null, [], {}, 'set', 1, Symbol('set'), Object.create(null), new Map()]) {
+    await assert.rejects(() => client.pruneWorktrees(bad), (err) => {
+      assert.equal(err instanceof TypeError, true);
+      assert.match(err.message, /activeIssues must be a Set/);
+      return assertNoCoercion(err);
+    });
+  }
+  const malformed = new Set([33]);
+  malformed.has = () => { throw new TypeError('has failed'); };
+  await assert.rejects(() => client.pruneWorktrees(malformed), /activeIssues is malformed/);
+  const incompatible = Object.create(Set.prototype);
+  await assert.rejects(() => client.pruneWorktrees(incompatible), /activeIssues is malformed/);
+
+  assert.equal(existsSync(wt), true);
+  assert.equal(existsSync(active), true);
+  const removed = await client.pruneWorktrees(new Set([33]));
+  assert.equal(removed, 1);
+  assert.equal(existsSync(wt), false);
+  assert.equal(existsSync(active), true);
+  for (const name of unsafeNames) {
+    assert.equal(existsSync(join(worktreesRoot, name, 'keep')), true);
+  }
 });
