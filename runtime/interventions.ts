@@ -37,10 +37,25 @@ export interface InterventionRecord extends InterventionEntry {
   at: string;
 }
 
+/** Object.prototype or null prototype. Arrays, Date, Map, and RegExp are not plain. */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+/** Own-property read. A throwing getter is a missing field, never an unhandled TypeError. */
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
 }
 
 function requireLedgerDir(name: 'root' | 'stateDir', value: unknown): string {
@@ -50,12 +65,30 @@ function requireLedgerDir(name: 'root' | 'stateDir', value: unknown): string {
   return value.trim();
 }
 
+function resolveStateDir(root: unknown, options: object): string {
+  let hasStateDir = false;
+  let stateDirValue: unknown;
+  try {
+    hasStateDir = Object.hasOwn(options, 'stateDir');
+    if (hasStateDir) stateDirValue = (options as Record<string, unknown>).stateDir;
+  } catch {
+    throw new TypeError('stateDir must be a non-empty string without NUL');
+  }
+  if (!hasStateDir || stateDirValue === undefined) return legacyStateDir(requireLedgerDir('root', root));
+  return requireLedgerDir('stateDir', stateDirValue);
+}
+
+/** Null and non-objects keep the missing-key path. Other non-plain values are rejected. */
+function appendKey(options: unknown): unknown {
+  if (options == null || typeof options !== 'object') return undefined;
+  if (!isPlainObject(options)) throw new TypeError('options must be a plain object');
+  return readOwn(options, 'key');
+}
+
 /** Open the append-only intervention ledger under the state dir (default `<root>/<IN_REPO_DIR>/state`): `interventions.jsonl`. */
 export function openInterventions(root: string, options: { stateDir?: string } = {}) {
   if (!isPlainObject(options)) throw new TypeError('options must be a plain object');
-  const stateDir = options.stateDir !== undefined
-    ? requireLedgerDir('stateDir', options.stateDir)
-    : legacyStateDir(requireLedgerDir('root', root));
+  const stateDir = resolveStateDir(root, options);
   const file = join(stateDir, 'interventions.jsonl');
   const read = (): { entries: InterventionRecord[]; skipped: number[] } => {
     if (!existsSync(file)) return { entries: [], skipped: [] };
@@ -78,7 +111,7 @@ export function openInterventions(root: string, options: { stateDir?: string } =
   };
   return {
     append(entry: InterventionEntry, options: { key?: string } | null = {}): { id: string; added: boolean } {
-      const key = options !== null && typeof options === 'object' ? options.key : undefined;
+      const key = appendKey(options);
       const record = toRecord(entry, key);
       if (read().entries.some((existing) => existing.id === record.id)) return { id: record.id, added: false };
       mkdirSync(dirname(file), { recursive: true });
@@ -88,52 +121,77 @@ export function openInterventions(root: string, options: { stateDir?: string } =
     entries: read,
     view(): Record<string, string> {
       const latest: Record<string, string> = Object.create(null);
-      for (const entry of read().entries) latest[entry.ref] = entry.internalized;
+      for (const entry of read().entries) {
+        const ref = readOwn(entry, 'ref');
+        const internalized = readOwn(entry, 'internalized');
+        if (typeof ref === 'string' && typeof internalized === 'string') latest[ref] = internalized;
+      }
       return latest;
     },
   };
 }
 
-function toRecord(entry: InterventionEntry, key: unknown): InterventionRecord {
-  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+function toRecord(entry: unknown, key: unknown): InterventionRecord {
+  if (!isPlainObject(entry)) {
     throw new TypeError('entry must be a non-null object');
   }
-  if (typeof key !== 'string' || key.trim() === '') throw new TypeError('key must be a non-empty string');
-  const at = entry.at ?? new Date().toISOString();
-  if (!isValidIsoUtc(at)) throw new TypeError('at must be an ISO UTC timestamp');
-  oneOf('category', entry.category, CATEGORIES);
-  if (typeof entry.ref !== 'string' || !REF.test(entry.ref)) throw new TypeError('ref must be #<n>, patch:<tag>, ss:<command>, rt:<command>, or none');
-  if (typeof entry.reason !== 'string' || entry.reason.trim() === '' || !ONE_LINE.test(entry.reason)) throw new TypeError('reason must be one line of text');
-  if (SENSITIVE.some((pattern) => pattern.test(entry.reason))) throw new TypeError('reason contains a path, address, or credential-like token');
-  oneOf('internalized', entry.internalized, INTERNALIZED);
-  oneOf('source', entry.source, SOURCES);
-  if (entry.kind !== undefined) oneOf('kind', entry.kind, KINDS);
-  if (entry.followUp !== undefined) {
-    const followUp = entry.followUp;
-    if (typeof followUp !== 'string' || followUp.trim() === '' || !ONE_LINE.test(followUp)) {
-      throw new TypeError('followUp must be one line of text');
-    }
-    if (SENSITIVE.some((pattern) => pattern.test(followUp))) {
-      throw new TypeError('followUp contains a path, address, or credential-like token');
-    }
+  if (typeof key !== 'string' || key.trim() === '' || !ONE_LINE.test(key)) {
+    throw new TypeError('key must be a non-empty string');
   }
-  const id = 'iv:' + createHash('sha256').update(JSON.stringify([entry.source, entry.category, entry.ref, key])).digest('hex').slice(0, 16);
+  const atValue = readOwn(entry, 'at');
+  const at = atValue === undefined ? new Date().toISOString() : atValue;
+  if (!isValidIsoUtc(at)) throw new TypeError('at must be an ISO UTC timestamp');
+  const category = readOwn(entry, 'category');
+  oneOf('category', category, CATEGORIES);
+  const ref = readOwn(entry, 'ref');
+  if (typeof ref !== 'string' || !REF.test(ref)) throw new TypeError('ref must be #<n>, patch:<tag>, ss:<command>, rt:<command>, or none');
+  const reasonValue = readOwn(entry, 'reason');
+  if (typeof reasonValue !== 'string' || reasonValue.trim() === '' || !ONE_LINE.test(reasonValue)) {
+    throw new TypeError('reason must be one line of text');
+  }
+  if (SENSITIVE.some((pattern) => pattern.test(reasonValue))) throw new TypeError('reason contains a path, address, or credential-like token');
+  const reason = Array.from(reasonValue).slice(0, REASON_MAX).join('');
+  if (reason.trim() === '' || !ONE_LINE.test(reason)) throw new TypeError('reason must be one line of text');
+  const internalized = readOwn(entry, 'internalized');
+  oneOf('internalized', internalized, INTERNALIZED);
+  const source = readOwn(entry, 'source');
+  oneOf('source', source, SOURCES);
+  const kind = optionalKind(readOwn(entry, 'kind'));
+  const followUp = optionalFollowUp(readOwn(entry, 'followUp'));
+  const id = 'iv:' + createHash('sha256').update(JSON.stringify([source, category, ref, key])).digest('hex').slice(0, 16);
   return {
     v: 1,
     id,
     at,
-    category: entry.category,
-    ref: entry.ref,
-    reason: Array.from(entry.reason).slice(0, REASON_MAX).join(''),
-    internalized: entry.internalized,
-    source: entry.source,
-    kind: entry.kind,
-    followUp: entry.followUp,
+    category,
+    ref,
+    reason,
+    internalized,
+    source,
+    kind,
+    followUp,
   };
 }
 
-function oneOf(field: string, value: unknown, allowed: readonly string[]): void {
+function oneOf(field: string, value: unknown, allowed: readonly string[]): asserts value is string {
   if (typeof value !== 'string' || !allowed.includes(value)) throw new TypeError(`${field} must be one of ${allowed.join(', ')}`);
+}
+
+function optionalKind(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  oneOf('kind', value, KINDS);
+  return value;
+}
+
+function optionalFollowUp(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '' || !ONE_LINE.test(value)) {
+    throw new TypeError('followUp must be one line of text');
+  }
+  if (SENSITIVE.some((pattern) => pattern.test(value))) {
+    throw new TypeError('followUp contains a path, address, or credential-like token');
+  }
+  return value;
 }
 
 function isValidIsoUtc(value: unknown): value is string {
@@ -160,28 +218,56 @@ function isValidIsoUtc(value: unknown): value is string {
 }
 
 function isValidRecord(value: unknown): value is InterventionRecord {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  if (record.v !== 1) return false;
-  if (typeof record.id !== 'string' || record.id.trim() === '') return false;
-  if (!isValidIsoUtc(record.at)) return false;
-  if (typeof record.category !== 'string' || !(CATEGORIES as readonly string[]).includes(record.category)) return false;
-  if (typeof record.ref !== 'string' || !REF.test(record.ref)) return false;
-  if (typeof record.reason !== 'string' || record.reason.trim() === '' || !ONE_LINE.test(record.reason)) return false;
-  if (typeof record.internalized !== 'string' || !(INTERNALIZED as readonly string[]).includes(record.internalized)) return false;
-  if (typeof record.source !== 'string' || !(SOURCES as readonly string[]).includes(record.source)) return false;
-  if (record.kind !== undefined && (typeof record.kind !== 'string' || !(KINDS as readonly string[]).includes(record.kind))) return false;
-  if (
-    record.followUp !== undefined &&
-    (typeof record.followUp !== 'string' || record.followUp.trim() === '' || !ONE_LINE.test(record.followUp))
-  ) {
+  try {
+    if (!isPlainObject(value)) return false;
+    if (readOwn(value, 'v') !== 1) return false;
+    const id = readOwn(value, 'id');
+    if (typeof id !== 'string' || id.trim() === '' || !ONE_LINE.test(id)) return false;
+    if (!isValidIsoUtc(readOwn(value, 'at'))) return false;
+    const category = readOwn(value, 'category');
+    if (typeof category !== 'string' || !(CATEGORIES as readonly string[]).includes(category)) return false;
+    const ref = readOwn(value, 'ref');
+    if (typeof ref !== 'string' || !REF.test(ref)) return false;
+    const reason = readOwn(value, 'reason');
+    if (typeof reason !== 'string' || reason.trim() === '' || !ONE_LINE.test(reason)) return false;
+    const internalized = readOwn(value, 'internalized');
+    if (typeof internalized !== 'string' || !(INTERNALIZED as readonly string[]).includes(internalized)) return false;
+    const source = readOwn(value, 'source');
+    if (typeof source !== 'string' || !(SOURCES as readonly string[]).includes(source)) return false;
+    const kind = readOwn(value, 'kind');
+    if (kind !== undefined && (typeof kind !== 'string' || !(KINDS as readonly string[]).includes(kind))) return false;
+    const followUp = readOwn(value, 'followUp');
+    if (
+      followUp !== undefined &&
+      (typeof followUp !== 'string' || followUp.trim() === '' || !ONE_LINE.test(followUp))
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
     return false;
   }
-  return true;
+}
+
+/** Stringify untrusted text. Symbol and null-prototype objects must not throw or leak into the ledger. */
+function inputText(raw: unknown): string {
+  if (typeof raw === 'symbol') return '';
+  if (raw !== null && typeof raw === 'object') {
+    try {
+      if (Object.getPrototypeOf(raw) === null) return '';
+    } catch {
+      return '';
+    }
+  }
+  try {
+    return String(raw ?? '');
+  } catch {
+    return '';
+  }
 }
 
 function sanitizeText(raw: unknown): string {
-  const clean = String(raw ?? '')
+  const clean = inputText(raw)
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -212,32 +298,33 @@ export function recordIntervention(input?: {
   followUp?: string;
 } | null): { id: string; added: boolean } | null {
   try {
-    if (input == null || typeof input !== 'object' || Array.isArray(input)) return null;
-    const {
-      stateDir,
-      category,
-      ref,
-      reason,
-      source,
-      kind,
-      internalized = 'no',
-      at,
-      key,
-      followUp,
-    } = input;
+    if (!isPlainObject(input)) return null;
+    const stateDir = readOwn(input, 'stateDir');
+    const category = readOwn(input, 'category');
+    const ref = readOwn(input, 'ref');
+    const reason = readOwn(input, 'reason');
+    const source = readOwn(input, 'source');
+    const kind = readOwn(input, 'kind');
+    const internalizedValue = readOwn(input, 'internalized');
+    const internalized = internalizedValue === undefined ? 'no' : internalizedValue;
+    const at = readOwn(input, 'at');
+    const key = readOwn(input, 'key');
+    const followUp = readOwn(input, 'followUp');
     const stamp = typeof at === 'string' && at.trim() !== '' && isValidIsoUtc(at) ? at : new Date().toISOString();
-    const dedupeKey = typeof key === 'string' && key.trim() !== '' ? key : `${kind ?? 'event'}:${stamp}`;
+    const kindLabel = typeof kind === 'string' ? kind : 'event';
+    const dedupeKey = typeof key === 'string' && key.trim() !== '' ? key : `${kindLabel}:${stamp}`;
     const cleanFollowUp = followUp === undefined ? undefined : sanitizeText(followUp) || undefined;
-    return openInterventions(stateDir, { stateDir }).append({
+    const entry: InterventionEntry = {
       at: stamp,
-      category,
-      ref,
+      category: category as string,
+      ref: ref as string,
       reason: sanitizeReason(reason),
-      internalized,
-      source,
-      kind,
+      internalized: internalized as string,
+      source: source as string,
+      kind: typeof kind === 'string' ? kind : undefined,
       followUp: cleanFollowUp,
-    }, { key: dedupeKey });
+    };
+    return openInterventions(stateDir as string, { stateDir: stateDir as string }).append(entry, { key: dedupeKey });
   } catch {
     return null;
   }

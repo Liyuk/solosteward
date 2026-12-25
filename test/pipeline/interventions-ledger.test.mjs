@@ -611,7 +611,7 @@ test('append accepts ss: refs, rejects control-character refs, and treats null o
       assert.equal(res.added, true, ref);
     }
 
-    for (const ref of [
+    for (const [index, ref] of [
       'ss:',
       'rt:',
       'patch:',
@@ -622,8 +622,8 @@ test('append accepts ss: refs, rejects control-character refs, and treats null o
       'rt:bad\x1f',
       'patch:bad\x7f',
       'ss:\x00cmd',
-    ]) {
-      assert.throws(() => ledger.append({ ...base, ref }, { key: `bad-${ref}` }), refError);
+    ].entries()) {
+      assert.throws(() => ledger.append({ ...base, ref }, { key: `bad-ref-${index}` }), refError);
     }
 
     for (const badOptions of [null, 1, 'x', true]) {
@@ -716,5 +716,323 @@ test('recordIntervention returns null for nullish, non-object, array, and blank/
   } finally {
     rmSync(scratch, { recursive: true, force: true });
     rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+function nullProto(fields) {
+  return Object.assign(Object.create(null), fields);
+}
+
+test('openInterventions and append reject Symbol, non-plain, and control-character inputs without coercion errors', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-iv-guard-root-'));
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-guard-state-'));
+  try {
+    for (const bad of [Symbol('root'), Object.create(null), new Date(), new Map(), /root/]) {
+      assert.throws(
+        () => openInterventions(bad),
+        (err) => {
+          assert.equal(err.name, 'TypeError');
+          assert.match(err.message, /root must be a non-empty string without NUL/);
+          assert.doesNotMatch(err.message, /convert|Symbol/);
+          return true;
+        },
+      );
+    }
+
+    for (const bad of [Symbol('opts'), new Date(), new Map(), /opts/, Object.create({ stateDir })]) {
+      assert.throws(
+        () => openInterventions(root, bad),
+        { name: 'TypeError', message: /options must be a plain object/ },
+      );
+    }
+
+    assert.throws(
+      () => openInterventions(root, { stateDir: Symbol('dir') }),
+      (err) => {
+        assert.equal(err.name, 'TypeError');
+        assert.match(err.message, /stateDir must be a non-empty string without NUL/);
+        assert.doesNotMatch(err.message, /Symbol/);
+        return true;
+      },
+    );
+    assert.throws(
+      () => openInterventions('', { stateDir: Object.create(null) }),
+      { name: 'TypeError', message: /stateDir must be a non-empty string without NUL/ },
+    );
+
+    const viaNullProto = openInterventions('ignored', nullProto({ stateDir }));
+    const base = validEntry('#30');
+    const saved = viaNullProto.append(nullProto({ ...base, followUp: 'own follow-up' }), nullProto({ key: 'null-proto-entry' }));
+    assert.equal(saved.added, true);
+    const loaded = viaNullProto.entries();
+    assert.deepEqual(loaded.skipped, []);
+    assert.equal(loaded.entries[0].followUp, 'own follow-up');
+    assert.equal(viaNullProto.view()['#30'], 'no');
+
+    const ledger = openInterventions(stateDir, { stateDir });
+    for (const badEntry of [new Date(), new Map(), new Set(), /entry/, Object.create({ category: 'decision' })]) {
+      assert.throws(
+        () => ledger.append(badEntry, { key: 'non-plain-entry' }),
+        { name: 'TypeError', message: /entry must be a non-null object/ },
+      );
+    }
+    for (const badOptions of [new Date(), new Map(), [], /opts/, Object.create({ key: 'inherited' })]) {
+      assert.throws(
+        () => ledger.append(base, badOptions),
+        { name: 'TypeError', message: /options must be a plain object/ },
+      );
+    }
+    for (const badKey of [Symbol('key'), 'bad\x00key', 'has\nline', 'del\x7f', '\x00', '   \x1f']) {
+      assert.throws(
+        () => ledger.append(base, { key: badKey }),
+        (err) => {
+          assert.equal(err.name, 'TypeError');
+          assert.match(err.message, /key must be a non-empty string/);
+          assert.doesNotMatch(err.message, /convert|Symbol/);
+          return true;
+        },
+      );
+    }
+    assert.throws(
+      () => ledger.append({ ...base, reason: Symbol('because') }, { key: 'sym-reason' }),
+      { name: 'TypeError', message: /reason must be one line of text/ },
+    );
+
+    const blankAfterCut = `${' '.repeat(300)}visible`;
+    assert.throws(
+      () => ledger.append({ ...base, reason: blankAfterCut }, { key: 'blank-cut' }),
+      { name: 'TypeError', message: /reason must be one line of text/ },
+    );
+    const credentialTail = ['tok', 'en', '=', 'abc'].join('');
+    assert.throws(
+      () => ledger.append({ ...base, reason: `${'a'.repeat(300)}${credentialTail}` }, { key: 'credential-tail' }),
+      { name: 'TypeError', message: /reason contains a path, address, or credential-like token/ },
+    );
+
+    const long = ledger.append({ ...base, ref: '#31', reason: 'a'.repeat(301) }, { key: 'long-reason' });
+    assert.equal(long.added, true);
+    const emoji = ledger.append({ ...base, ref: '#32', reason: '\u{1F600}'.repeat(301) }, { key: 'emoji-reason' });
+    assert.equal(emoji.added, true);
+    const rows = ledger.entries().entries;
+    assert.equal(rows.find((row) => row.ref === '#31').reason, 'a'.repeat(300));
+    assert.equal(rows.find((row) => row.ref === '#32').reason, '\u{1F600}'.repeat(300));
+    assert.equal(existsSync(join(stateDir, 'interventions.jsonl')), true);
+    const again = ledger.append({ ...base, ref: '#31', reason: 'a'.repeat(301) }, { key: 'long-reason' });
+    assert.equal(again.added, false);
+    assert.equal(again.id, long.id);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('entries and view skip tampered JSONL rows with control characters in id', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-tamper-'));
+  try {
+    const file = join(stateDir, 'interventions.jsonl');
+    const base = {
+      v: 1,
+      id: 'iv:valid',
+      at: '2026-12-11T23:00:00.000Z',
+      category: 'decision',
+      ref: '#44',
+      reason: 'valid entry',
+      internalized: 'yes',
+      source: 'owner',
+    };
+    const tampered = [
+      { ...base, id: 'iv:bad\u0000' },
+      { ...base, id: 'iv:bad\u0001x' },
+      { ...base, id: 'iv:bad\u001f' },
+      { ...base, id: 'iv:bad\u007f' },
+      { ...base, id: 'iv:\nbad' },
+      { ...base, reason: 'has\u0000nul' },
+      { __proto__: { v: 1, id: 'iv:inherited', at: base.at, category: 'decision', ref: '#45', reason: 'nope', internalized: 'no', source: 'self' } },
+    ];
+    writeFileSync(file, [JSON.stringify(base), ...tampered.map((row) => JSON.stringify(row)), ''].join('\n'));
+
+    const ledger = openInterventions(stateDir, { stateDir });
+    const { entries, skipped } = ledger.entries();
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].id, 'iv:valid');
+    assert.deepEqual(skipped, tampered.map((_, i) => i + 2));
+    const view = ledger.view();
+    assert.equal(Object.getPrototypeOf(view), null);
+    assert.equal(view['#44'], 'yes');
+    assert.equal(view['#45'], undefined);
+    assert.equal('toString' in view, false);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('recordIntervention guards Symbol, null-prototype, non-plain, and inherited inputs without failing closed on optional text', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-record-guard-'));
+  const evil = mkdtempSync(join(tmpdir(), 'rt-iv-record-evil-'));
+  try {
+    for (const bad of [new Date(), new Map(), new Set(), /input/, Object.create({ stateDir: evil })]) {
+      assert.equal(recordIntervention(bad), null);
+    }
+    assert.equal(existsSync(join(evil, 'interventions.jsonl')), false);
+    assert.equal(recordIntervention({ stateDir: Symbol('dir'), category: 'decision', ref: '#1', source: 'owner', key: 'sym-dir' }), null);
+    assert.equal(recordIntervention(nullProto({ stateDir: Object.create(null), category: 'decision', ref: '#1', source: 'owner' })), null);
+    assert.equal(recordIntervention(nullProto({
+      stateDir,
+      category: 'decision',
+      ref: '#1',
+      source: 'owner',
+      reason: 'should not persist',
+      key: 'bad\x00key',
+    })), null);
+
+    const symbolText = recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#51',
+      source: 'owner',
+      reason: Symbol('because'),
+      followUp: Symbol('later'),
+      kind: Symbol('pause'),
+      key: Symbol('ignored'),
+      at: '2026-12-11T23:40:00.000Z',
+    });
+    assert.ok(symbolText && symbolText.added);
+
+    const nullProtoText = recordIntervention(nullProto({
+      stateDir,
+      category: 'decision',
+      ref: '#52',
+      source: 'self',
+      reason: Object.create(null),
+      followUp: Object.create(null),
+      kind: new Date(),
+      key: Object.create(null),
+      at: '2026-12-11T23:41:00.000Z',
+    }));
+    assert.ok(nullProtoText && nullProtoText.added);
+
+    const deduped = recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#53',
+      source: 'external',
+      reason: 'same event',
+      kind: 'pause',
+      at: '2026-12-11T23:42:00.000Z',
+    });
+    const dedupedAgain = recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#53',
+      source: 'external',
+      reason: 'same event again',
+      kind: 'pause',
+      at: '2026-12-11T23:42:00.000Z',
+    });
+    assert.ok(deduped && deduped.added);
+    assert.deepEqual(dedupedAgain, { id: deduped.id, added: false });
+    assert.equal(recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#54',
+      source: 'owner',
+      reason: 'bad kind',
+      kind: 'stop',
+      key: 'bad-kind',
+    }), null);
+
+    const rows = readLedger(join(stateDir, 'interventions.jsonl'));
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].reason, 'unspecified');
+    assert.equal('followUp' in rows[0], false);
+    assert.equal('kind' in rows[0], false);
+    assert.equal(rows[1].reason, 'unspecified');
+    assert.equal('followUp' in rows[1], false);
+    assert.equal('kind' in rows[1], false);
+    assert.equal(rows[2].kind, 'pause');
+    assert.equal(rows[2].reason, 'same event');
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(evil, { recursive: true, force: true });
+  }
+});
+
+test('openInterventions, append, and recordIntervention ignore prototype-inherited fields', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-iv-inherit-root-'));
+  const stateDir = mkdtempSync(join(tmpdir(), 'rt-iv-inherit-state-'));
+  const evil = mkdtempSync(join(tmpdir(), 'rt-iv-inherit-evil-'));
+  const proto = Object.prototype;
+  const keys = ['stateDir', 'key', 'category', 'reason', 'followUp', 'kind', 'source', 'ref', 'internalized'];
+  const previous = new Map(keys.map((key) => [key, Object.getOwnPropertyDescriptor(proto, key)]));
+  try {
+    for (const key of keys) delete proto[key];
+    Object.defineProperty(proto, 'stateDir', { configurable: true, writable: true, value: evil });
+    const viaRoot = openInterventions(root);
+    const rooted = viaRoot.append(validEntry('#60'), { key: 'root-not-inherited' });
+    assert.equal(rooted.added, true);
+    assert.equal(existsSync(join(legacyStateDir(root), 'interventions.jsonl')), true);
+    assert.equal(existsSync(join(evil, 'interventions.jsonl')), false);
+    assert.equal(recordIntervention({
+      category: 'decision',
+      ref: '#61',
+      source: 'owner',
+      reason: 'missing own stateDir',
+      key: 'no-inherited-dir',
+    }), null);
+    assert.equal(existsSync(join(evil, 'interventions.jsonl')), false);
+
+    delete proto.stateDir;
+    Object.defineProperty(proto, 'key', { configurable: true, writable: true, value: 'inherited-key' });
+    const ledger = openInterventions(stateDir, { stateDir });
+    assert.throws(
+      () => ledger.append(validEntry('#62'), {}),
+      { name: 'TypeError', message: /key must be a non-empty string/ },
+    );
+
+    delete proto.key;
+    Object.defineProperty(proto, 'category', { configurable: true, writable: true, value: 'decision' });
+    Object.defineProperty(proto, 'reason', { configurable: true, writable: true, value: 'inherited /Users/alice secret' });
+    Object.defineProperty(proto, 'followUp', { configurable: true, writable: true, value: 'inherited follow-up' });
+    Object.defineProperty(proto, 'kind', { configurable: true, writable: true, value: 'pause' });
+    const entry = {
+      at: '2026-12-11T23:50:00.000Z',
+      ref: '#63',
+      internalized: 'no',
+      source: 'owner',
+    };
+    assert.throws(
+      () => ledger.append(entry, { key: 'missing-own-category' }),
+      { name: 'TypeError', message: /category must be one of/ },
+    );
+    const own = ledger.append({ ...entry, category: 'decision', reason: 'own reason' }, { key: 'own-over-inherited' });
+    assert.equal(own.added, true);
+    const row = ledger.entries().entries.find((item) => item.ref === '#63');
+    assert.equal(row.reason, 'own reason');
+    assert.equal(row.category, 'decision');
+    assert.equal(Object.hasOwn(row, 'followUp'), false);
+    assert.equal(Object.hasOwn(row, 'kind'), false);
+
+    const recorded = recordIntervention({
+      stateDir,
+      category: 'decision',
+      ref: '#64',
+      source: 'self',
+      at: '2026-12-11T23:51:00.000Z',
+      key: 'record-ignores-inherited',
+    });
+    assert.ok(recorded && recorded.added);
+    const recordedRow = readLedger(join(stateDir, 'interventions.jsonl')).find((item) => item.ref === '#64');
+    assert.equal(recordedRow.reason, 'unspecified');
+    assert.equal(Object.hasOwn(recordedRow, 'followUp'), false);
+    assert.equal(Object.hasOwn(recordedRow, 'kind'), false);
+    assert.equal(existsSync(join(evil, 'interventions.jsonl')), false);
+  } finally {
+    for (const [key, desc] of previous) {
+      if (desc) Object.defineProperty(proto, key, desc);
+      else delete proto[key];
+    }
+    rmSync(root, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(evil, { recursive: true, force: true });
   }
 });
