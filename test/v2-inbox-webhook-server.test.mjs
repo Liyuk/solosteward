@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
+import { request as httpRequest, Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -777,6 +777,470 @@ test('maxBytes falls back to DEFAULT_INBOUND_MAX_BYTES for non-finite or non-pos
       }
     }
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function mockRes() {
+  return {
+    statusCode: 0,
+    body: '',
+    headers: {},
+    writableEnded: false,
+    destroyed: false,
+    writeHead(code, headers) {
+      this.statusCode = code;
+      this.headers = headers ?? {};
+      return this;
+    },
+    end(chunk) {
+      if (chunk) this.body += String(chunk);
+      this.writableEnded = true;
+    },
+  };
+}
+
+function mockReq(fields = {}) {
+  const req = new PassThrough();
+  Object.assign(req, {
+    method: 'POST',
+    url: '/',
+    headers: { 'content-type': 'application/json' },
+    complete: true,
+    ...fields,
+  });
+  return req;
+}
+
+function finishReq(req, body) {
+  queueMicrotask(() => req.end(body));
+  return req;
+}
+
+test('parseInboundWebhookPayload accepts null-prototype objects and rejects built-ins, Symbols, and unsafe parse errors', () => {
+  const nullProto = Object.create(null);
+  nullProto.body = '  hello null  ';
+  nullProto.platform = 'discord';
+  nullProto.from = 'ada';
+  nullProto.external_id = 'null-1';
+  nullProto.issue = '7';
+  assert.deepEqual(parseInboundWebhookPayload(nullProto), {
+    text: 'hello null',
+    channel: 'discord',
+    sender: 'ada',
+    externalId: 'null-1',
+    createdAt: undefined,
+    issue: 7,
+    slug: undefined,
+  });
+
+  const inherited = Object.assign(Object.create({
+    text: 'inherited text',
+    channel: 'inherited-channel',
+    issue: 99,
+    slug: 'inherited-slug',
+  }), { text: 'own text' });
+  const parsed = parseInboundWebhookPayload(inherited);
+  assert.equal(parsed.text, 'own text');
+  assert.equal(parsed.channel, undefined);
+  assert.equal(parsed.issue, undefined);
+  assert.equal(parsed.slug, undefined);
+
+  const dated = new Date();
+  dated.text = 'dated';
+  const mapped = new Map([['text', 'mapped']]);
+  const regexp = /text/;
+  for (const builtIn of [
+    dated,
+    mapped,
+    new Set(['text']),
+    new WeakMap(),
+    new WeakSet(),
+    regexp,
+    new Error('text'),
+    Promise.resolve({ text: 'promised' }),
+    Buffer.from('{"text":"buf"}'),
+    new Uint8Array(),
+    Object('boxed'),
+    Object(1),
+    Object(true),
+  ]) {
+    assert.throws(() => parseInboundWebhookPayload(builtIn), /must be a JSON object/);
+  }
+
+  for (const bad of [null, undefined, 0, false, Symbol('payload'), () => ({ text: 'no' })]) {
+    assert.throws(() => parseInboundWebhookPayload(bad), /must be a JSON object/);
+  }
+
+  const throwingOptional = { text: 'ok' };
+  Object.defineProperty(throwingOptional, 'channel', {
+    enumerable: true,
+    get() { throw Symbol('channel'); },
+  });
+  Object.defineProperty(throwingOptional, 'sender', {
+    enumerable: true,
+    get() { throw Object.create(null); },
+  });
+  const skipped = parseInboundWebhookPayload(throwingOptional);
+  assert.equal(skipped.text, 'ok');
+  assert.equal(skipped.channel, undefined);
+  assert.equal(skipped.sender, undefined);
+
+  const throwingIssue = { text: 'ok' };
+  Object.defineProperty(throwingIssue, 'issue', {
+    enumerable: true,
+    get() { throw Symbol('issue'); },
+  });
+  assert.throws(() => parseInboundWebhookPayload(throwingIssue), TypeError);
+
+  const originalParse = JSON.parse;
+  try {
+    JSON.parse = () => { throw Symbol('json'); };
+    assert.throws(
+      () => parseInboundWebhookPayload('{"text":"x"}'),
+      (err) => err instanceof TypeError && /invalid inbound webhook JSON: Symbol\(json\)/.test(err.message),
+    );
+    JSON.parse = () => { throw Object.create(null); };
+    assert.throws(
+      () => parseInboundWebhookPayload('{"text":"x"}'),
+      (err) => err instanceof TypeError && err.message === 'invalid inbound webhook JSON: [object Object]',
+    );
+  } finally {
+    JSON.parse = originalParse;
+  }
+});
+
+test('ingestInboundMessage guards home, plain objects, own fields, inbox results, and non-Error throws', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-ingest-malformed-'));
+  try {
+    for (const badHome of ['', '   ', 'bad\0home', null, 1, Symbol('home'), Object.create(null)]) {
+      assert.throws(() => ingestInboundMessage(badHome, { text: 'hi' }), /home must be a non-empty string without NUL/);
+    }
+
+    const nullInput = Object.create(null);
+    nullInput.text = '  from null proto  ';
+    nullInput.channel = ' slack ';
+    const nullOptions = Object.create(null);
+    nullOptions.now = () => 1_700_000_000_000;
+    const ingested = ingestInboundMessage(home, nullInput, nullOptions);
+    assert.equal(ingested.deduplicated, false);
+    assert.equal(ingested.notice.reason, 'from null proto');
+    assert.equal(ingested.notice.channel, 'slack');
+
+    const inheritedInput = Object.assign(Object.create({ text: 'inherited', supervisor: 'alpha' }), { text: 'own' });
+    assert.throws(() => ingestInboundMessage(home, inheritedInput), TypeError);
+    for (const badInput of [new Date(), new Map(), /re/, new Error('x'), null, 'text', 1]) {
+      assert.throws(() => ingestInboundMessage(home, badInput), TypeError);
+    }
+    for (const badOptions of [null, [], new Date(), Object.create({ now() { return 1; } }), 'opts']) {
+      assert.throws(() => ingestInboundMessage(home, { text: 'hi' }, badOptions), /options must be a plain object/);
+    }
+
+    const poisoned = Object.create(null);
+    poisoned.text = 'visible';
+    Object.defineProperty(poisoned, 'channel', { get() { throw Symbol('channel'); } });
+    Object.defineProperty(poisoned, 'sender', { get() { throw Object.create(null); } });
+    const skipped = ingestInboundMessage(home, poisoned);
+    assert.equal(skipped.notice.channel, 'default');
+    assert.equal(skipped.notice.sender, undefined);
+
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, { now: 'clock' }),
+      /options\.now must be a function/,
+    );
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, { inbox: { list() { return []; } } }),
+      /options\.inbox must be an object/,
+    );
+    const throwingNow = {};
+    Object.defineProperty(throwingNow, 'now', { get() { throw Symbol('now'); } });
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, throwingNow),
+      (err) => err instanceof TypeError && !/Cannot convert a Symbol/.test(String(err)),
+    );
+
+    const notices = [];
+    const inbox = {
+      list() { return notices.map((entry) => ({ ...entry })); },
+      enqueue(entry) {
+        const hit = notices.find((item) => item.externalId === entry.externalId && item.channel === entry.channel);
+        if (hit) return hit;
+        const notice = { id: `n-${notices.length + 1}`, ...entry, status: 'pending', createdAt: 't' };
+        notices.push(notice);
+        return notice;
+      },
+    };
+    const first = ingestInboundMessage(home, { text: 'one', externalId: 'ext', channel: 'slack' }, { inbox });
+    const second = ingestInboundMessage(home, { text: 'one', externalId: 'ext', channel: 'slack' }, { inbox });
+    assert.equal(first.deduplicated, false);
+    assert.equal(second.deduplicated, true);
+    assert.equal(second.notice.id, first.notice.id);
+
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, { inbox: { list() { return null; }, enqueue() { return { id: 'x' }; } } }),
+      /inbox\.list\(\) must return an array/,
+    );
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, { inbox: { list() { return {}; }, enqueue() { return { id: 'x' }; } } }),
+      /inbox\.list\(\) must return an array/,
+    );
+    const poisonedList = ingestInboundMessage(home, { text: 'kept', externalId: 'kept' }, {
+      inbox: {
+        list() {
+          return [null, 1, { id: 5 }, { get id() { throw Symbol('id'); } }, { id: 'keep' }];
+        },
+        enqueue() { return { id: 'keep', kind: 'message' }; },
+      },
+    });
+    assert.equal(poisonedList.deduplicated, true);
+
+    for (const badNotice of [null, [], 'notice', { id: '' }, { id: 1 }, { id: Symbol('id') }]) {
+      assert.throws(
+        () => ingestInboundMessage(home, { text: 'hi' }, {
+          inbox: { list() { return []; }, enqueue() { return badNotice; } },
+        }),
+        /inbox\.enqueue\(\) must return a notice/,
+      );
+    }
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, {
+        inbox: {
+          list() { throw Symbol('list'); },
+          enqueue() { return { id: 'x' }; },
+        },
+      }),
+      (err) => err instanceof TypeError && /inbox\.list\(\) failed: Symbol\(list\)/.test(err.message),
+    );
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, {
+        inbox: {
+          list() { return []; },
+          enqueue() { throw Object.create(null); },
+        },
+      }),
+      (err) => err instanceof TypeError && err.message === 'inbox.enqueue() failed: [object Object]',
+    );
+    assert.throws(
+      () => ingestInboundMessage(home, { text: 'hi' }, {
+        inbox: {
+          list() { return []; },
+          enqueue() {
+            return { get id() { throw Object.create(null); } };
+          },
+        },
+      }),
+      (err) => err instanceof TypeError && /inbox\.enqueue\(\) must return a notice/.test(err.message),
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('handleInboundWebhookRequest guards requests, headers, chunks, options, and non-Error throws', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-req-malformed-'));
+  const sharedKey = ['guard', 'auth', 'key'].join('-');
+  try {
+    const res = mockRes();
+    await assert.rejects(() => handleInboundWebhookRequest(null, res, { home }), /request must be an object/);
+    await assert.rejects(() => handleInboundWebhookRequest([], res, { home }), /request must be an object/);
+    await assert.rejects(() => handleInboundWebhookRequest({}, res, { home }), /readable HTTP message/);
+    await assert.rejects(() => handleInboundWebhookRequest(mockReq(), null, { home }), /response must be an object/);
+    await assert.rejects(
+      () => handleInboundWebhookRequest(mockReq(), { writeHead() {}, end: 'no' }, { home }),
+      /writeHead and end/,
+    );
+    await assert.rejects(() => handleInboundWebhookRequest(mockReq(), mockRes(), null), /plain object/);
+    await assert.rejects(
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), Object.create({ home })),
+      /plain object/,
+    );
+    await assert.rejects(
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home: 'bad\0' }),
+      /NUL/,
+    );
+    await assert.rejects(
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, secret: 1 }),
+      /options\.secret must be a string/,
+    );
+    await assert.rejects(
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, secret: Symbol('s') }),
+      /options\.secret must be a string/,
+    );
+    await assert.rejects(
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, onMessage: {} }),
+      /options\.onMessage must be a function/,
+    );
+    await assert.rejects(
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, now: 1 }),
+      /options\.now must be a function/,
+    );
+
+    const inheritedHeaders = Object.create({ authorization: `${AUTH_SCHEME} ${sharedKey}` });
+    inheritedHeaders['content-type'] = 'application/json';
+    const inheritedReq = finishReq(
+      mockReq({ headers: inheritedHeaders }),
+      JSON.stringify({ text: 'should not auth', externalId: 'inh-auth' }),
+    );
+    const inheritedRes = mockRes();
+    await handleInboundWebhookRequest(inheritedReq, inheritedRes, { home, secret: sharedKey });
+    assert.equal(inheritedRes.statusCode, 401);
+
+    const nullHeaders = Object.create(null);
+    nullHeaders['x-solosteward-secret'] = sharedKey;
+    const nullHeaderReq = finishReq(
+      mockReq({ headers: nullHeaders }),
+      JSON.stringify({ text: 'null headers', externalId: 'null-headers' }),
+    );
+    const nullHeaderRes = mockRes();
+    await handleInboundWebhookRequest(nullHeaderReq, nullHeaderRes, { home, secret: sharedKey });
+    assert.equal(nullHeaderRes.statusCode, 200);
+
+    for (const headers of [undefined, null, 'authorization', 1, Symbol('headers'), []] ) {
+      const req = finishReq(
+        mockReq({ headers, method: 'POST' }),
+        JSON.stringify({ text: `headers-${typeof headers}`, externalId: `h-${typeof headers}` }),
+      );
+      const response = mockRes();
+      await handleInboundWebhookRequest(req, response, { home });
+      assert.equal(response.statusCode, 200, `headers=${String(headers)}`);
+    }
+
+    const symbolMethod = finishReq(mockReq({ method: Symbol('POST'), url: Symbol('url') }), undefined);
+    const symbolMethodRes = mockRes();
+    await handleInboundWebhookRequest(symbolMethod, symbolMethodRes, { home });
+    assert.equal(symbolMethodRes.statusCode, 405);
+
+    const inheritedMethod = new PassThrough();
+    Object.setPrototypeOf(inheritedMethod, Object.create(PassThrough.prototype, {
+      method: { value: 'POST', enumerable: true },
+      url: { value: '/', enumerable: true },
+      headers: { value: {}, enumerable: true },
+    }));
+    inheritedMethod.complete = true;
+    finishReq(inheritedMethod, JSON.stringify({ text: 'inherited method', externalId: 'inh-method' }));
+    const inheritedMethodRes = mockRes();
+    await handleInboundWebhookRequest(inheritedMethod, inheritedMethodRes, { home });
+    assert.equal(inheritedMethodRes.statusCode, 405);
+
+    const inheritedLength = Object.create({ 'content-length': '999999' });
+    const inheritedLengthReq = finishReq(
+      mockReq({ headers: inheritedLength }),
+      JSON.stringify({ text: 'inherited length', externalId: 'inh-len' }),
+    );
+    const inheritedLengthRes = mockRes();
+    await handleInboundWebhookRequest(inheritedLengthReq, inheritedLengthRes, { home, maxBytes: 128 });
+    assert.equal(inheritedLengthRes.statusCode, 200);
+
+    const declaredReq = finishReq(
+      mockReq({ headers: { 'content-length': '999999', 'content-type': 'application/json' } }),
+      JSON.stringify({ text: 'too big' }),
+    );
+    const declaredRes = mockRes();
+    await handleInboundWebhookRequest(declaredReq, declaredRes, { home, maxBytes: 32 });
+    assert.equal(declaredRes.statusCode, 413);
+
+    for (const chunk of [Symbol('chunk'), Object.create(null), 42, null, new Uint8Array([1, 2, 3])]) {
+      const req = mockReq();
+      const response = mockRes();
+      const pending = handleInboundWebhookRequest(req, response, { home });
+      req.emit('data', chunk);
+      await pending;
+      assert.equal(response.statusCode, 400);
+      assert.equal(typeof JSON.parse(response.body).error, 'string');
+    }
+
+    const stringReq = mockReq();
+    const stringRes = mockRes();
+    const stringPending = handleInboundWebhookRequest(stringReq, stringRes, { home });
+    stringReq.emit('data', JSON.stringify({ text: 'string chunk', externalId: 'chunk-str' }));
+    stringReq.emit('end');
+    await stringPending;
+    assert.equal(stringRes.statusCode, 200);
+
+    const symbolHookReq = finishReq(mockReq(), JSON.stringify({ text: 'symbol hook', externalId: 'hook-symbol' }));
+    const symbolHookRes = mockRes();
+    await handleInboundWebhookRequest(symbolHookReq, symbolHookRes, {
+      home,
+      onMessage() { throw Symbol('hook'); },
+    });
+    assert.equal(symbolHookRes.statusCode, 500);
+    assert.match(JSON.parse(symbolHookRes.body).error, /Symbol\(hook\)/);
+
+    const nullHookReq = finishReq(mockReq(), JSON.stringify({ text: 'null hook', externalId: 'hook-null' }));
+    const nullHookRes = mockRes();
+    await handleInboundWebhookRequest(nullHookReq, nullHookRes, {
+      home,
+      onMessage() { return Promise.reject(Object.create(null)); },
+    });
+    assert.equal(nullHookRes.statusCode, 500);
+    assert.equal(JSON.parse(nullHookRes.body).error, '[object Object]');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('startInboundWebhookServer guards options, host, port, and bound address', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-inbox-srv-malformed-'));
+  const originalAddress = Server.prototype.address;
+  try {
+    await assert.rejects(() => startInboundWebhookServer(null), /plain object/);
+    await assert.rejects(() => startInboundWebhookServer([]), /plain object/);
+    await assert.rejects(() => startInboundWebhookServer(Object.create({ home })), /plain object/);
+    await assert.rejects(() => startInboundWebhookServer({}), /home must be a non-empty string without NUL/);
+    await assert.rejects(
+      () => startInboundWebhookServer({ home: 'bad\0path' }),
+      /home must be a non-empty string without NUL/,
+    );
+    await assert.rejects(() => startInboundWebhookServer({ home: '   ' }), /home/);
+
+    for (const host of ['', '   ', 'bad\0host', 'bad\nhost', 'bad\rhost', 1, null, Symbol('host')]) {
+      await assert.rejects(() => startInboundWebhookServer({ home, host }), /options\.host/);
+    }
+    for (const port of [-1, 65536, 1.5, NaN, Infinity, '0', null, Symbol('port'), 1n, true]) {
+      await assert.rejects(() => startInboundWebhookServer({ home, port }), /options\.port/);
+    }
+
+    const nullOptions = Object.create(null);
+    nullOptions.home = home;
+    nullOptions.host = '127.0.0.1';
+    nullOptions.port = 0;
+    const server = await startInboundWebhookServer(nullOptions);
+    try {
+      assert.match(server.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+      const res = await fetch(server.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'null proto server', externalId: 'null-srv' }),
+      });
+      assert.equal(res.status, 200);
+    } finally {
+      await server.close();
+    }
+
+    Server.prototype.address = function address() { return { address: '::1', port: 9 }; };
+    const ipv6 = await startInboundWebhookServer({ home, host: '127.0.0.1', port: 0 });
+    assert.equal(ipv6.url, 'http://[::1]:9');
+    assert.equal(ipv6.host, '::1');
+    assert.equal(ipv6.port, 9);
+    Server.prototype.address = originalAddress;
+    await ipv6.close();
+
+    for (const address of [null, '/tmp/inbox.sock', { address: '', port: 1 }, { address: 'bad\0', port: 1 }, { address: '127.0.0.1\n', port: 1 }, { address: '127.0.0.1', port: 1.5 }, { address: '127.0.0.1', port: -1 }, { address: '127.0.0.1', port: 70000 }]) {
+      Server.prototype.address = function addressStub() { return address; };
+      await assert.rejects(() => startInboundWebhookServer({ home }), /address is unavailable/);
+    }
+    Server.prototype.address = function addressThrow() { throw Symbol('addr'); };
+    await assert.rejects(
+      () => startInboundWebhookServer({ home }),
+      (err) => err instanceof TypeError && /address is unavailable: Symbol\(addr\)/.test(err.message),
+    );
+    Server.prototype.address = function addressThrowNull() { throw Object.create(null); };
+    await assert.rejects(
+      () => startInboundWebhookServer({ home }),
+      (err) => err instanceof TypeError && err.message === 'inbound webhook server address is unavailable: [object Object]',
+    );
+  } finally {
+    Server.prototype.address = originalAddress;
     rmSync(home, { recursive: true, force: true });
   }
 });
