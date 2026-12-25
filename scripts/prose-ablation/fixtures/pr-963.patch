@@ -1,5 +1,5 @@
 diff --git a/runtime/upgrade.ts b/runtime/upgrade.ts
-index edd6cd2..7a097e8 100644
+index 2b8ea2a..8cbdc70 100644
 --- a/runtime/upgrade.ts
 +++ b/runtime/upgrade.ts
 @@ -1,6 +1,6 @@
@@ -10,18 +10,18 @@ index edd6cd2..7a097e8 100644
 +import { constants, type Dirent } from 'node:fs';
  import { homedir } from 'node:os';
  import { basename, dirname, join } from 'node:path';
- 
-@@ -15,6 +15,8 @@ export const STARTS_JOURNAL = 'starts.jsonl';
+ import { randomUUID } from 'node:crypto';
+@@ -17,6 +17,8 @@ export const STARTS_JOURNAL = 'starts.jsonl';
  export const START_LIMIT_HOUR_MS = 3_600_000;
  /** launchd has no StartLimitBurst; the 6th start within an hour triggers rollback. */
  export const LAUNCHD_START_BURST = 5;
 +export const DEFAULT_KEEP_RECENT_RELEASES = 5;
 +const SHA_RELEASE_RE = /^[0-9a-f]{40}$/i;
+ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
  
- export function upgradeJournalId(sha: string): string {
-   return `upgrade:${sha}`;
-@@ -141,11 +143,72 @@ export async function pinInstallIsCurrent(releasesRoot: string, sha: string): Pr
-   return (await currentSymlinkSha(releasesRoot)) === sha;
+ /** Format untrusted values, including Symbol, BigInt, and null-prototype objects, without throwing. */
+@@ -300,6 +302,77 @@ export async function pinInstallIsCurrent(releasesRoot: unknown, sha: unknown):
+   return (await currentSymlinkSha(root)) === sha;
  }
  
 +export type PruneOldReleasesOptions = {
@@ -95,26 +95,28 @@ index edd6cd2..7a097e8 100644
 +  }
 +}
 +
- export async function activateInstalledPin(releasesRoot: string, sha: string): Promise<void> {
-   const prior = await readActiveSha(releasesRoot);
-   if (prior && prior !== sha) await writePreviousSha(releasesRoot, prior);
-   await writeActiveSha(releasesRoot, sha);
-   await swapCurrentSymlink(releasesRoot, sha);
+ export async function activateInstalledPin(releasesRoot: unknown, sha: unknown): Promise<void> {
+   const root = assertFsPath(releasesRoot, 'releasesRoot');
+   const safe = assertSafeReleaseSha(sha);
+@@ -307,6 +380,7 @@ export async function activateInstalledPin(releasesRoot: unknown, sha: unknown):
+   await swapCurrentSymlink(root, safe);
+   if (prior && prior !== safe) await writePreviousSha(root, prior);
+   await writeActiveSha(root, safe);
 +  await pruneOldReleasesBestEffort(root);
  }
  
  async function runGit(
-@@ -298,6 +361,7 @@ export async function runUpgradeOneShot(deps: UpgradeRunDeps): Promise<'upgraded
-       await writePreviousSha(deps.releasesRoot, deps.pinnedSha);
-       await writeActiveSha(deps.releasesRoot, head);
-       await swapCurrentSymlink(deps.releasesRoot, head);
+@@ -604,6 +678,7 @@ export async function runUpgradeOneShot(deps: unknown): Promise<'upgraded' | 'sk
+         await writePreviousSha(releasesRoot, pinnedSha);
+       }
+       await writeActiveSha(releasesRoot, head);
 +      await pruneOldReleasesBestEffort(releasesRoot);
        outcome = 'upgraded';
      } catch (err) {
-       if (await installDirExists(destDir)) {
+       if (swapped && priorCurrentSha && isSafeReleaseSha(priorCurrentSha)) {
 diff --git a/test/v2-upgrade-prune.test.mjs b/test/v2-upgrade-prune.test.mjs
 new file mode 100644
-index 0000000..3dd73d4
+index 0000000..efb30b1
 --- /dev/null
 +++ b/test/v2-upgrade-prune.test.mjs
 @@ -0,0 +1,133 @@
@@ -143,7 +145,7 @@ index 0000000..3dd73d4
 +function makeReleaseDir(releasesRoot, name, mtimeSec) {
 +  const dir = join(releasesRoot, name);
 +  mkdirSync(join(dir, 'bin'), { recursive: true });
-+  writeFileSync(join(dir, 'bin', 'roundtable.ts'), `// ${name}\n`);
++  writeFileSync(join(dir, 'bin', 'solosteward.ts'), `// ${name}\n`);
 +  const t = new Date(mtimeSec * 1000);
 +  utimesSync(dir, t, t);
 +  return dir;
