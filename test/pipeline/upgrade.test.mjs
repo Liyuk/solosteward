@@ -24,15 +24,18 @@ import {
   CURRENT_LINK,
   defaultReleasesRoot,
   extractPinFromGitArchive,
+  isSafeReleaseSha,
   LAUNCHD_START_BURST,
   PACKAGE_BIN,
   pinInstallIsCurrent,
+  pruneOldReleases,
   readActiveSha,
   readPreviousSha,
   recordSupervisedStart,
   releasesRootForEntry,
   resetSupervisedStarts,
   resolvePinnedSha,
+  resolveRunningPin,
   rollbackJournalId,
   supervisedStartsPath,
   runPinRollback,
@@ -1164,4 +1167,295 @@ test('extractPinFromGitArchive ignores blank or unsafe default branch names', as
   const missingSym = await fetchedBranch('   ', '', 1);
   assert.equal(missingSym.sawSymbolic, true);
   assert.deepEqual(missingSym.fetches, [targetSha, 'main']);
+});
+const BAD_PATHS = [undefined, null, '', '   ', '\t\n', 'bad\0path', '\0', Symbol('path'), 1, true, false, 1n, Object.create(null)];
+const BAD_SHAS = [undefined, null, '', '   ', '.', '..', CURRENT_LINK, '-flag', 'sha\0nul', 'a/b', 'sha space', Symbol('sha'), 1n, 1, true, Object.create(null)];
+const SAFE_SHA = 'abc1234';
+
+function assertUnsafeSha(err) {
+  assert.equal(err instanceof Error, true);
+  assert.equal(err instanceof TypeError, false);
+  assert.match(err.message, /unsafe release sha/);
+  assert.equal(err.message.includes('\0'), false);
+  return true;
+}
+
+test('release sha helpers format Symbol, BigInt, and null-prototype values without throwing', () => {
+  assert.equal(isSafeReleaseSha(SAFE_SHA), true);
+  assert.equal(isSafeReleaseSha('a'.repeat(40)), true);
+  for (const bad of BAD_SHAS) {
+    assert.equal(isSafeReleaseSha(bad), false);
+    assert.throws(() => upgradeJournalId(bad), assertUnsafeSha);
+    assert.throws(() => rollbackJournalId(bad), assertUnsafeSha);
+    if (bad != null) assert.throws(() => rollbackJournalId(SAFE_SHA, bad), assertUnsafeSha);
+    assert.throws(() => candidateInstallDir('/tmp/releases', bad), assertUnsafeSha);
+  }
+  assert.equal(upgradeJournalId(SAFE_SHA), `upgrade:${SAFE_SHA}`);
+  assert.equal(rollbackJournalId(SAFE_SHA), `upgrade:rollback:${SAFE_SHA}`);
+  assert.equal(rollbackJournalId(SAFE_SHA, null), `upgrade:rollback:${SAFE_SHA}`);
+  assert.equal(rollbackJournalId(SAFE_SHA, undefined), `upgrade:rollback:${SAFE_SHA}`);
+});
+
+test('path helpers reject non-string, blank, NUL, and Symbol inputs before touching git or the filesystem', async (t) => {
+  const releases = mkdtempSync(join(tmpdir(), 'rt-up-paths-'));
+  t.after(() => rmSync(releases, { recursive: true, force: true }));
+  const marker = join(releases, 'keep');
+  writeFileSync(marker, 'stay');
+
+  for (const bad of BAD_PATHS) {
+    assert.throws(() => releasesRootForEntry(bad), /entryPath must be a non-blank string without NUL/);
+    assert.throws(() => unitEntryPath(bad), /releasesRoot must be a non-blank string without NUL/);
+    assert.throws(() => candidateInstallDir(bad, SAFE_SHA), /releasesRoot must be a non-blank string without NUL/);
+    assert.throws(() => candidateEntryPath(bad, SAFE_SHA), /releasesRoot must be a non-blank string without NUL/);
+    assert.throws(() => supervisedStartsPath(bad), /workspace must be a non-blank string without NUL/);
+    await assert.rejects(readActiveSha(bad), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(readPreviousSha(bad), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(writeActiveSha(bad, SAFE_SHA), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(writePreviousSha(bad, SAFE_SHA), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(resolvePinnedSha(bad, releases), /entryPath must be a non-blank string without NUL/);
+    await assert.rejects(resolvePinnedSha(join(releases, 'current', PACKAGE_BIN), bad), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(resolveRunningPin(bad), /entryPath must be a non-blank string without NUL/);
+    await assert.rejects(swapCurrentSymlink(bad, SAFE_SHA), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(pinInstallIsCurrent(bad, SAFE_SHA), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(pinInstallIsCurrent(bad, null), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(pruneOldReleases(bad), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(activateInstalledPin(bad, SAFE_SHA), /releasesRoot must be a non-blank string without NUL/);
+    await assert.rejects(recordSupervisedStart(bad, 1), /workspace must be a non-blank string without NUL/);
+    await assert.rejects(resetSupervisedStarts(bad), /workspace must be a non-blank string without NUL/);
+    await assert.rejects(extractPinFromGitArchive(bad, SAFE_SHA, join(releases, 'dest'), () => {}), /repoRoot must be a non-blank string without NUL/);
+    await assert.rejects(extractPinFromGitArchive(releases, SAFE_SHA, bad, () => {}), /destDir must be a non-blank string without NUL/);
+  }
+
+  assert.equal(readFileSync(marker, 'utf8'), 'stay');
+  assert.equal(await pinInstallIsCurrent(releases, null), false);
+  assert.equal(await pinInstallIsCurrent(releases, undefined), false);
+  assert.equal(await pinInstallIsCurrent(releases, Symbol('sha')), false);
+  assert.equal(await pinInstallIsCurrent(releases, Object.create(null)), false);
+  assert.equal(await pinInstallIsCurrent(releases, 1n), false);
+});
+
+test('defaultReleasesRoot ignores nullish env, non-strings, and NUL overrides', () => {
+  const missingHome = mkdtempSync(join(tmpdir(), 'rt-rel-guard-'));
+  try {
+    const expected = defaultReleasesRoot(missingHome, {});
+    for (const env of [null, 'env', 1, true, Symbol('env'), 1n, []]) {
+      assert.equal(defaultReleasesRoot(missingHome, env), expected);
+    }
+    const nullProto = Object.create(null);
+    nullProto.SOLOSTEWARD_RELEASES_DIR = '/opt/from-null-proto';
+    assert.equal(defaultReleasesRoot(missingHome, nullProto), '/opt/from-null-proto');
+
+    const throwing = {};
+    Object.defineProperty(throwing, 'SOLOSTEWARD_RELEASES_DIR', {
+      get() { throw Symbol('env'); },
+    });
+    throwing.ROUNDTABLE_RELEASES_DIR = '/opt/rt/fallback';
+    assert.equal(defaultReleasesRoot(missingHome, throwing), '/opt/rt/fallback');
+
+    assert.equal(
+      defaultReleasesRoot(missingHome, {
+        SOLOSTEWARD_RELEASES_DIR: 'bad\0dir',
+        ROUNDTABLE_RELEASES_DIR: 12,
+        XDG_DATA_HOME: Symbol('xdg'),
+      }),
+      expected,
+    );
+    assert.equal(
+      defaultReleasesRoot(missingHome, { XDG_DATA_HOME: '/var/data\0' }),
+      expected,
+    );
+    assert.equal(
+      defaultReleasesRoot(missingHome, { SOLOSTEWARD_RELEASES_DIR: '  /opt/ss/releases  ' }),
+      '/opt/ss/releases',
+    );
+    for (const home of [null, undefined, Symbol('home'), 1, Object.create(null), 'bad\0home', '', '   ']) {
+      assert.equal(defaultReleasesRoot(home, {}), defaultReleasesRoot(homedir(), {}));
+    }
+  } finally {
+    rmSync(missingHome, { recursive: true, force: true });
+  }
+});
+
+test('pruneOldReleases accepts nullish and null-prototype options and rejects non-objects', async (t) => {
+  const releases = mkdtempSync(join(tmpdir(), 'rt-prune-guard-'));
+  t.after(() => rmSync(releases, { recursive: true, force: true }));
+  assert.deepEqual(await pruneOldReleases(releases, null), []);
+  assert.deepEqual(await pruneOldReleases(releases, undefined), []);
+  const nullProto = Object.create(null);
+  nullProto.keepRecent = 1;
+  assert.deepEqual(await pruneOldReleases(releases, nullProto), []);
+  const symbolKeep = Object.create(null);
+  symbolKeep.keepRecent = Symbol('keep');
+  assert.deepEqual(await pruneOldReleases(releases, symbolKeep), []);
+  const hostile = Object.create(null);
+  Object.defineProperty(hostile, 'keepRecent', { get() { throw Symbol('keep'); } });
+  await assert.rejects(pruneOldReleases(releases, hostile), /keepRecent is malformed/);
+  for (const options of [Symbol('opts'), 1, 'opts', true, 1n]) {
+    await assert.rejects(pruneOldReleases(releases, options), /options must be an object/);
+  }
+});
+
+test('extractPinFromGitArchive rejects unsafe repo, dest, spawn, and branch args before deleting dest', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-extract-guard-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const destDir = join(root, 'dest');
+  mkdirSync(destDir, { recursive: true });
+  writeFileSync(join(destDir, 'keep'), 'stay');
+  const sha = 'abcdef0123456789abcdef0123456789abcdef01';
+  let spawned = false;
+  const spawnFn = () => {
+    spawned = true;
+    throw new Error('spawn should not be called');
+  };
+
+  await assert.rejects(extractPinFromGitArchive('-repo', sha, destDir, spawnFn), /repoRoot must not start with a dash/);
+  await assert.rejects(extractPinFromGitArchive(root, sha, '-dest', spawnFn), /destDir must not start with a dash/);
+  await assert.rejects(extractPinFromGitArchive(`${root}\n../evil`, sha, destDir, spawnFn), /repoRoot must not start with a dash or contain control/);
+  await assert.rejects(extractPinFromGitArchive(root, sha, destDir, null), /spawnFn must be a function/);
+  await assert.rejects(extractPinFromGitArchive(root, sha, destDir, Symbol('spawn')), /spawnFn must be a function/);
+  await assert.rejects(extractPinFromGitArchive(root, sha, destDir, spawnFn, Symbol('opts')), /options must be an object/);
+  await assert.rejects(extractPinFromGitArchive(root, sha, destDir, spawnFn, 1), /options must be an object/);
+  const nullProto = Object.create(null);
+  nullProto.defaultBranch = Symbol('branch');
+  await assert.rejects(
+    extractPinFromGitArchive(root, sha, destDir, spawnFn, nullProto),
+    /options\.defaultBranch must be a string/,
+  );
+  await assert.rejects(
+    extractPinFromGitArchive(root, sha, destDir, spawnFn, { defaultBranch: 1n }),
+    /options\.defaultBranch must be a string/,
+  );
+  assert.equal(spawned, false);
+  assert.equal(readFileSync(join(destDir, 'keep'), 'utf8'), 'stay');
+
+  const calls = [];
+  const fallingSpawn = (command, args) => {
+    calls.push([command, ...args]);
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    child.on = child.on.bind(child);
+    if (command === 'git' && args.includes('cat-file')) {
+      queueMicrotask(() => child.emit('close', 1, null));
+      return child;
+    }
+    if (command === 'git' && args.includes('symbolic-ref')) {
+      queueMicrotask(() => {
+        child.stdout.write('refs/remotes/origin/release/v1\n');
+        child.stdout.end();
+        child.emit('close', 0, null);
+      });
+      return child;
+    }
+    if (command === 'git' && args.includes('fetch')) {
+      queueMicrotask(() => child.emit('close', 1, null));
+      return child;
+    }
+    throw new Error(`unexpected spawn ${command}`);
+  };
+  const branchOpts = Object.create(null);
+  branchOpts.defaultBranch = '  release/v1  ';
+  await assert.rejects(
+    extractPinFromGitArchive(root, sha, join(root, 'out'), fallingSpawn, branchOpts),
+    /install: git object .* not found/,
+  );
+  const fetches = calls.filter((args) => args.includes('fetch')).map((args) => args.at(-1));
+  assert.deepEqual(fetches, [sha, 'release/v1']);
+  assert.equal(calls.some((args) => args[1] === '-C' && args[2] === root), true);
+  assert.equal(calls.some((args) => args.includes('--upload-pack=evil') || args.includes('-evil')), false);
+});
+
+test('runUpgradeOneShot and runPinRollback guard malformed deps, callbacks, and non-Error throws', async (t) => {
+  const layout = pinTree(t, { currentSha: SAFE_SHA, previousSha: 'prev0001' });
+  const base = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: { ...VALID_SETTINGS, upgrade: { follow: true } },
+    releasesRoot: layout.releases,
+    pinnedSha: layout.currentSha,
+    forge: forgeStub({ head: 'bbb2222', issues: [] }),
+    hooks: hooksStub({ doctorOk: true, smokeOk: true, installs: [], removed: [] }),
+  };
+
+  for (const deps of [null, undefined, 'deps', 1, Symbol('deps'), 1n, []]) {
+    await assert.rejects(runUpgradeOneShot(deps), /deps must be an object/);
+    await assert.rejects(runPinRollback(deps), /deps must be an object/);
+  }
+  await assert.rejects(runUpgradeOneShot({ ...base, settings: null }), /deps\.settings must be an object/);
+  await assert.rejects(runUpgradeOneShot({ ...base, settings: { upgrade: null } }), /deps\.settings\.upgrade must be an object/);
+  await assert.rejects(runUpgradeOneShot({ ...base, settings: Object.create(null) }), /deps\.settings\.upgrade must be an object/);
+  assert.equal(await runUpgradeOneShot({ ...base, settings: { upgrade: { follow: false } } }), 'skipped');
+  assert.equal(await runUpgradeOneShot({ ...base, settings: { upgrade: { follow: Symbol('yes') } } }), 'skipped');
+  await assert.rejects(runUpgradeOneShot({ ...base, workspace: 'bad\0' }), /workspace must be a non-blank string without NUL/);
+  await assert.rejects(runUpgradeOneShot({ ...base, entryPath: Symbol('entry') }), /entryPath must be a non-blank string without NUL/);
+  await assert.rejects(runUpgradeOneShot({ ...base, releasesRoot: '   ' }), /releasesRoot must be a non-blank string without NUL/);
+  await assert.rejects(runUpgradeOneShot({ ...base, forge: null }), /deps\.forge must be an object/);
+  await assert.rejects(runUpgradeOneShot({ ...base, forge: { createIssue() {} } }), /forge\.defaultBranchHead must be a function/);
+  await assert.rejects(runUpgradeOneShot({ ...base, forge: { defaultBranchHead() {}, createIssue: Symbol('issue') } }), /forge\.createIssue must be a function/);
+  await assert.rejects(runUpgradeOneShot({ ...base, hooks: Object.create(null) }), /hooks\.installCandidate must be a function/);
+  await assert.rejects(runUpgradeOneShot({ ...base, inbox: { applied() {} } }), /inbox\.row must be a function/);
+
+  const symbolState = { head: 'ccc3333', issues: [], installs: [], removed: [] };
+  const symbolHooks = hooksStub({ ...symbolState, doctorOk: true, smokeOk: true });
+  symbolHooks.installCandidate = async () => { throw Symbol('boom'); };
+  const symbolOutcome = await runUpgradeOneShot({
+    ...base,
+    forge: forgeStub(symbolState),
+    hooks: symbolHooks,
+  });
+  assert.equal(symbolOutcome, 'failed');
+  assert.match(symbolState.issues[0].body, /Symbol\(boom\)/);
+  assert.equal(symbolState.issues[0].body.includes('\0'), false);
+
+  const nullProtoState = { head: 'ddd4444', issues: [], installs: [], removed: [] };
+  const nullProtoHooks = hooksStub({ ...nullProtoState, doctorOk: true, smokeOk: true });
+  nullProtoHooks.runDoctor = async () => { throw Object.create(null); };
+  const nullProtoOutcome = await runUpgradeOneShot({
+    ...base,
+    forge: forgeStub(nullProtoState),
+    hooks: nullProtoHooks,
+  });
+  assert.equal(nullProtoOutcome, 'failed');
+  assert.match(nullProtoState.issues[0].body, /\[object Object\]/);
+
+  const hostileDeps = Object.create(null);
+  Object.defineProperty(hostileDeps, 'settings', { get() { throw Symbol('settings'); } });
+  await assert.rejects(runUpgradeOneShot(hostileDeps), /settings is malformed/);
+
+  assert.equal(await runPinRollback({ ...base, failedSha: Symbol('sha') }), false);
+  assert.equal(await runPinRollback({ ...base, failedSha: null }), false);
+  assert.equal(await runPinRollback({ ...base, failedSha: '../evil' }), false);
+  assert.equal(await runPinRollback({ ...base, failedSha: '' }), false);
+  assert.equal(await readActiveSha(layout.releases), SAFE_SHA);
+  await assert.rejects(runPinRollback({ ...base, failedSha: 'bad9999', workspace: Symbol('ws') }), /workspace must be a non-blank string without NUL/);
+  await assert.rejects(runPinRollback({ ...base, failedSha: 'bad9999', forge: { createIssue: 'nope' } }), /forge\.createIssue must be a function/);
+  await assert.rejects(runPinRollback({ ...base, failedSha: 'bad9999', forge: Symbol('forge') }), /deps\.forge must be an object/);
+  const rolled = await runPinRollback({
+    workspace: layout.workspace,
+    releasesRoot: layout.releases,
+    failedSha: 'bad9999',
+    forge: Object.assign(Object.create(null), forgeStub({ issues: [], head: 'ignored' })),
+  });
+  assert.equal(rolled, true);
+  assert.equal(await readActiveSha(layout.releases), 'prev0001');
+});
+
+test('supervised start helpers reject Symbol timestamps and non-finite limits without throwing', async (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), 'rt-starts-guard-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  for (const now of [Symbol('now'), Object.create(null), 1n, Number.NaN, Number.POSITIVE_INFINITY, '1', null]) {
+    await assert.rejects(recordSupervisedStart(workspace, now), (err) => {
+      assert.match(err.message, /non-finite timestamp/);
+      assert.equal(err.message.includes('\0'), false);
+      assert.doesNotMatch(err.message, /Cannot convert/);
+      return true;
+    });
+  }
+  assert.equal(await recordSupervisedStart(workspace, 10), 1);
+  for (const starts of [Symbol('n'), Object.create(null), 1n, Number.NaN, Number.POSITIVE_INFINITY, '6', null, undefined]) {
+    assert.equal(supervisedStartLimitExceeded(starts), false);
+  }
+  assert.equal(supervisedStartLimitExceeded(LAUNCHD_START_BURST), false);
+  assert.equal(supervisedStartLimitExceeded(LAUNCHD_START_BURST + 1), true);
 });

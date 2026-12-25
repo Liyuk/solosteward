@@ -1,5 +1,5 @@
 diff --git a/runtime/upgrade.ts b/runtime/upgrade.ts
-index edd6cd2..7a097e8 100644
+index 2b8ea2a..8cbdc70 100644
 --- a/runtime/upgrade.ts
 +++ b/runtime/upgrade.ts
 @@ -1,6 +1,6 @@
@@ -10,43 +10,53 @@ index edd6cd2..7a097e8 100644
 +import { constants, type Dirent } from 'node:fs';
  import { homedir } from 'node:os';
  import { basename, dirname, join } from 'node:path';
- 
-@@ -15,6 +15,8 @@ export const STARTS_JOURNAL = 'starts.jsonl';
+ import { randomUUID } from 'node:crypto';
+@@ -17,6 +17,8 @@ export const STARTS_JOURNAL = 'starts.jsonl';
  export const START_LIMIT_HOUR_MS = 3_600_000;
  /** launchd has no StartLimitBurst; the 6th start within an hour triggers rollback. */
  export const LAUNCHD_START_BURST = 5;
 +export const DEFAULT_KEEP_RECENT_RELEASES = 5;
 +const SHA_RELEASE_RE = /^[0-9a-f]{40}$/i;
+ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
  
- export function upgradeJournalId(sha: string): string {
-   return `upgrade:${sha}`;
-@@ -141,11 +143,72 @@ export async function pinInstallIsCurrent(releasesRoot: string, sha: string): Pr
-   return (await currentSymlinkSha(releasesRoot)) === sha;
+ /** Format untrusted values, including Symbol, BigInt, and null-prototype objects, without throwing. */
+@@ -300,6 +302,77 @@ export async function pinInstallIsCurrent(releasesRoot: unknown, sha: unknown):
+   return (await currentSymlinkSha(root)) === sha;
  }
  
 +export type PruneOldReleasesOptions = {
 +  keepRecent?: number;
 +};
 +
++function keepCountOf(options: unknown): number {
++  if (options === undefined || options === null) return DEFAULT_KEEP_RECENT_RELEASES;
++  if (!isRecord(options)) {
++    throw new TypeError(`options must be an object (${describe(options)})`);
++  }
++  const keepRecent = readField(options, 'keepRecent');
++  if (keepRecent === undefined) return DEFAULT_KEEP_RECENT_RELEASES;
++  if (typeof keepRecent !== 'number' || !Number.isFinite(keepRecent)) return DEFAULT_KEEP_RECENT_RELEASES;
++  return Math.max(0, Math.floor(keepRecent));
++}
++
 +/** Remove older 40-char hex SHA release directories beyond `keepRecent`, preserving `current`, `active`, `previous`, and non-SHA entries. */
-+export async function pruneOldReleases(
-+  releasesRoot: string,
-+  { keepRecent = DEFAULT_KEEP_RECENT_RELEASES }: PruneOldReleasesOptions = {},
-+): Promise<string[]> {
++export async function pruneOldReleases(releasesRoot: unknown, options?: unknown): Promise<string[]> {
++  const root = assertFsPath(releasesRoot, 'releasesRoot');
++  const keepCount = keepCountOf(options);
 +  let entries: Dirent[];
 +  try {
-+    entries = await readdir(releasesRoot, { withFileTypes: true });
++    entries = await readdir(root, { withFileTypes: true });
 +  } catch (err) {
-+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
++    if (errnoCode(err) === 'ENOENT') return [];
 +    throw err;
 +  }
 +
 +  const protectedShas = new Set<string>();
-+  const currentSha = await currentSymlinkSha(releasesRoot);
++  const currentSha = await currentSymlinkSha(root);
 +  if (currentSha) protectedShas.add(currentSha);
-+  const activeSha = await readActiveSha(releasesRoot);
++  const activeSha = await readActiveSha(root);
 +  if (activeSha) protectedShas.add(activeSha);
-+  const previousSha = await readPreviousSha(releasesRoot);
++  const previousSha = await readPreviousSha(root);
 +  if (previousSha) protectedShas.add(previousSha);
 +
 +  const candidates: Array<{ name: string; mtimeMs: number }> = [];
@@ -55,21 +65,20 @@ index edd6cd2..7a097e8 100644
 +    if (!SHA_RELEASE_RE.test(entry.name)) continue;
 +    if (protectedShas.has(entry.name)) continue;
 +    try {
-+      const info = await stat(join(releasesRoot, entry.name));
++      const info = await stat(join(root, entry.name));
 +      candidates.push({ name: entry.name, mtimeMs: info.mtimeMs });
 +    } catch (err) {
-+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
++      if (errnoCode(err) === 'ENOENT') continue;
 +      throw err;
 +    }
 +  }
 +
 +  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
-+  const keepCount = Number.isFinite(keepRecent) ? Math.max(0, Math.floor(keepRecent)) : DEFAULT_KEEP_RECENT_RELEASES;
 +  const toRemove = candidates.slice(keepCount);
 +
 +  const removed: string[] = [];
 +  for (const { name } of toRemove) {
-+    await rm(join(releasesRoot, name), { recursive: true, force: true });
++    await rm(join(root, name), { recursive: true, force: true });
 +    removed.push(name);
 +  }
 +  return removed;
@@ -79,31 +88,35 @@ index edd6cd2..7a097e8 100644
 +  try {
 +    await pruneOldReleases(releasesRoot);
 +  } catch (err) {
-+    const message = err instanceof Error ? err.message : String(err);
-+    console.error(`pruneOldReleases(${releasesRoot}) failed: ${message}`);
++    const message = errorText(err);
++    try {
++      console.error(`pruneOldReleases(${releasesRoot}) failed: ${message}`);
++    } catch { /* logging must not mask activation */ }
 +  }
 +}
 +
- export async function activateInstalledPin(releasesRoot: string, sha: string): Promise<void> {
-   const prior = await readActiveSha(releasesRoot);
-   if (prior && prior !== sha) await writePreviousSha(releasesRoot, prior);
-   await writeActiveSha(releasesRoot, sha);
-   await swapCurrentSymlink(releasesRoot, sha);
-+  await pruneOldReleasesBestEffort(releasesRoot);
+ export async function activateInstalledPin(releasesRoot: unknown, sha: unknown): Promise<void> {
+   const root = assertFsPath(releasesRoot, 'releasesRoot');
+   const safe = assertSafeReleaseSha(sha);
+@@ -307,6 +380,7 @@ export async function activateInstalledPin(releasesRoot: unknown, sha: unknown):
+   await swapCurrentSymlink(root, safe);
+   if (prior && prior !== safe) await writePreviousSha(root, prior);
+   await writeActiveSha(root, safe);
++  await pruneOldReleasesBestEffort(root);
  }
  
  async function runGit(
-@@ -298,6 +361,7 @@ export async function runUpgradeOneShot(deps: UpgradeRunDeps): Promise<'upgraded
-       await writePreviousSha(deps.releasesRoot, deps.pinnedSha);
-       await writeActiveSha(deps.releasesRoot, head);
-       await swapCurrentSymlink(deps.releasesRoot, head);
-+      await pruneOldReleasesBestEffort(deps.releasesRoot);
+@@ -604,6 +678,7 @@ export async function runUpgradeOneShot(deps: unknown): Promise<'upgraded' | 'sk
+         await writePreviousSha(releasesRoot, pinnedSha);
+       }
+       await writeActiveSha(releasesRoot, head);
++      await pruneOldReleasesBestEffort(releasesRoot);
        outcome = 'upgraded';
      } catch (err) {
-       if (await installDirExists(destDir)) {
+       if (swapped && priorCurrentSha && isSafeReleaseSha(priorCurrentSha)) {
 diff --git a/test/v2-upgrade-prune.test.mjs b/test/v2-upgrade-prune.test.mjs
 new file mode 100644
-index 0000000..3dd73d4
+index 0000000..efb30b1
 --- /dev/null
 +++ b/test/v2-upgrade-prune.test.mjs
 @@ -0,0 +1,133 @@
@@ -132,7 +145,7 @@ index 0000000..3dd73d4
 +function makeReleaseDir(releasesRoot, name, mtimeSec) {
 +  const dir = join(releasesRoot, name);
 +  mkdirSync(join(dir, 'bin'), { recursive: true });
-+  writeFileSync(join(dir, 'bin', 'roundtable.ts'), `// ${name}\n`);
++  writeFileSync(join(dir, 'bin', 'solosteward.ts'), `// ${name}\n`);
 +  const t = new Date(mtimeSec * 1000);
 +  utimesSync(dir, t, t);
 +  return dir;
