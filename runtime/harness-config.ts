@@ -427,11 +427,21 @@ export function roleMode(config: HarnessConfig, role: string): RoleModeRow {
   const roles = readOwn(cfg, 'roles');
   if (!isDataRecord(roles)) throw new Error('config.roles must be an object');
   if (Object.hasOwn(roles, roleName)) {
-    const row = roles[roleName];
+    const row = readOwn(roles, roleName);
     if (!isDataRecord(row)) throw new Error(`role "${roleName}" must be an object`);
     const mode = readOwn(row, 'mode');
     if (mode !== 'native' && mode !== 'dispatch') throw new Error(`role "${roleName}" has unknown mode "${describe(mode)}"`);
-    return row as unknown as RoleModeRow;
+    const harness = readOwn(row, 'harness');
+    const model = readOwn(row, 'model');
+    const family = readOwn(row, 'family');
+    const familyOverride = readOwn(row, 'familyOverride');
+    return {
+      mode,
+      ...(harness !== undefined ? { harness: harness as string } : {}),
+      ...(model !== undefined ? { model: model as string } : {}),
+      ...(family !== undefined ? { family: family as string } : {}),
+      ...(familyOverride !== undefined ? { familyOverride: familyOverride as string } : {}),
+    };
   }
   const defaultMode = readOwn(cfg, 'defaultMode');
   if (defaultMode !== 'native' && defaultMode !== 'dispatch') {
@@ -582,14 +592,22 @@ export function nativeLaunch(input: {
   if (main !== 'claude-code') throw new Error(`native role "${role}": main session "${describe(main)}" has no native subagent adapter`);
   if (capability != null && !isDataRecord(capability)) throw new Error(`capability must be an object (${describe(capability)})`);
   if (typeof prompt !== 'string' || prompt.includes('\0')) throw new Error(`prompt must be a string without NUL (${describe(prompt)})`);
-  const family = roleFamily(config as HarnessConfig, role).family;
+  const family = readOwn(roleFamily(config as HarnessConfig, role), 'family');
   if (typeof family !== 'string' || family.trim() === '' || family.includes('\0')) {
     throw new Error(`family for role "${role}" must be a non-blank string without NUL (${describe(family)})`);
   }
+  const resolved = roleMode(config as HarnessConfig, role);
+  const mode = readOwn(resolved, 'mode');
+  const model = readOwn(resolved, 'model');
+  // Pass a fresh row so nativeSubagentSpec cannot read model (or mode) off the prototype chain.
+  const specRow: { mode: string; model?: string } = {
+    mode: typeof mode === 'string' ? mode : '',
+    ...(model !== undefined ? { model: model as string } : {}),
+  };
   const nativeSubagents = capability != null && readOwn(capability, 'nativeSubagents') === true;
   return nativeSubagentSpec({
     role,
-    row: roleMode(config as HarnessConfig, role),
+    row: specRow,
     family,
     prompt,
     capability: capability == null ? capability : { nativeSubagents },
@@ -683,6 +701,18 @@ function routingFactsOf(routing: unknown, now: unknown): RoutingFacts {
   }
 }
 
+function hostAgentModel(roles: object): string | undefined {
+  for (const role of ROLES) {
+    const entry = readOwn(roles, role);
+    if (!isDataRecord(entry)) continue;
+    if (readOwn(entry, 'harness') !== 'host-agent') continue;
+    const model = readOwn(entry, 'model');
+    if (!nonEmpty(model)) throw new Error(`routing host-agent model must be a non-blank string without NUL (${describe(model)})`);
+    return model;
+  }
+  return undefined;
+}
+
 /** Ordered candidates per role: the role's dispatch target or main-session target, then the host agent's routed model last. */
 export function buildCandidates(input: {
   config: HarnessConfig;
@@ -695,27 +725,29 @@ export function buildCandidates(input: {
   const now = readOwn(raw, 'now');
   if (!isDataRecord(config)) throw new Error(`config must be an object (${describe(config)})`);
   const facts = routingFactsOf(routing, now);
-  if (!isDataRecord(facts) || !isDataRecord(facts.roles)) throw new Error('routing facts require roles');
-  const host = ROLES.map((role) => (Object.hasOwn(facts.roles, role) ? facts.roles[role] : undefined)).find((entry) => isDataRecord(entry) && entry.harness === 'host-agent');
-  if (host && !nonEmpty(host.model)) throw new Error(`routing host-agent model must be a non-blank string without NUL (${describe(host.model)})`);
+  const roleFacts = isDataRecord(facts) ? readOwn(facts, 'roles') : undefined;
+  if (!isDataRecord(roleFacts)) throw new Error('routing facts require roles');
+  const hostModel = hostAgentModel(roleFacts);
   return Object.fromEntries(ROLES.map((role) => {
     const row = roleMode(config as HarnessConfig, role);
+    const mode = readOwn(row, 'mode');
     let first: CandidateEntry;
-    if (row.mode === 'dispatch') {
+    if (mode === 'dispatch') {
       const harness = readOwn(row, 'harness');
       const model = readOwn(row, 'model');
       if (!nonEmpty(harness)) throw new Error(`role "${role}" dispatch harness must be a non-blank string without NUL (${describe(harness)})`);
       if (!nonEmpty(model)) throw new Error(`role "${role}" dispatch model must be a non-blank string without NUL (${describe(model)})`);
       first = { harness, model };
     } else {
-      if (!Object.hasOwn(facts.roles, role) || !isDataRecord(facts.roles[role])) throw new Error(`routing facts missing role "${role}"`);
-      const model = readOwn(facts.roles[role], 'model');
+      const entry = readOwn(roleFacts, role);
+      if (!isDataRecord(entry)) throw new Error(`routing facts missing role "${role}"`);
+      const model = readOwn(entry, 'model');
       if (!nonEmpty(model)) throw new Error(`routing facts role "${role}" model must be a non-blank string without NUL (${describe(model)})`);
       first = nativeTarget(config as HarnessConfig, role, model);
     }
     const list = [first];
-    if (host && nonEmpty(host.model) && (list.at(-1)!.harness !== 'host-agent' || list.at(-1)!.model !== host.model)) {
-      list.push({ harness: 'host-agent', model: host.model });
+    if (hostModel && (list.at(-1)!.harness !== 'host-agent' || list.at(-1)!.model !== hostModel)) {
+      list.push({ harness: 'host-agent', model: hostModel });
     }
     return [role, list];
   }));

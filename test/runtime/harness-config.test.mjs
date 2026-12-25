@@ -310,6 +310,16 @@ test('role, family, and launch helpers use own properties and reject malformed a
   assert.throws(() => nativeLaunch({ config: claude, role: 'chief', prompt: 'P\0', capability: { nativeSubagents: true } }), closed(/NUL/));
   assert.throws(() => nativeLaunch({ config: claude, role: 'chief', prompt: 'P', capability: sym }), closed(/capability/));
   assert.throws(() => nativeLaunch({ config: claude, role: 'chief', prompt: 'P', capability: inheritedCapability }), /native subagent capability/);
+  const leakedRow = Object.create({ model: 'leaked-from-prototype' });
+  leakedRow.mode = 'native';
+  const leakedSpec = nativeLaunch({ config: { ...claude, roles: { chief: leakedRow } }, role: 'chief', prompt: 'P', capability: { nativeSubagents: true } });
+  assert.equal(leakedSpec.model, 'sonnet');
+  assert.equal(leakedSpec.model.includes('leaked'), false);
+  const throwingModel = Object.defineProperty({ mode: 'native' }, 'model', {
+    enumerable: true,
+    get() { throw new TypeError('model getter'); },
+  });
+  assert.throws(() => nativeLaunch({ config: { ...claude, roles: { chief: throwingModel } }, role: 'chief', prompt: 'P', capability: { nativeSubagents: true } }), closed(/model/));
   assert.throws(() => implementerLaunch(null), closed(/implementer launch options/));
   assert.throws(() => implementerLaunch({ config: null, facts }), closed(/config must be an object/));
   assert.throws(() => implementerLaunch({ config, facts: null }), closed(/facts must be an object/));
@@ -337,6 +347,35 @@ test('candidate helpers reject malformed tables, windows, deny lists, Symbol fie
   const built = buildCandidates({ config, routing, now: Date.parse('2026-06-01T00:00:00Z') });
   assert.equal(built.developer[0].harness, 'pi');
   assert.equal(built.chief[0].harness, 'host-agent');
+  const inheritedHost = Object.create({ harness: 'host-agent', model: 'leaked-host' });
+  const inheritedRoutingRoles = Object.fromEntries(ROLES.map((role) => [role, { harness: 'pi', model: `model-${role}`, tier: 'strong' }]));
+  inheritedRoutingRoles.developer = inheritedHost;
+  const builtInherited = buildCandidates({
+    config,
+    routing: {
+      version: 1,
+      windows: [{ id: 'inherited', from: '2020-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z', roles: inheritedRoutingRoles }],
+    },
+    now: Date.parse('2026-06-01T00:00:00Z'),
+  });
+  assert.equal(builtInherited.developer.length, 1);
+  assert.deepEqual(builtInherited.developer[0], { harness: 'pi', model: 'vendor/developer-model' });
+  for (const role of ROLES) {
+    assert.equal(builtInherited[role].some((entry) => entry.model === 'leaked-host'), false, role);
+  }
+  const throwingHost = { tier: 'strong' };
+  Object.defineProperty(throwingHost, 'harness', { enumerable: true, get() { throw new TypeError('harness getter'); } });
+  Object.defineProperty(throwingHost, 'model', { enumerable: true, get() { throw new TypeError('model getter'); } });
+  const throwingRoutingRoles = Object.fromEntries(ROLES.map((role) => [role, { harness: 'pi', model: `model-${role}`, tier: 'strong' }]));
+  throwingRoutingRoles.chief = throwingHost;
+  assert.throws(() => buildCandidates({
+    config,
+    routing: {
+      version: 1,
+      windows: [{ id: 'throw', from: '2020-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z', roles: throwingRoutingRoles }],
+    },
+    now: Date.parse('2026-06-01T00:00:00Z'),
+  }), closed(/harness|model/));
 
   assert.throws(() => applyDeny(null, []), closed(/candidates must be an object/));
   assert.throws(() => applyDeny([], []), closed(/candidates must be an object/));
