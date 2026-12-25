@@ -4,119 +4,149 @@ import { posix } from 'node:path';
 
 import type { Settings } from './pipeline.ts';
 import { hasActiveClaim, openInbox, type InboxRow } from './inbox.ts';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try { const proto = Object.getPrototypeOf(value); return proto === Object.prototype || proto === null; }
+  catch { return false; }
+}
+function isHost(value: unknown): value is object {
   return typeof value === 'object' && value !== null;
 }
 
+/** Own data only. Inherited keys and throwing getters are missing, never an unhandled TypeError. */
+function readOwn(record: object, key: string): unknown {
+  try { if (!Object.hasOwn(record, key)) return undefined; return (record as Record<string, unknown>)[key]; }
+  catch { return undefined; }
+}
+
+/** Inherited methods stay visible. A throwing getter is absent. */
+function readCallable(record: object, key: string): ((...args: unknown[]) => unknown) | null {
+  try {
+    const value = (record as Record<string, unknown>)[key];
+    return typeof value === 'function' ? value as (...args: unknown[]) => unknown : null;
+  } catch { return null; }
+}
+function assignHookValue(hook: object, value: unknown): void {
+  try { (hook as { value: unknown }).value = value; } catch { /* throwing setter */ }
+}
 function nonEmptyCheckName(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
+function isArrayIndex(key: string): boolean {
+  const index = Number(key);
+  return key.length > 0 && key.length <= 10 && Number.isInteger(index) && index >= 0 && index < 2 ** 32 - 1 && String(index) === key;
+}
+
+/** Present indexes only, so a sparse array cannot force a walk of every hole. */
+function arrayIndexes(rows: object): string[] {
+  try { return Object.getOwnPropertyNames(rows).filter(isArrayIndex).sort((a, b) => Number(a) - Number(b)); }
+  catch { return []; }
+}
+function ownItems(value: unknown): unknown[] {
+  return Array.isArray(value) ? arrayIndexes(value).map((index) => readOwn(value, index)) : [];
+}
+function arrayLength(rows: readonly unknown[]): number | null {
+  try {
+    const length = (rows as { length: unknown }).length;
+    return typeof length === 'number' && Number.isInteger(length) && length >= 0 && length < 2 ** 32 ? length : null;
+  } catch { return null; }
+}
+
+type InboxKindMap = {
+  readonly implementerRun: 'implementer_run'; readonly implementerFail: 'implementer_fail';
+  readonly review: 'review'; readonly reviewFail: 'review_fail';
+  readonly fixerRun: 'fixer_run'; readonly fixerFail: 'fixer_fail';
+  readonly restartBudgetExhaustion: 'restart_budget_exhaustion';
+};
 
 /** Inbox row kinds the v2 pipeline writes; exams and usage caps read these strings. */
-export const INBOX_KIND = {
-  implementerRun: 'implementer_run',
-  implementerFail: 'implementer_fail',
-  review: 'review',
-  reviewFail: 'review_fail',
-  fixerRun: 'fixer_run',
-  fixerFail: 'fixer_fail',
+export const INBOX_KIND = Object.freeze(Object.assign(Object.create(null), {
+  implementerRun: 'implementer_run', implementerFail: 'implementer_fail', review: 'review',
+  reviewFail: 'review_fail', fixerRun: 'fixer_run', fixerFail: 'fixer_fail',
   restartBudgetExhaustion: 'restart_budget_exhaustion',
-} as const;
+})) as InboxKindMap;
 
 const USAGE_INBOX_KINDS = new Set<string>([
-  INBOX_KIND.implementerRun,
-  INBOX_KIND.implementerFail,
-  INBOX_KIND.review,
-  INBOX_KIND.reviewFail,
-  INBOX_KIND.fixerRun,
-  INBOX_KIND.fixerFail,
+  INBOX_KIND.implementerRun, INBOX_KIND.implementerFail, INBOX_KIND.review,
+  INBOX_KIND.reviewFail, INBOX_KIND.fixerRun, INBOX_KIND.fixerFail,
 ]);
 
 export type DefaultBranchCheck = {
-  name: string;
-  status: 'queued' | 'in_progress' | 'completed';
-  conclusion: 'success' | 'failure' | 'cancelled' | 'skipped' | 'timed_out' | null;
-  runId?: string;
+  name: string; status: 'queued' | 'in_progress' | 'completed';
+  conclusion: 'success' | 'failure' | 'cancelled' | 'skipped' | 'timed_out' | null; runId?: string;
 };
+
+type CheckRun = { name: string; status: string | undefined; conclusion: string | undefined };
 
 export function pollMergeRequiredCheckNames(settings: Settings | unknown): string[] {
   const names: string[] = [];
-  const merge = isRecord(settings) && isRecord(settings.merge) ? settings.merge : null;
-  const required = merge && Array.isArray(merge.requiredChecks) ? merge.requiredChecks : [];
-  for (const name of required) {
+  if (!isPlainObject(settings)) return names;
+  const merge = readOwn(settings, 'merge');
+  for (const name of ownItems(isPlainObject(merge) ? readOwn(merge, 'requiredChecks') : undefined)) {
     if (nonEmptyCheckName(name)) names.push(name);
   }
-  const e2e = isRecord(settings) && isRecord(settings.e2e) ? settings.e2e.checkName : undefined;
-  if (nonEmptyCheckName(e2e) && !names.includes(e2e)) names.push(e2e);
+  const e2e = readOwn(settings, 'e2e');
+  const checkName = isPlainObject(e2e) ? readOwn(e2e, 'checkName') : undefined;
+  if (nonEmptyCheckName(checkName) && !names.includes(checkName)) names.push(checkName);
   return names;
 }
-
-function usableChecks(checks: readonly unknown[]): DefaultBranchCheck[] {
-  const runs: DefaultBranchCheck[] = [];
-  for (const check of checks) {
-    if (!isRecord(check) || typeof check.name !== 'string') continue;
-    runs.push(check as DefaultBranchCheck);
+function usableChecks(checks: readonly unknown[]): CheckRun[] {
+  const runs: CheckRun[] = [];
+  for (const check of ownItems(checks)) {
+    if (!isPlainObject(check)) continue;
+    const name = readOwn(check, 'name');
+    if (typeof name !== 'string') continue;
+    const status = readOwn(check, 'status');
+    const conclusion = readOwn(check, 'conclusion');
+    runs.push({
+      name,
+      status: typeof status === 'string' ? status : undefined,
+      conclusion: typeof conclusion === 'string' ? conclusion : undefined,
+    });
   }
   return runs;
 }
-
-function requiredChecksAllGreen(checks: DefaultBranchCheck[], required: readonly unknown[]): boolean {
-  const byName = new Map<unknown, DefaultBranchCheck>(checks.map((c) => [c.name, c]));
+function requiredChecksAllGreen(checks: readonly CheckRun[], required: readonly unknown[]): boolean {
+  const byName = new Map<unknown, CheckRun>(checks.map((check) => [check.name, check]));
   for (const name of required) {
     const run = byName.get(name);
     if (!run || run.status !== 'completed' || run.conclusion !== 'success') return false;
   }
   for (const run of checks) {
     if (required.includes(run.name)) continue;
-    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) {
-      return false;
-    }
+    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) return false;
   }
   return true;
 }
 
 export type DefaultBranchPhase = 'green' | 'pending' | 'red';
 
-export function defaultBranchPhase(
-  checks: DefaultBranchCheck[],
-  required: readonly string[],
-): DefaultBranchPhase {
+export function defaultBranchPhase(checks: DefaultBranchCheck[], required: readonly string[]): DefaultBranchPhase {
   if (!Array.isArray(checks) || !Array.isArray(required)) return 'pending';
   const runs = usableChecks(checks);
-  if (requiredChecksAllGreen(runs, required)) return 'green';
-  const byName = new Map<unknown, DefaultBranchCheck>(runs.map((c) => [c.name, c]));
-  for (const name of required) {
+  const names = ownItems(required);
+  if (requiredChecksAllGreen(runs, names)) return 'green';
+  const byName = new Map<unknown, CheckRun>(runs.map((check) => [check.name, check]));
+  for (const name of names) {
     const run = byName.get(name);
-    if (!run) return 'pending';
-    if (run.status === 'queued' || run.status === 'in_progress') return 'pending';
-    if (run.status !== 'completed') return 'pending';
+    if (!run || run.status === 'queued' || run.status === 'in_progress' || run.status !== 'completed') return 'pending';
   }
-  for (const name of required) {
+  for (const name of names) {
     const run = byName.get(name);
     if (!run) return 'pending';
     if (run.conclusion === 'failure' || run.conclusion === 'timed_out') return 'red';
   }
   for (const run of runs) {
-    if (required.includes(run.name)) continue;
-    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) {
-      return 'red';
-    }
+    if (names.includes(run.name)) continue;
+    if (run.status === 'completed' && (run.conclusion === 'failure' || run.conclusion === 'timed_out')) return 'red';
   }
   return 'pending';
 }
 
 export interface PollHook {
-  polled?: { value: boolean };
-  usagePaused?: { value: boolean };
-  claimIssue?: { value: number | null };
+  polled?: { value: boolean }; usagePaused?: { value: boolean }; claimIssue?: { value: number | null };
 }
-
-export interface ForgeIssue {
-  number: number;
-  body: string;
-  labels: readonly string[];
-}
+export interface ForgeIssue { number: number; body: string; labels: readonly string[]; }
 
 export interface ForgeClient {
   listOpenIssues(): Promise<ForgeIssue[]>;
@@ -135,36 +165,23 @@ export interface GitClient {
   resetToDefaultHead?(issue: number, branch: string): Promise<string>;
 }
 
-export type PollCycleStats = {
-  eligibleCount: number;
-  claimedIssue: number | null;
-};
-
-export type PollContext = PollHook & {
-  workspace?: string;
-  settings?: Settings;
-  forge?: ForgeClient;
-};
+export type PollCycleStats = { eligibleCount: number; claimedIssue: number | null };
+export type PollContext = PollHook & { workspace?: string; settings?: Settings; forge?: ForgeClient };
 
 const REFUSE_MISSING_TEST =
   'SoloSteward refused this issue: the body must include a `Test:` line with a repository-relative test path.';
 
 export function issueLabels(issue: ForgeIssue): string[] {
-  if (!isRecord(issue) || !Array.isArray(issue.labels)) return [];
-  const names: string[] = [];
-  for (const label of issue.labels) {
-    if (typeof label === 'string') names.push(label);
-  }
-  return names;
+  if (!isPlainObject(issue)) return [];
+  return ownItems(readOwn(issue, 'labels')).filter((label): label is string => typeof label === 'string');
 }
 
 export function issueHasLabel(issue: ForgeIssue, name: string): boolean {
-  if (typeof name !== 'string') return false;
-  return issueLabels(issue).includes(name);
+  return typeof name === 'string' && issueLabels(issue).includes(name);
 }
-
-function issueHasTag(issue: ForgeIssue, tag: string): boolean { return issueHasLabel(issue, `ss:${tag}`) || issueHasLabel(issue, `rt:${tag}`); }
-
+function issueHasTag(issue: ForgeIssue, tag: string): boolean {
+  return issueHasLabel(issue, `ss:${tag}`) || issueHasLabel(issue, `rt:${tag}`);
+}
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -193,100 +210,99 @@ export function parseTestField(body: string): string | null {
 }
 
 export function isAdmittedChild(issue: ForgeIssue, parent: ForgeIssue | null): boolean {
-  if (!isRecord(issue)) return false;
-  const body = stripHtmlComments(issue.body);
+  if (!isPlainObject(issue)) return false;
+  const body = stripHtmlComments(readOwn(issue, 'body') as string);
   if (!issueHasTag(issue, 'go')) return false;
   if (issueHasTag(issue, 'hold') || issueHasTag(issue, 'ask') || issueHasTag(issue, 'blocked')) return false;
-  if (!bodyHasField(body, 'Requirement:') || !bodyHasField(body, 'Expected:') || !bodyHasField(body, 'Test:')) {
-    return false;
-  }
+  if (!bodyHasField(body, 'Requirement:') || !bodyHasField(body, 'Expected:') || !bodyHasField(body, 'Test:')) return false;
   const parentNum = parseRequirementNumber(body);
-  if (parentNum == null || !isRecord(parent)) return false;
-  if (parent.number !== parentNum) return false;
+  if (parentNum == null || !isPlainObject(parent) || readOwn(parent, 'number') !== parentNum) return false;
   return issueHasTag(parent, 'requirement');
 }
-
 function inboxRows(inbox: unknown): readonly unknown[] | null {
-  if (!isRecord(inbox) || typeof inbox.rows !== 'function') return null;
-  const listed = inbox.rows();
+  if (!isHost(inbox)) return null;
+  const rowsFn = readCallable(inbox, 'rows');
+  if (!rowsFn) return null;
+  const listed = rowsFn.call(inbox);
   return Array.isArray(listed) ? listed : null;
 }
-
+function presentEntries(rows: readonly unknown[]): { index: number; row: unknown }[] {
+  return arrayIndexes(rows).map((index) => ({ index: Number(index), row: readOwn(rows, index) }));
+}
 function rowBody(row: unknown): Record<string, unknown> | null {
-  if (!isRecord(row) || !isRecord(row.body)) return null;
-  return row.body;
+  if (!isPlainObject(row)) return null;
+  const body = readOwn(row, 'body');
+  return isPlainObject(body) ? body : null;
 }
-
 function rowKind(row: unknown): string | null {
-  if (!isRecord(row) || typeof row.kind !== 'string') return null;
-  return row.kind;
+  if (!isPlainObject(row)) return null;
+  const kind = readOwn(row, 'kind');
+  return typeof kind === 'string' ? kind : null;
 }
-
 function rowIssue(row: unknown): number | null {
   const body = rowBody(row);
-  return body && typeof body.issue === 'number' ? body.issue : null;
+  if (!body) return null;
+  const issue = readOwn(body, 'issue');
+  return typeof issue === 'number' ? issue : null;
 }
-
+function rowId(row: unknown): string | null {
+  if (!isPlainObject(row)) return null;
+  const id = readOwn(row, 'id');
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
 function issueNumberKey(issueNumber: unknown): string {
   return typeof issueNumber === 'number' && Number.isFinite(issueNumber) ? String(issueNumber) : 'invalid';
 }
 
-export function implementerGeneration(
-  inbox: { rows(): readonly InboxRow[] },
-  issueNumber: number,
-): number {
+export function implementerGeneration(inbox: { rows(): readonly InboxRow[] }, issueNumber: number): number {
   const rows = inboxRows(inbox);
   if (!rows) return 0;
   let generation = 0;
-  for (const row of rows) {
-    if (rowKind(row) !== 'implementer_reset' || rowIssue(row) !== issueNumber) continue;
-    const value = rowBody(row)?.generation;
+  for (const entry of presentEntries(rows)) {
+    if (rowKind(entry.row) !== 'implementer_reset' || rowIssue(entry.row) !== issueNumber) continue;
+    const body = rowBody(entry.row);
+    const value = body ? readOwn(body, 'generation') : undefined;
     if (typeof value === 'number' && Number.isInteger(value) && value > generation) generation = value;
   }
   return generation;
 }
 
-export function implementerFailsSinceReset(
-  inbox: { rows(): readonly InboxRow[] },
-  issueNumber: number,
-): number {
+export function implementerFailsSinceReset(inbox: { rows(): readonly InboxRow[] }, issueNumber: number): number {
   const rows = inboxRows(inbox);
   if (!rows) return 0;
+  const entries = presentEntries(rows);
   let resetAt = -1;
-  for (let i = 0; i < rows.length; i += 1) {
-    if (rowKind(rows[i]) === 'implementer_reset' && rowIssue(rows[i]) === issueNumber) resetAt = i;
+  for (const entry of entries) {
+    if (rowKind(entry.row) === 'implementer_reset' && rowIssue(entry.row) === issueNumber) resetAt = entry.index;
   }
   let count = 0;
-  for (let i = resetAt + 1; i < rows.length; i += 1) {
-    if (rowKind(rows[i]) === INBOX_KIND.implementerFail && rowIssue(rows[i]) === issueNumber) count += 1;
+  for (const entry of entries) {
+    if (entry.index <= resetAt) continue;
+    if (rowKind(entry.row) === INBOX_KIND.implementerFail && rowIssue(entry.row) === issueNumber) count += 1;
   }
   return count;
 }
 
-export function claimIdForIssue(
-  inbox: { rows(): readonly InboxRow[] },
-  issueNumber: number,
-): string {
+export function claimIdForIssue(inbox: { rows(): readonly InboxRow[] }, issueNumber: number): string {
   const generation = implementerGeneration(inbox, issueNumber);
   const key = issueNumberKey(issueNumber);
   return generation === 0 ? `claim:issue:${key}` : `claim:issue:${key}:${generation}`;
 }
 
 export function releaseClaimsForIssue(
-  inbox: {
-    rows(): readonly InboxRow[];
-    applied(id: string): boolean;
-    markApplied(id: string): void;
-  },
+  inbox: { rows(): readonly InboxRow[]; applied(id: string): boolean; markApplied(id: string): void },
   issueNumber: number,
 ): void {
-  if (!isRecord(inbox) || typeof inbox.applied !== 'function' || typeof inbox.markApplied !== 'function') return;
+  if (!isHost(inbox)) return;
+  const applied = readCallable(inbox, 'applied');
+  const markApplied = readCallable(inbox, 'markApplied');
+  if (!applied || !markApplied) return;
   const rows = inboxRows(inbox);
   if (!rows) return;
-  for (const row of rows) {
-    if (rowKind(row) !== 'claim' || rowIssue(row) !== issueNumber) continue;
-    if (!isRecord(row) || typeof row.id !== 'string' || row.id.length === 0) continue;
-    if (!inbox.applied(row.id)) inbox.markApplied(row.id);
+  for (const entry of presentEntries(rows)) {
+    if (rowKind(entry.row) !== 'claim' || rowIssue(entry.row) !== issueNumber) continue;
+    const id = rowId(entry.row);
+    if (id && !applied.call(inbox, id)) markApplied.call(inbox, id);
   }
 }
 
@@ -295,99 +311,82 @@ export function noteOwnerImplementerReset(
   inbox: { rows(): readonly InboxRow[]; append(row: InboxRow): boolean },
   issueNumber: number,
 ): void {
-  if (!isRecord(inbox) || typeof inbox.append !== 'function') return;
-  if (typeof issueNumber !== 'number' || !Number.isFinite(issueNumber)) return;
+  if (!isHost(inbox)) return;
+  const append = readCallable(inbox, 'append');
+  if (!append || typeof issueNumber !== 'number' || !Number.isFinite(issueNumber)) return;
   const rows = inboxRows(inbox);
   if (!rows) return;
   let lastBlock = -1;
   let lastReset = -1;
   let resets = 0;
-  for (let i = 0; i < rows.length; i += 1) {
-    if (rowIssue(rows[i]) !== issueNumber) continue;
-    const kind = rowKind(rows[i]);
-    if (kind === 'implementer_blocked') lastBlock = i;
-    if (kind === 'implementer_reset') {
-      lastReset = i;
-      resets += 1;
-    }
+  for (const entry of presentEntries(rows)) {
+    if (rowIssue(entry.row) !== issueNumber) continue;
+    const kind = rowKind(entry.row);
+    if (kind === 'implementer_blocked') lastBlock = entry.index;
+    if (kind === 'implementer_reset') { lastReset = entry.index; resets += 1; }
   }
   if (lastBlock < 0 || lastReset > lastBlock) return;
-  const generation = resets + 1;
-  inbox.append({
-    id: `implementer_reset:${issueNumber}:${generation}`,
+  append.call(inbox, {
+    id: `implementer_reset:${issueNumber}:${resets + 1}`,
     kind: 'implementer_reset',
-    body: { issue: issueNumber, generation },
+    body: { issue: issueNumber, generation: resets + 1 },
   });
 }
 
 export async function poll(ctx: PollContext = {}): Promise<PollCycleStats> {
   const stats: PollCycleStats = { eligibleCount: 0, claimedIssue: null };
-  if (!isRecord(ctx)) return stats;
-  if (isRecord(ctx.polled)) ctx.polled.value = true;
-  const forge = ctx.forge;
-  const workspace = ctx.workspace;
-  if (
-    !isRecord(forge)
-    || typeof workspace !== 'string'
-    || workspace.trim() === ''
-    || workspace.includes('\0')
-    || typeof forge.listOpenIssues !== 'function'
-  ) {
-    return stats;
-  }
-
+  if (!isPlainObject(ctx)) return stats;
+  const polled = readOwn(ctx, 'polled');
+  if (isHost(polled)) assignHookValue(polled, true);
+  const forge = readOwn(ctx, 'forge');
+  const workspace = readOwn(ctx, 'workspace');
+  if (!isHost(forge) || typeof workspace !== 'string' || workspace.trim() === '' || workspace.includes('\0')) return stats;
+  const listOpenIssues = readCallable(forge, 'listOpenIssues');
+  if (!listOpenIssues) return stats;
   const inbox = openInbox(workspace);
-  const listed = await forge.listOpenIssues();
+  const listed = await listOpenIssues.call(forge);
   if (!Array.isArray(listed)) return stats;
-  const issues = listed.filter((issue): issue is ForgeIssue => isRecord(issue) && Number.isSafeInteger(issue.number));
+  const issues: { number: number; issue: object }[] = [];
+  for (const issue of ownItems(listed)) {
+    if (!isPlainObject(issue)) continue;
+    const number = readOwn(issue, 'number');
+    if (typeof number === 'number' && Number.isSafeInteger(number)) issues.push({ number, issue });
+  }
   issues.sort((a, b) => a.number - b.number);
-
-  for (const issue of issues) {
+  const usagePaused = readOwn(ctx, 'usagePaused');
+  const claimIssue = readOwn(ctx, 'claimIssue');
+  const settings = readOwn(ctx, 'settings');
+  const listChecks = readCallable(forge, 'listDefaultBranchCheckRuns');
+  const addComment = readCallable(forge, 'addComment');
+  const getIssue = readCallable(forge, 'getIssue');
+  for (const item of issues) {
+    const issue = item.issue as ForgeIssue;
     if (!issueHasTag(issue, 'go') || issueHasTag(issue, 'blocked')) continue;
-    const body = stripHtmlComments(issue.body);
+    const body = stripHtmlComments(readOwn(item.issue, 'body') as string);
     if (!bodyHasField(body, 'Test:')) {
-      const refuseId = `refuse:issue:${issue.number}:missing-test`;
-      if (
-        inbox.append({
-          id: refuseId,
-          kind: 'refused',
-          body: { issue: issue.number, reason: 'missing_test' },
-        })
-      ) {
-        if (typeof forge.addComment === 'function') {
-          await forge.addComment(issue.number, REFUSE_MISSING_TEST);
-        }
-      }
+      const refused = inbox.append({
+        id: `refuse:issue:${item.number}:missing-test`,
+        kind: 'refused',
+        body: { issue: item.number, reason: 'missing_test' },
+      });
+      if (refused && addComment) await addComment.call(forge, item.number, REFUSE_MISSING_TEST);
       continue;
     }
-
-    if (isRecord(ctx.usagePaused) && ctx.usagePaused.value) continue;
+    if (isHost(usagePaused) && readOwn(usagePaused, 'value')) continue;
     // Claims pause only while the default branch phase is red; pending CI does not block claims.
-    if (ctx.settings && typeof forge.listDefaultBranchCheckRuns === 'function') {
-      const phase = defaultBranchPhase(
-        await forge.listDefaultBranchCheckRuns(),
-        pollMergeRequiredCheckNames(ctx.settings),
-      );
+    if (settings && listChecks) {
+      const phase = defaultBranchPhase(await listChecks.call(forge) as DefaultBranchCheck[], pollMergeRequiredCheckNames(settings));
       if (phase === 'red') return stats;
     }
-
     const reqNum = parseRequirementNumber(body);
-    const parent = reqNum == null || typeof forge.getIssue !== 'function' ? null : await forge.getIssue(reqNum);
-    if (!isAdmittedChild(issue, parent)) continue;
+    const parent = reqNum == null || !getIssue ? null : await getIssue.call(forge, reqNum);
+    if (!isAdmittedChild(issue, parent as ForgeIssue | null)) continue;
     stats.eligibleCount += 1;
     if (hasActiveClaim(inbox)) return stats;
-
-    noteOwnerImplementerReset(inbox, issue.number);
-    const claimId = claimIdForIssue(inbox, issue.number);
-    if (
-      inbox.append({
-        id: claimId,
-        kind: 'claim',
-        body: { issue: issue.number },
-      })
-    ) {
-      stats.claimedIssue = issue.number;
-      if (isRecord(ctx.claimIssue)) ctx.claimIssue.value = issue.number;
+    noteOwnerImplementerReset(inbox, item.number);
+    if (inbox.append({ id: claimIdForIssue(inbox, item.number), kind: 'claim', body: { issue: item.number } })) {
+      stats.claimedIssue = item.number;
+      if (isHost(claimIssue)) assignHookValue(claimIssue, item.number);
       return stats;
     }
   }
@@ -395,23 +394,9 @@ export async function poll(ctx: PollContext = {}): Promise<PollCycleStats> {
 }
 
 export type MergeTier = "auto-silent" | "approve-first";
-
-export interface IntakeComment {
-  body: string;
-}
-
-export interface IntakeIssue {
-  body: string;
-  labels: readonly string[];
-  comments?: readonly IntakeComment[];
-}
-
-export interface IntakeSettings {
-  merge: {
-    autoPaths: readonly string[];
-    safetyPaths: readonly string[];
-  };
-}
+export interface IntakeComment { body: string; }
+export interface IntakeIssue { body: string; labels: readonly string[]; comments?: readonly IntakeComment[]; }
+export interface IntakeSettings { merge: { autoPaths: readonly string[]; safetyPaths: readonly string[]; }; }
 
 /** Remove HTML comments (`<!--` … `-->`) from issue text before any prompt is built. */
 export function stripHtmlComments(text: string): string {
@@ -420,15 +405,10 @@ export function stripHtmlComments(text: string): string {
   let i = 0;
   while (i < text.length) {
     const start = text.indexOf("<!--", i);
-    if (start === -1) {
-      out += text.slice(i);
-      break;
-    }
+    if (start === -1) { out += text.slice(i); break; }
     out += text.slice(i, start);
     const end = text.indexOf("-->", start + 4);
-    if (end === -1) {
-      break;
-    }
+    if (end === -1) break;
     i = end + 3;
   }
   return out;
@@ -436,35 +416,28 @@ export function stripHtmlComments(text: string): string {
 
 /** Build role prompt text from an issue. Labels and tier are not read from this string. */
 export function buildPrompt(issue: IntakeIssue): string {
-  if (!isRecord(issue)) return "";
+  if (!isPlainObject(issue)) return "";
   const parts: string[] = [];
-  if (typeof issue.body === "string") parts.push(issue.body);
-  if (Array.isArray(issue.comments)) {
-    for (const comment of issue.comments) {
-      if (!isRecord(comment) || typeof comment.body !== "string") continue;
-      parts.push(comment.body);
-    }
+  const body = readOwn(issue, "body");
+  if (typeof body === "string") parts.push(body);
+  for (const comment of ownItems(readOwn(issue, "comments"))) {
+    if (!isPlainObject(comment)) continue;
+    const text = readOwn(comment, "body");
+    if (typeof text === "string") parts.push(text);
   }
-  return stripHtmlComments(parts.join("\n\n"))
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return stripHtmlComments(parts.join("\n\n")).replace(/\n{3,}/g, "\n\n").trim();
 }
-
 function normalizeRepoPath(raw: unknown): string | null {
   if (typeof raw !== 'string' || raw.includes('\0')) return null;
   let value = raw.trim().replace(/\\/g, '/');
   if (!value) return null;
-  while (value.startsWith('/') || value.startsWith('./')) {
-    value = value.startsWith('/') ? value.slice(1) : value.slice(2);
-  }
+  while (value.startsWith('/') || value.startsWith('./')) value = value.startsWith('/') ? value.slice(1) : value.slice(2);
   if (!value) return null;
   let normalized = posix.normalize(value);
   while (normalized.startsWith('/') || normalized.startsWith('./')) {
     normalized = normalized.startsWith('/') ? normalized.slice(1) : normalized.slice(2);
   }
-  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
-    return null;
-  }
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
   return normalized;
 }
 
@@ -476,43 +449,33 @@ export function pathMatches(pattern: string, filePath: string): boolean {
     const prefix = normalizedPattern.slice(0, -3);
     return normalizedFile === prefix || normalizedFile.startsWith(`${prefix}/`);
   }
-  if (normalizedPattern.endsWith('/')) {
-    return normalizedFile.startsWith(normalizedPattern);
-  }
+  if (normalizedPattern.endsWith('/')) return normalizedFile.startsWith(normalizedPattern);
   return normalizedFile === normalizedPattern;
+}
+function somePathMatch(patterns: unknown, filePath: string): boolean {
+  return ownItems(patterns).some((pattern) => pathMatches(pattern as string, filePath));
 }
 
 /** Minimal path-derived tier for D4; full tier rules land in D9. */
-export function mergeTier(
-  changedPaths: readonly string[],
-  settings: IntakeSettings,
-): MergeTier {
-  if (!Array.isArray(changedPaths) || changedPaths.length === 0) {
-    return "approve-first";
-  }
-  const merge = isRecord(settings) && isRecord(settings.merge) ? settings.merge : null;
-  const autoPaths = merge?.autoPaths;
-  const safetyPaths = merge?.safetyPaths;
-  if (!Array.isArray(autoPaths) || !Array.isArray(safetyPaths)) {
-    return "approve-first";
-  }
+export function mergeTier(changedPaths: readonly string[], settings: IntakeSettings): MergeTier {
+  if (!Array.isArray(changedPaths)) return "approve-first";
+  const length = arrayLength(changedPaths);
+  if (length == null || length === 0 || arrayIndexes(changedPaths).length !== length) return "approve-first";
+  const merge = isPlainObject(settings) ? readOwn(settings, "merge") : undefined;
+  const autoPaths = isPlainObject(merge) ? readOwn(merge, "autoPaths") : undefined;
+  const safetyPaths = isPlainObject(merge) ? readOwn(merge, "safetyPaths") : undefined;
+  if (!Array.isArray(autoPaths) || !Array.isArray(safetyPaths)) return "approve-first";
   const normalizedFiles: string[] = [];
-  for (const filePath of changedPaths) {
+  for (const filePath of ownItems(changedPaths)) {
     const normalized = normalizeRepoPath(filePath);
-    if (!normalized) {
-      return "approve-first";
-    }
+    if (!normalized) return "approve-first";
     normalizedFiles.push(normalized);
   }
   for (const filePath of normalizedFiles) {
-    if (safetyPaths.some((p) => pathMatches(p, filePath))) {
-      return "approve-first";
-    }
+    if (somePathMatch(safetyPaths, filePath)) return "approve-first";
   }
   for (const filePath of normalizedFiles) {
-    if (!autoPaths.some((p) => pathMatches(p, filePath))) {
-      return "approve-first";
-    }
+    if (!somePathMatch(autoPaths, filePath)) return "approve-first";
   }
   return "auto-silent";
 }
@@ -521,15 +484,15 @@ export function intakeSnapshot(
   issue: IntakeIssue,
   opts: { changedPaths: readonly string[]; settings: IntakeSettings },
 ): { prompt: string; labels: string[]; tier: MergeTier } {
-  const labels = isRecord(issue) && Array.isArray(issue.labels)
-    ? issue.labels.filter((label): label is string => typeof label === "string")
+  const labels = isPlainObject(issue)
+    ? ownItems(readOwn(issue, "labels")).filter((label): label is string => typeof label === "string")
     : [];
-  const changedPaths = isRecord(opts) && Array.isArray(opts.changedPaths) ? opts.changedPaths : [];
-  const settings = isRecord(opts) ? opts.settings : undefined;
+  const changedPaths = isPlainObject(opts) ? readOwn(opts, "changedPaths") : undefined;
+  const settings = isPlainObject(opts) ? readOwn(opts, "settings") : undefined;
   return {
     prompt: buildPrompt(issue),
     labels,
-    tier: mergeTier(changedPaths, settings as IntakeSettings),
+    tier: mergeTier(Array.isArray(changedPaths) ? changedPaths as readonly string[] : [], settings as IntakeSettings),
   };
 }
 
@@ -548,46 +511,61 @@ export function normalizeFailureMessage(message: string): string {
 }
 
 export function failureSignature(failures: readonly SuiteFailure[]): string {
-  const list = Array.isArray(failures) ? failures : [];
   const normalized: { name: string; message: string }[] = [];
-  for (const failure of list) {
-    if (!isRecord(failure) || typeof failure.name !== 'string' || typeof failure.message !== 'string') continue;
-    normalized.push({ name: failure.name, message: normalizeFailureMessage(failure.message) });
+  for (const failure of ownItems(failures)) {
+    if (!isPlainObject(failure)) continue;
+    const name = readOwn(failure, 'name');
+    const message = readOwn(failure, 'message');
+    if (typeof name !== 'string' || typeof message !== 'string') continue;
+    normalized.push({ name, message: normalizeFailureMessage(message) });
   }
   normalized.sort((a, b) => a.name.localeCompare(b.name) || a.message.localeCompare(b.message));
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 16);
 }
+type TokenAmount = number | 'overflow';
+function roleUsageAmount(body: unknown): TokenAmount {
+  if (!isPlainObject(body)) return 0;
+  const usage = readOwn(body, 'usage');
+  if (!isPlainObject(usage) || readOwn(usage, 'parseOk') !== true) return 0;
+  const input = readOwn(usage, 'input');
+  const output = readOwn(usage, 'output');
+  if (typeof input !== 'number' || typeof output !== 'number') return 0;
+  if (!Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) return 0;
+  const sum = input + output;
+  return Number.isFinite(sum) ? sum : 'overflow';
+}
 
 export function roleUsageTokens(body: Record<string, unknown>): number {
-  if (!isRecord(body)) return 0;
-  const usage = body.usage;
-  if (!isRecord(usage) || Array.isArray(usage)) return 0;
-  const row = usage as Record<string, unknown>;
-  if (row.parseOk !== true) return 0;
-  const input = row.input;
-  const output = row.output;
-  if (typeof input !== 'number' || typeof output !== 'number') return 0;
-  if (!Number.isFinite(input) || !Number.isFinite(output)) return 0;
-  if (input < 0 || output < 0) return 0;
-  return input + output || 0;
+  const amount = roleUsageAmount(body);
+  return amount === 'overflow' ? 0 : amount;
+}
+function sumRoleUsage(rows: readonly unknown[]): { spent: number; overflow: boolean } {
+  if (!Array.isArray(rows)) return { spent: 0, overflow: false };
+  let spent = 0;
+  for (const row of ownItems(rows)) {
+    if (!isPlainObject(row)) continue;
+    const kind = readOwn(row, 'kind');
+    const body = readOwn(row, 'body');
+    if (typeof kind !== 'string' || !USAGE_INBOX_KINDS.has(kind) || !isPlainObject(body)) continue;
+    const amount = roleUsageAmount(body);
+    if (amount === 'overflow') return { spent: 0, overflow: true };
+    const next = spent + amount;
+    if (!Number.isFinite(next)) return { spent: 0, overflow: true };
+    spent = next;
+  }
+  return { spent, overflow: false };
 }
 
 /** Sum token usage from role journal rows with parseOk usage reports. */
 export function usageTokensSpent(rows: readonly InboxRow[]): number {
-  if (!Array.isArray(rows)) return 0;
-  let sum = 0;
-  for (const row of rows) {
-    if (!isRecord(row) || typeof row.kind !== 'string' || !isRecord(row.body)) continue;
-    if (USAGE_INBOX_KINDS.has(row.kind)) {
-      sum += roleUsageTokens(row.body);
-    }
-  }
-  return sum;
+  return sumRoleUsage(rows).spent;
 }
 
 export function usageCapSpent(inbox: Pick<ReturnType<typeof openInbox>, 'rows'>, cap: number): boolean {
-  if (typeof cap !== 'number' || !Number.isFinite(cap) || cap <= 0) return false;
-  if (!isRecord(inbox) || typeof inbox.rows !== 'function') return false;
-  const rows = inbox.rows();
-  return usageTokensSpent(Array.isArray(rows) ? rows : []) >= cap;
+  if (typeof cap !== 'number' || !Number.isFinite(cap) || cap <= 0 || !isHost(inbox)) return false;
+  const rowsFn = readCallable(inbox, 'rows');
+  if (!rowsFn) return false;
+  const rows = rowsFn.call(inbox);
+  const total = sumRoleUsage(Array.isArray(rows) ? rows : []);
+  return total.overflow || total.spent >= cap;
 }
