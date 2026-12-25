@@ -280,3 +280,241 @@ test('tokensSince returns 0 for nullish options and non-numeric afterAt while pr
   assert.equal(tokensSince({ rows: 'no' }, { issue: 900, afterAt: -Infinity }), 0);
   assert.equal(tokensSince(undefined, { issue: 900, afterAt: -Infinity }), 0);
 });
+
+const builtIns = () => [
+  new Date(),
+  /x/,
+  new Map(),
+  new Set(),
+  new Error('e'),
+  Buffer.from('a'),
+  new Uint8Array(1),
+  new Int16Array(1),
+  Promise.resolve(),
+  Object(1),
+  Object('a'),
+  Object(true),
+  Object(false),
+  Object(Symbol('s')),
+  Object(1n),
+];
+
+const rowFields = (extra) => ({ role: 'fixer', model: 'm', inputTokens: 4, outputTokens: 1, wallMs: 2, cost: 0.1, at: 1, ...extra });
+
+test('recordUsage and recordUsageRow reject built-ins and accept null-prototype ledgers and rows', async (t) => {
+  const ledger = createLedger();
+  const valid = rowFields({ issue: 910 });
+  for (const bad of builtIns()) {
+    assert.throws(
+      () => recordUsage(ledger, bad),
+      (err) => err instanceof TypeError && err.message === 'usage row must be a plain object',
+    );
+    bad.rows = [];
+    assert.throws(
+      () => recordUsage(bad, valid),
+      (err) => err instanceof TypeError && err.message === 'usage ledger must be an object with a rows array',
+    );
+    assert.deepEqual(bad.rows, []);
+  }
+  assert.deepEqual(ledger.rows, []);
+
+  const nullLedger = Object.create(null);
+  nullLedger.rows = [];
+  const nullRow = Object.create(null);
+  Object.assign(nullRow, valid);
+  recordUsage(nullLedger, nullRow);
+  assert.equal(nullLedger.rows.length, 1);
+  assert.equal(nullLedger.rows[0].issue, 910);
+  assert.equal(issueTotals(nullLedger, 910).inputTokens, 4);
+
+  const inheritedRows = { rows: [] };
+  const child = Object.create(inheritedRows);
+  assert.throws(
+    () => recordUsage(child, valid),
+    (err) => err instanceof TypeError && err.message === 'usage ledger must be an object with a rows array',
+  );
+  assert.deepEqual(inheritedRows.rows, []);
+
+  const missingRoot = join(tmpdir(), 'rt-ledger-missing-root-does-not-exist');
+  for (const bad of builtIns()) {
+    await assert.rejects(
+      () => recordUsageRow(missingRoot, bad),
+      (err) => err instanceof TypeError && err.message === 'usage row must be a plain object',
+    );
+  }
+
+  const workRoot = await mkdtemp(join(tmpdir(), 'rt-ledger-null-row-'));
+  t.after(() => rm(workRoot, { recursive: true, force: true }));
+  const persisted = Object.create(null);
+  Object.assign(persisted, rowFields({ issue: '1846', inputTokens: 2, outputTokens: 3, at: 5 }));
+  await recordUsageRow(workRoot, persisted);
+  assert.equal((await loadUsageLedger(workRoot, '1846')).rows[0].inputTokens, 2);
+
+  const inheritedIssue = Object.create({ issue: '1846' });
+  Object.assign(inheritedIssue, rowFields({}));
+  await assert.rejects(() => recordUsageRow(workRoot, inheritedIssue), { code: 'RT_PATH_ESCAPE' });
+  assert.equal((await loadUsageLedger(workRoot, '1846')).rows.length, 1);
+
+  const throwingIssue = {
+    toString() { throw new Error('toString'); },
+    valueOf() { throw new Error('valueOf'); },
+  };
+  await assert.rejects(
+    () => recordUsageRow(workRoot, rowFields({ issue: throwingIssue })),
+    (err) => err && err.code === 'RT_PATH_ESCAPE' && !(err instanceof TypeError),
+  );
+  await assert.rejects(
+    () => recordUsageRow(workRoot, rowFields({ issue: Symbol('id') })),
+    (err) => err && err.code === 'RT_PATH_ESCAPE',
+  );
+  await assert.rejects(
+    () => recordUsageRow(workRoot, rowFields({ issue: Object.create(null) })),
+    (err) => err && err.code === 'RT_PATH_ESCAPE',
+  );
+});
+
+test('queries ignore built-in ledgers and rows, inherited fields, and missing tokensSince issue', () => {
+  const valid = rowFields({ issue: 3, inputTokens: 4, outputTokens: 1, at: 2 });
+  const mixed = { rows: [...builtIns(), valid] };
+  assert.equal(issueTotals(mixed, 3).calls, 1);
+  assert.equal(roleTotals(mixed, 3, 'fixer').outputTokens, 1);
+  assert.equal(tokensSince(mixed, { issue: 3, afterAt: 0 }), 5);
+  assert.equal(rollup(mixed, 'issue')['3'].calls, 1);
+  for (const ledger of builtIns()) {
+    ledger.rows = [valid];
+    assert.deepEqual(issueTotals(ledger, 3), EMPTY_TOTALS);
+    assert.deepEqual(rollup(ledger, 'role'), {});
+    assert.equal(tokensSince(ledger, { issue: 3, afterAt: -Infinity }), 0);
+  }
+
+  const inherited = Object.create({
+    issue: 8,
+    role: 'fixer',
+    at: 10,
+    event: 'fallback',
+    inputTokens: 100,
+    outputTokens: 50,
+    wallMs: 9,
+    cost: 1,
+    model: 'inherited',
+  });
+  const protoLedger = { rows: [inherited] };
+  assert.deepEqual(issueTotals(protoLedger, 8), EMPTY_TOTALS);
+  assert.deepEqual(roleTotals(protoLedger, 8, 'fixer'), EMPTY_TOTALS);
+  assert.equal(tokensSince(protoLedger, { issue: 8, afterAt: 0 }), 0);
+  assert.deepEqual(Object.keys(rollup(protoLedger, 'issue')), ['undefined']);
+  assert.deepEqual(Object.keys(rollup(protoLedger, 'model')), ['undefined']);
+  assert.equal(rollup(protoLedger, 'harness').unknown.calls, 1);
+  assert.equal(rollup(protoLedger, 'harness').unknown.inputTokens, 0);
+
+  const ownMetrics = Object.create({ event: 'fallback', inputTokens: 100, outputTokens: 50, wallMs: 9, cost: 1 });
+  Object.assign(ownMetrics, { issue: 8, role: 'fixer', at: 3, model: 'm' });
+  const counted = { rows: [ownMetrics] };
+  assert.equal(issueTotals(counted, 8).calls, 1);
+  assert.equal(issueTotals(counted, 8).inputTokens, 0);
+  assert.equal(tokensSince(counted, { issue: 8, afterAt: 0 }), 0);
+
+  const bare = createLedger();
+  recordUsage(bare, rowFields({ inputTokens: 10, outputTokens: 5, at: 4 }));
+  recordUsage(bare, rowFields({ issue: 9, inputTokens: 1, outputTokens: 1, at: 5 }));
+  assert.equal(tokensSince(bare, { afterAt: 0 }), 0);
+  assert.equal(tokensSince(bare, { issue: undefined, afterAt: 0 }), 0);
+  const omitted = Object.create(null);
+  omitted.afterAt = -Infinity;
+  assert.equal(tokensSince(bare, omitted), 0);
+  const inheritedOpts = Object.create({ issue: 9, afterAt: -Infinity });
+  assert.equal(tokensSince(bare, inheritedOpts), 0);
+  const inheritedAfter = Object.create({ afterAt: -Infinity });
+  inheritedAfter.issue = 9;
+  assert.equal(tokensSince(bare, inheritedAfter), 0);
+  const nullOpts = Object.create(null);
+  nullOpts.issue = 9;
+  nullOpts.afterAt = 0;
+  assert.equal(tokensSince(bare, nullOpts), 2);
+  for (const opts of builtIns()) {
+    opts.issue = 9;
+    opts.afterAt = -Infinity;
+    assert.equal(tokensSince(bare, opts), 0);
+  }
+});
+
+test('rollup coerces Symbol, null-prototype, and throwing toString group values without throwing', () => {
+  const sym = Symbol('issue');
+  const throwing = {
+    toString() { throw new Error('toString'); },
+    valueOf() { throw new Error('valueOf'); },
+  };
+  const tagThrow = {};
+  Object.defineProperty(tagThrow, Symbol.toStringTag, { get() { throw new Error('tag'); } });
+  const nullObj = Object.create(null);
+  const ledger = {
+    rows: [
+      rowFields({ issue: sym, inputTokens: 1, outputTokens: 2 }),
+      rowFields({ issue: 1, role: throwing, inputTokens: 3, outputTokens: 4 }),
+      rowFields({ issue: 1, model: nullObj, inputTokens: 5, outputTokens: 6 }),
+      rowFields({ issue: null, role: undefined, model: false, inputTokens: 7, outputTokens: 8 }),
+      rowFields({ issue: true, model: 0, inputTokens: 9, outputTokens: 1 }),
+      rowFields({ issue: tagThrow, model: 'm', harness: Symbol('h'), inputTokens: 2, outputTokens: 2 }),
+      rowFields({ issue: '', model: '', role: false, inputTokens: 1, outputTokens: 1 }),
+    ],
+  };
+
+  const byIssue = rollup(ledger, 'issue');
+  assert.equal(byIssue[Symbol.prototype.toString.call(sym)].calls, 1);
+  assert.equal(byIssue[Symbol.prototype.toString.call(sym)].inputTokens, 1);
+  assert.equal(byIssue['1'].calls, 2);
+  assert.equal(byIssue['1'].outputTokens, 10);
+  assert.equal(byIssue.null.calls, 1);
+  assert.equal(byIssue.true.calls, 1);
+  assert.equal(byIssue['[object Object]'].calls, 1);
+  assert.equal(byIssue[''].calls, 1);
+
+  const byRole = rollup(ledger, 'role');
+  assert.equal(byRole['[object Object]'].calls, 1);
+  assert.equal(byRole.undefined.calls, 1);
+  assert.equal(byRole.fixer.calls, 4);
+  assert.equal(byRole.false.calls, 1);
+
+  const byModel = rollup(ledger, 'model');
+  assert.equal(byModel['[object Object]'].calls, 1);
+  assert.equal(byModel.false.calls, 1);
+  assert.equal(byModel['0'].calls, 1);
+  assert.equal(byModel.m.calls, 3);
+  assert.equal(byModel[''].calls, 1);
+
+  assert.deepEqual(Object.keys(rollup(ledger, 'harness')), ['unknown']);
+  assert.equal(rollup({ rows: [rowFields({ issue: 1n, model: 'm' })] }, 'issue')['1'].calls, 1);
+});
+
+test('loadUsageLedger treats non-Error ENOENT as missing and rethrows other non-Error throws', async (t) => {
+  const workRoot = await mkdtemp(join(tmpdir(), 'rt-ledger-throw-'));
+  t.after(() => rm(workRoot, { recursive: true, force: true }));
+
+  const enoent = Object.create(null);
+  enoent.code = 'ENOENT';
+  assert.deepEqual(await loadUsageLedger(workRoot, '1', async () => { throw enoent; }), { rows: [] });
+  const errorEnoent = new Error('missing');
+  errorEnoent.code = 'ENOENT';
+  assert.deepEqual(await loadUsageLedger(workRoot, '1', async () => { throw errorEnoent; }), { rows: [] });
+
+  for (const thrown of [null, undefined, 'ENOENT', 0, false, Symbol('boom'), 1n, Object.create(null)]) {
+    await assert.rejects(
+      () => loadUsageLedger(workRoot, '1', async () => { throw thrown; }),
+      (err) => err === thrown,
+    );
+  }
+
+  const throwingCode = new Error('disk');
+  Object.defineProperty(throwingCode, 'code', { get() { throw new TypeError('code'); } });
+  await assert.rejects(
+    () => loadUsageLedger(workRoot, '1', async () => { throw throwingCode; }),
+    (err) => err === throwingCode,
+  );
+
+  const denied = new Error('denied');
+  denied.code = 'EACCES';
+  await assert.rejects(
+    () => loadUsageLedger(workRoot, '1', async () => { throw denied; }),
+    (err) => err === denied,
+  );
+});
