@@ -201,6 +201,10 @@ test('validateModes guards Symbol, null-prototype, blank, and NUL values without
   assert.equal(loaded.mainSession, 'host-agent');
   assert.equal(loaded.families.developer.family, 'execution');
   assert.equal(Object.hasOwn(loaded.families, 'toString'), false);
+  const extra = baseConfig({ deny: ['blocked'] });
+  Object.defineProperty(extra, 'extra', { enumerable: true, get() { throw new TypeError('extra getter'); } });
+  assert.throws(() => validateModes(extra), closed(/extra getter/));
+  assert.deepEqual(validateModes(baseConfig({ deny: ['blocked'] })).deny, ['blocked']);
 });
 
 test('selectHarness, path resolution, and loadHarnessConfig guard names, paths, callbacks, and non-Error throws', async () => {
@@ -270,6 +274,19 @@ test('role, family, and launch helpers use own properties and reject malformed a
   assert.throws(() => familyOverridesOf(sym), closed(/must be an object/));
   assert.throws(() => familyOverridesOf({ ...config, families: inheritedFamilies }), closed(/missing role/));
   assert.deepEqual(familyOverridesOf(config), []);
+  const famFamilies = { ...config.families };
+  Object.defineProperty(famFamilies, 'developer', { enumerable: true, get() { throw new TypeError('fam getter'); } });
+  assert.throws(() => roleFamily({ ...config, families: famFamilies }, 'developer'), closed(/fam getter/));
+  assert.throws(() => familyOverridesOf({ ...config, roles: {}, families: famFamilies }), closed(/fam getter/));
+  const roleRoles = {};
+  Object.defineProperty(roleRoles, 'developer', { enumerable: true, get() { throw new TypeError('role getter'); } });
+  assert.throws(() => familyOverridesOf({ ...config, roles: roleRoles }), closed(/role getter/));
+  const familyRow = { mode: 'native' };
+  Object.defineProperty(familyRow, 'family', { enumerable: true, get() { throw new TypeError('family getter'); } });
+  assert.throws(() => familyOverridesOf({ ...config, roles: { developer: familyRow } }), closed(/family getter/));
+  const overrideRow = { family: 'opus' };
+  Object.defineProperty(overrideRow, 'familyOverride', { enumerable: true, get() { throw new TypeError('familyOverride getter'); } });
+  assert.throws(() => familyOverridesOf({ ...config, roles: { developer: overrideRow } }), closed(/familyOverride getter/));
 
   const attempt = Object.create({ harness: 'codex', model: 'other-model' });
   const launched = dispatchTarget(config, 'developer', attempt, { env: { PATH: '' }, command: process.execPath });
@@ -332,6 +349,9 @@ test('role, family, and launch helpers use own properties and reject malformed a
   assert.throws(() => implementerLaunch({ config, facts, command: process.execPath, workRoot: sym }), closed(/workRoot/));
   assert.throws(() => implementerLaunch({ config, facts, command: process.execPath, env: sym }), closed(/env must be an object/));
   assert.throws(() => implementerLaunch({ config, facts, command: process.execPath, spawnFn: 'nope' }), closed(/spawnFn/));
+  const throwingFacts = { ...facts.roles };
+  Object.defineProperty(throwingFacts, 'developer', { enumerable: true, get() { throw new TypeError('role getter'); } });
+  assert.throws(() => implementerLaunch({ config, facts: { roles: throwingFacts } }), closed(/role getter/));
 });
 
 test('candidate helpers reject malformed tables, windows, deny lists, Symbol fields, and prototype keys', () => {
@@ -424,4 +444,15 @@ test('candidate helpers reject malformed tables, windows, deny lists, Symbol fie
   ownProto.toString = [{ harness: 'host-agent', model: 'model-host' }];
   assert.throws(() => validateCandidates({ roles: validRoles(), fallbackChain: ownProto }, { routing }), closed(/unknown role/));
   assert.throws(() => validateCandidates({ roles: validRoles(), fallbackChain: { developer: sym } }, { routing }), closed(/empty/));
+  const throwingLists = validRoles();
+  Object.defineProperty(throwingLists, 'developer', { enumerable: true, get() { throw new TypeError('role getter'); } });
+  assert.throws(() => validateCandidates({ roles: throwingLists }, { routing }), closed(/role getter/));
+  const throwingWindowRoles = Object.fromEntries(ROLES.map((role) => [role, { harness: 'host-agent', model: 'model-host', tier: 'strong' }]));
+  Object.defineProperty(throwingWindowRoles, 'chief', { enumerable: true, get() { throw new TypeError('role getter'); } });
+  assert.throws(() => validateCandidates({ roles: validRoles() }, {
+    routing: {
+      version: 1,
+      windows: [{ id: 'throw-role', from: '2020-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z', roles: throwingWindowRoles }],
+    },
+  }), closed(/role getter/));
 });

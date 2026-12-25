@@ -163,10 +163,25 @@ function readOwn(record: object, key: string): unknown {
   }
 }
 
+function ownKeys(record: object, label: string): string[] {
+  try { return Object.keys(record); } catch (err) {
+    throw new Error(`${label} is malformed (${thrownMessage(err)})`);
+  }
+}
+
 function ownEntries(record: object, label: string): [string, unknown][] {
   try { return Object.entries(record); } catch (err) {
     throw new Error(`${label} is malformed (${thrownMessage(err)})`);
   }
+}
+
+/** Enumerable own values only. Getters are read through `readOwn` so a throwing getter is a descriptive Error, not a TypeError from object spread. */
+function copyOwn(record: object, label: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of ownKeys(record, label)) {
+    Object.defineProperty(out, key, { value: readOwn(record, key), enumerable: true, writable: true, configurable: true });
+  }
+  return out;
 }
 
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
@@ -255,15 +270,16 @@ function validateRow(role: string, rawRow: unknown, mainSession: string): RoleMo
 // A role's effective family and its reason: the row's family, else the #567 map's label bound to its concrete family.
 function effectiveFamily(role: CanonicalRole, row: RoleModeRow | undefined, families: Record<CanonicalRole, FamilyEntry>): { family: string; reason?: string } {
   if (row !== undefined && !isDataRecord(row)) fail(`role "${role}" must be an object`);
-  if (row && Object.hasOwn(row, 'family') && row.family !== undefined) {
-    const family = row.family;
-    if (typeof family !== 'string' || family.trim() === '' || family.includes('\0')) fail(`role "${role}" has invalid family "${describe(family)}"`);
-    const reason = Object.hasOwn(row, 'familyOverride') ? row.familyOverride : undefined;
+  const familyValue = row ? readOwn(row, 'family') : undefined;
+  if (row && familyValue !== undefined) {
+    if (typeof familyValue !== 'string' || familyValue.trim() === '' || familyValue.includes('\0')) fail(`role "${role}" has invalid family "${describe(familyValue)}"`);
+    const reason = readOwn(row, 'familyOverride');
     if (reason !== undefined && !nonEmpty(reason)) fail(`role "${role}" familyOverride must be a non-empty reason`);
-    return { family, ...(nonEmpty(reason) ? { reason } : {}) };
+    return { family: familyValue, ...(nonEmpty(reason) ? { reason } : {}) };
   }
-  if (!isDataRecord(families) || !Object.hasOwn(families, role)) fail(`families missing role "${role}"`);
-  const entry = families[role];
+  if (!isDataRecord(families)) fail(`families missing role "${role}"`);
+  const entry = readOwn(families, role);
+  if (entry === undefined) fail(`families missing role "${role}"`);
   if (!isDataRecord(entry)) fail(`family for role "${role}" must be an object`);
   const label = readOwn(entry, 'family');
   if (typeof label !== 'string' || !Object.hasOwn(FAMILY_MODEL, label)) fail(`role "${role}" has unknown family "${describe(label)}"`);
@@ -339,7 +355,7 @@ export function validateModes(config: unknown): HarnessConfig {
     implementerRole = ROLE_ALIASES[implementerValue];
   }
   return {
-    ...config,
+    ...copyOwn(config, 'config'),
     roles: canonical,
     families,
     ...(implementerRole !== undefined ? { implementerRole } : {}),
@@ -354,7 +370,7 @@ export function familyOverridesOf(config: HarnessConfig): Array<{ role: Canonica
   if (!isDataRecord(roles)) fail('roles must be an object');
   if (!isDataRecord(families)) fail('families must be an object');
   return ROLES.flatMap((role) => {
-    const row = Object.hasOwn(roles, role) ? roles[role] : undefined;
+    const row = readOwn(roles, role);
     if (row !== undefined && !isDataRecord(row)) fail(`role "${role}" must be an object`);
     const { family } = effectiveFamily(role, row as RoleModeRow | undefined, families as Record<CanonicalRole, FamilyEntry>);
     return ALLOWED_FAMILIES[ROLE_CLASS[role]].includes(family) ? [] : [{ role, family }];
@@ -457,14 +473,18 @@ export function roleFamily(config: HarnessConfig, role: string): FamilyEntry {
   const canonical = resolveRole(roleName);
   const families = readOwn(cfg, 'families');
   if (!isDataRecord(families)) throw new Error('config.families must be an object');
-  if (!Object.hasOwn(families, canonical)) throw new Error(`families missing role "${canonical}"`);
-  const entry = families[canonical];
+  const entry = readOwn(families, canonical);
+  if (entry === undefined) throw new Error(`families missing role "${canonical}"`);
   if (!isDataRecord(entry)) throw new Error(`family for role "${canonical}" must be an object`);
   const family = readOwn(entry, 'family');
   if (typeof family !== 'string' || family.trim() === '' || family.includes('\0')) {
     throw new Error(`family for role "${canonical}" must be a non-blank string without NUL (${describe(family)})`);
   }
-  return entry as unknown as FamilyEntry;
+  const override = readOwn(entry, 'override');
+  return {
+    family,
+    ...(override !== undefined ? { override: override as string } : {}),
+  } as FamilyEntry;
 }
 
 const executableFile = (candidate: string): boolean => {
@@ -641,8 +661,8 @@ export function implementerLaunch(input: {
   if (!isDataRecord(facts)) throw new Error(`facts must be an object (${describe(facts)})`);
   const factRoles = readOwn(facts, 'roles');
   if (!isDataRecord(factRoles)) throw new Error('facts.roles must be an object');
-  if (!Object.hasOwn(factRoles, role)) throw new Error(`facts.roles missing role "${role}"`);
-  const factEntry = factRoles[role];
+  const factEntry = readOwn(factRoles, role);
+  if (factEntry === undefined) throw new Error(`facts.roles missing role "${role}"`);
   if (!isDataRecord(factEntry)) throw new Error(`facts.roles.${role} must be an object`);
   const model = readOwn(factEntry, 'model');
   if (!nonEmpty(model)) throw new Error(`facts.roles.${role}.model must be a non-blank string without NUL (${describe(model)})`);
@@ -680,8 +700,7 @@ function authorizedModels(routing: unknown): Set<string> {
     const roles = readOwn(window, 'roles');
     if (!isDataRecord(roles)) throw new Error('routing window roles must be an object');
     for (const role of ROLES) {
-      if (!Object.hasOwn(roles, role)) continue;
-      const entry = roles[role];
+      const entry = readOwn(roles, role);
       if (!isDataRecord(entry)) continue;
       const model = readOwn(entry, 'model');
       if (typeof model === 'string' && model.trim() !== '' && !model.includes('\0')) models.add(model);
@@ -809,7 +828,7 @@ export function validateCandidates(
     if (deny.includes(model)) throw new Error(`${where} use model "${model}" which is on the deny list`);
   };
   for (const role of ROLES) {
-    const list = Object.hasOwn(roles, role) ? roles[role] : undefined;
+    const list = readOwn(roles, role);
     if (!Array.isArray(list) || list.length === 0) throw new Error(`candidates for role "${role}" are empty`);
     for (const entry of list) checkEntry(`candidates for role "${role}"`, entry);
   }
