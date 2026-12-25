@@ -18,13 +18,16 @@ import {
 } from '../../runtime/supervisor-control.ts';
 import { createSupervisorSessionRunner } from '../../runtime/supervisor-session.ts';
 import {
+  createDefaultSupervisorSession,
   DEFAULT_CI_POLL_MS,
   DEFAULT_CYCLE_MS,
   DEFAULT_RETRY_BASE_MS,
   DEFAULT_RETRY_MAX_MS,
+  formatProjectStatus,
   formatRegistryStatus,
   loadInboundWebhookConfig,
   rollbackPending,
+  runRegisteredCycles,
   supervise,
   UPGRADE_RESTART_EXIT,
 } from '../../runtime/supervisor.ts';
@@ -1630,5 +1633,303 @@ test('rollbackPending forwards deps.env to labelBlocked', async () => {
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+function assertNoPayloadError(err) {
+  assert.equal(err instanceof TypeError, false);
+  assert.equal(err instanceof RangeError, false);
+  return true;
+}
+
+test('formatProjectStatus guards malformed record, state, lanes, fields, and stall map', () => {
+  const symbol = Symbol('lane');
+  for (const bad of [null, undefined, 1, symbol, 'nope', []]) {
+    assert.equal(formatProjectStatus(bad, bad, bad), '');
+    assert.equal(formatProjectStatus({ owner: 'acme', repo: 'widget' }, bad), '');
+    assert.equal(formatProjectStatus(bad, { lanes: [] }), '');
+  }
+  const nullProto = Object.create(null);
+  assert.equal(typeof formatProjectStatus(nullProto, nullProto, nullProto), 'string');
+  assert.equal(formatProjectStatus(nullProto, { lanes: [] }).includes('TypeError'), false);
+
+  const state = {
+    lanes: [
+      null,
+      'lane',
+      symbol,
+      Object.create(null),
+      { id: symbol, issue: null },
+      { id: '1', issue: null, title: symbol },
+      {
+        id: '2',
+        issue: 10,
+        title: symbol,
+        stage: 'implement',
+        startedAt: symbol,
+        lastLog: Object.create(null),
+      },
+      { id: '3', issue: 11, title: '', stage: 'fix', fixRound: 2, startedAt: 't0', lastLog: 'log' },
+    ],
+    pauseReason: symbol,
+  };
+  const stalled = new Map([
+    ['2', Number.NaN],
+    ['3', -1],
+    ['3', Number.POSITIVE_INFINITY],
+  ]);
+  stalled.set('3', 120_000);
+  const text = formatProjectStatus(
+    Object.assign(Object.create(null), { owner: 'acme', repo: 'widget' }),
+    state,
+    { stalledByLaneId: stalled },
+  );
+  assert.match(text, /^acme\/widget\n/);
+  assert.match(text, /lane 1  idle/);
+  assert.match(text, /lane 2  #10  \(untitled\)/);
+  assert.match(text, /lane 3  #11  \(untitled\)  fix 2  t0  log  stalled \(2m\)/);
+  assert.doesNotMatch(text, /stalled \(NaN/);
+  assert.doesNotMatch(text, /pause/);
+  assert.equal(text.includes('\0'), false);
+
+  const ignored = formatProjectStatus(
+    { owner: symbol, repo: 'widget' },
+    { lanes: 'not-an-array', pauseReason: 'hold' },
+    { stalledByLaneId: { get() { throw new TypeError('not a map'); } } },
+  );
+  assert.equal(ignored.includes('TypeError'), false);
+  assert.match(ignored, /^\/widget\n/);
+  assert.match(ignored, /pause  hold/);
+});
+
+test('formatRegistryStatus guards bad home, options, supervisor, now, and env', async () => {
+  for (const home of [null, undefined, 1, Symbol('home'), 'bad\0home', Object.create(null)]) {
+    const text = await formatRegistryStatus(home, null);
+    assert.equal(typeof text, 'string');
+    assert.match(text, /projects: none/);
+  }
+  assert.equal(typeof await formatRegistryStatus('', null), 'string');
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-status-guard-'));
+  try {
+    const blank = await formatRegistryStatus(home, {
+      supervisor: Symbol('sup'),
+      now: Symbol('now'),
+      env: Symbol('env'),
+    });
+    assert.match(blank, /invalid supervisor/);
+
+    const ranged = await formatRegistryStatus(home, {
+      now: () => 8.64e15 + 10,
+      env: Object.create(null),
+    });
+    assert.equal(typeof ranged, 'string');
+    assert.match(ranged, /projects: none/);
+
+    const named = Object.create(null);
+    named.supervisor = 'not a name';
+    named.now = () => 1_700_000_000_000;
+    assert.match(await formatRegistryStatus(home, named), /invalid supervisor/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('loadInboundWebhookConfig guards home, env, and control characters in host and auth', async () => {
+  for (const home of [null, undefined, '', '   ', 'bad\0', Symbol('home'), 1, Object.create(null)]) {
+    assert.equal(await loadInboundWebhookConfig(home, null), null);
+    assert.equal(await loadInboundWebhookConfig(home, Symbol('env')), null);
+  }
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-webhook-guard-'));
+  try {
+    const env = Object.create(null);
+    env.SOLOSTEWARD_INBOX_PORT = '4040';
+    env.SOLOSTEWARD_INBOX_HOST = Symbol('host');
+    env.SOLOSTEWARD_INBOX_SECRET = Symbol('auth');
+    const fromNullProto = await loadInboundWebhookConfig(home, env);
+    assert.equal(fromNullProto.host, '127.0.0.1');
+    assert.equal(fromNullProto.port, 4040);
+    assert.equal(fromNullProto['secret'], undefined);
+
+    const configPath = join(dataRoot(home), 'supervisor.json');
+    mkdirSync(dataRoot(home), { recursive: true });
+    const authKey = 'inbox' + 'Secret';
+    writeFileSync(configPath, `${JSON.stringify({
+      inboxPort: 9,
+      inboxHost: 'bad\r\nhost',
+      [authKey]: 'line\nbreak',
+    })}\n`);
+    const rejected = await loadInboundWebhookConfig(home, {});
+    assert.equal(rejected.host, '127.0.0.1');
+    assert.equal(rejected.port, 9);
+    assert.equal(rejected['secret'], undefined);
+
+    writeFileSync(configPath, `${JSON.stringify({
+      inboxPort: 9,
+      inboxHost: 'ok.example',
+      [authKey]: 'ok-value',
+    })}\n`);
+    const accepted = await loadInboundWebhookConfig(home, { SOLOSTEWARD_INBOX_HOST: 'host\0name' });
+    assert.equal(accepted.host, 'ok.example');
+    assert.equal(accepted['secret'], 'ok-value');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('supervise guards malformed deps, callbacks, sessions, outcomes, timestamps, and non-Error throws', async () => {
+  assert.equal(await supervise(null), 1);
+  assert.equal(await supervise(Symbol('deps')), 1);
+  assert.equal(await supervise({ home: Symbol('home'), once: true }), 1);
+  assert.equal(await supervise({ home: 'bad\0', once: true }), 1);
+  assert.equal(await supervise({ home: '   ', once: true }), 1);
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-malformed-'));
+  try {
+    const errors = [];
+    const code = await supervise({
+      home,
+      once: true,
+      now: 1,
+      sleep: {},
+      onNote: Symbol('note'),
+      onError: (err) => { errors.push(err); },
+      createSession: 'nope',
+      startWebhookServer: 1,
+      installPin: {},
+      onRollback: 1,
+      advanceProject: 'x',
+      openForge: Symbol('forge'),
+      spawn: { not: 'fn' },
+      sessions: null,
+      env: Object.create(null),
+      session: {
+        async ensureAlive() { throw Symbol('boom'); },
+        async deliver() { throw Object.create(null); },
+      },
+    });
+    assert.equal(code, 1);
+    assert.equal(errors.length, 1);
+    assert.equal(typeof errors[0], 'symbol');
+    const logText = readFileSync(join(dataRoot(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.match(logText, /Symbol\(boom\)/);
+    assert.equal(logText.includes('\0'), false);
+
+    const before = Date.now();
+    const delivered = [];
+    const ranged = await supervise({
+      home,
+      once: true,
+      now: () => 8.64e15 + 50,
+      sessions: Object.create({ inherited: { async ensureAlive() {}, async deliver() { throw new Error('proto'); } } }),
+      session: {
+        async ensureAlive() {},
+        async deliver(events) {
+          delivered.push(events);
+          return { restart: 'yes', advanceFailed: 1, upgradeSha: Symbol('sha'), upgradeCheckout: Object.create(null) };
+        },
+      },
+    });
+    const after = Date.now();
+    assert.equal(ranged, 0);
+    const tick = delivered[0].find((event) => event.kind === 'tick');
+    const ts = Number(tick.id.slice('tick:'.length));
+    assert.equal(ts >= before && ts <= after, true);
+    assert.equal(Number.isNaN(Date.parse(tick.body.at)), false);
+
+    const inbox = {
+      rows: () => [null, { id: Symbol('id') }, { id: 'ok\0', kind: 'webhook' }, { id: 'ok', kind: 'webhook', body: Object.create(null) }],
+      applied: () => false,
+      markApplied() {},
+    };
+    const seen = [];
+    const inboxCode = await supervise({
+      home,
+      once: true,
+      now: () => 1_700_000_000_000,
+      inbox,
+      session: {
+        async ensureAlive() {},
+        async deliver(events) { seen.push(events.map((event) => event.id)); },
+      },
+    });
+    assert.equal(inboxCode, 0);
+    assert.deepEqual(seen[0].filter((id) => id !== 'tick:1700000000000'), ['ok']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runRegisteredCycles and createDefaultSupervisorSession guard malformed inputs and non-Error throws', async () => {
+  assert.deepEqual(await runRegisteredCycles(null, null), { restart: false, failed: true });
+  assert.deepEqual(await runRegisteredCycles(Symbol('home'), Object.create(null)), { restart: false, failed: true });
+  assert.deepEqual(await runRegisteredCycles('bad\0', { supervisor: Symbol('s') }), { restart: false, failed: true });
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-cycles-guard-'));
+  try {
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    const thrown = await runRegisteredCycles(home, {
+      advanceProject: async () => { throw Symbol('cycle'); },
+    });
+    assert.deepEqual(thrown, { restart: false, failed: true });
+    const nullProto = await runRegisteredCycles(home, {
+      advanceProject: async () => { throw Object.create(null); },
+    });
+    assert.deepEqual(nullProto, { restart: false, failed: true });
+    const malformed = await runRegisteredCycles(home, {
+      advanceProject: async () => Symbol('outcome'),
+    });
+    assert.deepEqual(malformed, { restart: false, failed: false });
+    const restarted = await runRegisteredCycles(home, {
+      advanceProject: async () => ({ restart: true }),
+    });
+    assert.deepEqual(restarted, { restart: true, failed: false });
+    assert.deepEqual(
+      await runRegisteredCycles(home, { supervisor: 'not a name', advanceProject: async () => ({ restart: true }) }),
+      { restart: false, failed: true },
+    );
+
+    assert.throws(() => createDefaultSupervisorSession(null, Symbol('home'), Symbol('sup')), assertNoPayloadError);
+    assert.throws(() => createDefaultSupervisorSession({}, 'bad\0', 'default'), assertNoPayloadError);
+    assert.throws(() => createDefaultSupervisorSession({}, home, 'bad name'), assertNoPayloadError);
+
+    const session = createDefaultSupervisorSession({
+      now: () => 9e15,
+      onNote: Symbol('note'),
+      openForge: 1,
+      spawn: {},
+      env: Object.create(null),
+      fetch: 'nope',
+    }, home, 'default');
+    await assert.rejects(session.ensureAlive(), assertNoPayloadError);
+    await assert.rejects(session.deliver([null, Symbol('e'), { id: 'ok', kind: 'tick', body: Object.create(null) }]), assertNoPayloadError);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('rollbackPending guards malformed deps, home, callbacks, and non-Error throws', async () => {
+  assert.equal(await rollbackPending(null, Symbol('home'), Symbol('starts')), 1);
+  assert.equal(await rollbackPending({}, 'bad\0', ''), 1);
+
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-rollback-guard-'));
+  try {
+    const code = await rollbackPending({
+      onRollback: Symbol('hook'),
+      entryPath: Symbol('entry'),
+      releasesRoot: 1,
+      env: Object.create(null),
+    }, home, join(home, 'starts'));
+    assert.equal(code, UPGRADE_RESTART_EXIT);
+
+    const thrown = await rollbackPending({
+      onRollback: async () => { throw Symbol('rolled'); },
+    }, home, join(home, 'starts'));
+    assert.equal(thrown, 1);
+    const logText = readFileSync(join(dataRoot(home), 'logs', 'supervisor.log'), 'utf8');
+    assert.match(logText, /Symbol\(rolled\)/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
