@@ -85,32 +85,260 @@ export type SupervisorSession = {
   deliver(events: SupervisorEvent[]): Promise<SupervisorWakeResult | void>;
 };
 
-export function formatProjectStatus(
-  record: Pick<ProjectRecord, 'owner' | 'repo'>,
-  state: ProjectState,
-  options: { stalledByLaneId?: Map<string, number> } = {},
-): string {
-  const lines = [`${record.owner}/${record.repo}`];
-  for (const lane of state.lanes) {
-    if (lane.issue == null) {
-      lines.push(`lane ${lane.id}  idle`);
-      continue;
+/** Date millisecond domain. Outside this, `new Date(ms).toISOString()` throws RangeError. */
+const MAX_DATE_MS = 8.64e15;
+const CONTROL_CHARS = /[\0\r\n]/;
+
+type AnyFn = (...args: never[]) => unknown;
+
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
+function describe(value: unknown): string {
+  try {
+    if (typeof value === 'string') return value.includes('\0') ? value.split('\0').join('\\0') : value;
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'number') {
+      if (Number.isNaN(value)) return 'NaN';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '-Infinity';
+      return String(value);
     }
-    const parts = [
-      `lane ${lane.id}`,
-      `#${lane.issue}`,
-      lane.title || '(untitled)',
-      displayStage(lane),
-      lane.startedAt ?? '',
-      lane.lastLog,
-    ];
-    const stalledMs = options.stalledByLaneId?.get(lane.id);
-    if (stalledMs != null) {
-      parts.push(`stalled (${Math.floor(stalledMs / 60_000)}m)`);
-    }
-    lines.push(parts.join('  '));
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
   }
-  if (state.pauseReason) lines.push(`pause  ${state.pauseReason}`);
+}
+
+/** Format thrown values, including Symbol and null-prototype objects, without String(). */
+function errorText(err: unknown): string {
+  try {
+    if (err instanceof Error) {
+      const message = err.message;
+      if (typeof message === 'string') {
+        return message.includes('\0') ? message.split('\0').join('\\0') : message;
+      }
+      return describe(message);
+    }
+  } catch {
+    return describe(err);
+  }
+  return describe(err);
+}
+
+function isPayloadError(err: unknown): boolean {
+  try {
+    return err instanceof TypeError || err instanceof RangeError;
+  } catch {
+    return false;
+  }
+}
+
+function isErrorInstance(err: unknown): err is Error {
+  try {
+    return err instanceof Error;
+  } catch {
+    return false;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** process.env and Object.create(null) are env maps. Arrays and collections are not. */
+function isEnvRecord(value: unknown): value is NodeJS.ProcessEnv {
+  if (!isRecord(value)) return false;
+  if (ArrayBuffer.isView(value)) return false;
+  if (
+    value instanceof Map
+    || value instanceof Set
+    || value instanceof WeakMap
+    || value instanceof WeakSet
+    || value instanceof Date
+    || value instanceof RegExp
+    || value instanceof Error
+    || value instanceof Promise
+  ) return false;
+  return true;
+}
+
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function asFn(value: unknown): AnyFn | undefined {
+  return typeof value === 'function' ? value as AnyFn : undefined;
+}
+
+function displayToken(value: unknown): string {
+  if (typeof value === 'string') return value.includes('\0') ? '' : value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'bigint') {
+    try {
+      return String(value);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function laneTitle(value: unknown): string {
+  if (typeof value === 'string') {
+    if (value.includes('\0') || value === '') return '(untitled)';
+    return value;
+  }
+  if (value == null) return '(untitled)';
+  const text = displayToken(value);
+  return text || '(untitled)';
+}
+
+function optionalField(value: unknown): string {
+  if (value == null) return '';
+  return displayToken(value);
+}
+
+function usableHome(home: unknown): string | undefined {
+  if (typeof home !== 'string' || home.includes('\0') || home.trim() === '') return undefined;
+  return home;
+}
+
+/** Nullish home uses the fallback. Blank, NUL, Symbol, and non-strings are refused. */
+function resolveHome(home: unknown, fallback: string): string | undefined {
+  if (home == null) return fallback;
+  return usableHome(home);
+}
+
+function resolveEnv(env: unknown): NodeJS.ProcessEnv {
+  if (env == null) return process.env;
+  return isEnvRecord(env) ? env : {};
+}
+
+function cleanControlString(value: unknown): string {
+  if (typeof value !== 'string' || CONTROL_CHARS.test(value)) return '';
+  return value.trim();
+}
+
+function inDateRange(value: number): boolean {
+  return Number.isFinite(value) && Math.abs(value) <= MAX_DATE_MS;
+}
+
+function isoFromMs(ms: number): string {
+  try {
+    return new Date(ms).toISOString();
+  } catch {
+    return new Date().toISOString();
+  }
+}
+
+function thrownLine(err: unknown): string {
+  return oneLine(errorText(err));
+}
+
+function isSession(value: unknown): value is SupervisorSession {
+  return isRecord(value) && typeof value.ensureAlive === 'function' && typeof value.deliver === 'function';
+}
+
+function ownSession(sessions: unknown, supervisor: string): SupervisorSession | undefined {
+  if (!isRecord(sessions)) return undefined;
+  try {
+    if (!Object.hasOwn(sessions, supervisor)) return undefined;
+    const candidate = sessions[supervisor];
+    return isSession(candidate) ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function asInboxRow(value: unknown): InboxRow | null {
+  if (!isRecord(value)) return null;
+  const id = readOwn(value, 'id');
+  if (typeof id !== 'string' || id.trim() === '' || id.includes('\0')) return null;
+  const kind = readOwn(value, 'kind');
+  const bodyRaw = readOwn(value, 'body');
+  return {
+    id,
+    kind: typeof kind === 'string' && !kind.includes('\0') ? kind : '',
+    body: isRecord(bodyRaw) ? bodyRaw : {},
+  };
+}
+
+function normalizeWake(value: unknown): SupervisorWakeResult {
+  if (!isRecord(value)) return {};
+  const upgradeSha = readOwn(value, 'upgradeSha');
+  const upgradeCheckout = readOwn(value, 'upgradeCheckout');
+  return {
+    restart: readOwn(value, 'restart') === true,
+    advanceFailed: readOwn(value, 'advanceFailed') === true,
+    ...(typeof upgradeSha === 'string' && upgradeSha.trim() !== '' && !upgradeSha.includes('\0')
+      ? { upgradeSha: upgradeSha.trim() }
+      : {}),
+    ...(typeof upgradeCheckout === 'string' && !upgradeCheckout.includes('\0')
+      ? { upgradeCheckout }
+      : {}),
+  };
+}
+
+function stalledMinutes(map: unknown, laneId: string): number | undefined {
+  if (!(map instanceof Map) || !laneId) return undefined;
+  let value: unknown;
+  try {
+    value = map.get(laneId);
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  const minutes = Math.floor(value / 60_000);
+  return Number.isFinite(minutes) && minutes >= 0 ? minutes : undefined;
+}
+
+function rethrowSafe(err: unknown): never {
+  if (isErrorInstance(err) && !isPayloadError(err)) throw err;
+  throw new Error(errorText(err));
+}
+
+export function formatProjectStatus(
+  record: Pick<ProjectRecord, 'owner' | 'repo'> | unknown,
+  state: ProjectState | unknown,
+  options: { stalledByLaneId?: Map<string, number> } | unknown = {},
+): string {
+  if (!isRecord(record) || !isRecord(state)) return '';
+  const lines = [`${displayToken(readOwn(record, 'owner'))}/${displayToken(readOwn(record, 'repo'))}`];
+  const lanes = readOwn(state, 'lanes');
+  const stalledByLaneId = isRecord(options) ? readOwn(options, 'stalledByLaneId') : undefined;
+  if (Array.isArray(lanes)) {
+    for (const lane of lanes) {
+      if (!isRecord(lane)) continue;
+      const id = displayToken(readOwn(lane, 'id'));
+      const issue = readOwn(lane, 'issue');
+      if (issue == null) {
+        lines.push(`lane ${id}  idle`);
+        continue;
+      }
+      const parts = [
+        `lane ${id}`,
+        `#${displayToken(issue)}`,
+        laneTitle(readOwn(lane, 'title')),
+        displayStage(lane as ProjectState['lanes'][number]),
+        optionalField(readOwn(lane, 'startedAt')),
+        optionalField(readOwn(lane, 'lastLog')),
+      ];
+      const stalled = stalledMinutes(stalledByLaneId, id);
+      if (stalled != null) parts.push(`stalled (${stalled}m)`);
+      lines.push(parts.join('  '));
+    }
+  }
+  const pause = readOwn(state, 'pauseReason');
+  if (typeof pause === 'string' && pause && !pause.includes('\0')) lines.push(`pause  ${pause}`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -132,9 +360,15 @@ async function formatProjectsStatusBlocks(
     }
     const state = await loadState(home, project.slug, config);
     const stalledByLaneId = new Map<string, number>();
-    for (const lane of state.lanes) {
-      const stall = evaluateLaneStall(lane, stageMap[`${project.slug}:${lane.id}`], nowMs, stallMs);
-      if (stall.stalled) stalledByLaneId.set(lane.id, stall.stalledMs);
+    const lanes = Array.isArray(state?.lanes) ? state.lanes : [];
+    for (const lane of lanes) {
+      if (!lane || typeof lane !== 'object') continue;
+      const laneId = displayToken((lane as { id?: unknown }).id);
+      if (!laneId) continue;
+      const stall = evaluateLaneStall(lane, stageMap[`${project.slug}:${laneId}`], nowMs, stallMs);
+      if (stall.stalled && typeof stall.stalledMs === 'number' && Number.isFinite(stall.stalledMs) && stall.stalledMs >= 0) {
+        stalledByLaneId.set(laneId, stall.stalledMs);
+      }
     }
     blocks.push(formatProjectStatus(project, state, { stalledByLaneId }).trimEnd());
   }
@@ -143,12 +377,37 @@ async function formatProjectsStatusBlocks(
 
 export async function formatRegistryStatus(
   home: string,
-  options: { now?: () => number; stallMs?: number; env?: NodeJS.ProcessEnv; supervisor?: string } = {},
+  options: { now?: () => number; stallMs?: number; env?: NodeJS.ProcessEnv; supervisor?: string } | unknown = {},
 ): Promise<string> {
-  const nowMs = options.now?.() ?? Date.now();
-  const stallMs = resolveStallMs(options);
-  if (options.supervisor !== undefined) {
-    const target = assertSafeSupervisorName(options.supervisor);
+  try {
+    return await formatRegistryStatusInner(home, options);
+  } catch (err) {
+    if (isPayloadError(err)) return 'projects: none\n';
+    throw err;
+  }
+}
+
+async function formatRegistryStatusInner(
+  home: unknown,
+  options: unknown,
+): Promise<string> {
+  if (typeof home !== 'string' || home.includes('\0')) return 'projects: none\n';
+  const opts = isRecord(options) ? options : {};
+  const nowMs = resolveNowMs(readOwn(opts, 'now'));
+  const env = readOwn(opts, 'env');
+  const stallMs = resolveStallMs({
+    stallMs: readOwn(opts, 'stallMs') as number | undefined,
+    env: isEnvRecord(env) ? env : undefined,
+  });
+  const supervisorRaw = readOwn(opts, 'supervisor');
+  if (supervisorRaw !== undefined) {
+    if (typeof supervisorRaw !== 'string' || supervisorRaw.includes('\0')) return 'invalid supervisor\n';
+    let target: string;
+    try {
+      target = assertSafeSupervisorName(supervisorRaw);
+    } catch {
+      return 'invalid supervisor\n';
+    }
     const stageMap = await readLaneStages(home, target);
     const projects = await projectsForSupervisor(home, target);
     const blocks = await formatProjectsStatusBlocks(home, projects, nowMs, stallMs, stageMap);
@@ -246,10 +505,18 @@ export type InboundWebhookConfig = {
   secret?: string;
 };
 
-function readEnvString(env: NodeJS.ProcessEnv, primary: string, fallback: string): string {
-  const primaryVal = typeof env[primary] === 'string' ? env[primary].trim() : '';
-  if (primaryVal) return primaryVal;
-  return typeof env[fallback] === 'string' ? env[fallback].trim() : '';
+function readEnvString(env: object, primary: string, fallback: string): string {
+  const read = (key: string): string => {
+    let value: unknown;
+    try {
+      value = (env as Record<string, unknown>)[key];
+    } catch {
+      return '';
+    }
+    if (typeof value !== 'string' || value.includes('\0')) return '';
+    return value.trim();
+  };
+  return read(primary) || read(fallback);
 }
 
 function parsePort(raw: unknown): number | undefined {
@@ -275,38 +542,47 @@ function resolveNonNegativeMs(value: number | undefined, fallback: number): numb
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
-function resolveNowMs(now: (() => number) | undefined): number {
-  if (!now) return Date.now();
-  const value = now();
-  return typeof value === 'number' && Number.isFinite(value) ? value : Date.now();
+function resolveNowMs(now: unknown): number {
+  if (typeof now !== 'function') return Date.now();
+  let value: unknown;
+  try {
+    value = (now as () => unknown)();
+  } catch {
+    return Date.now();
+  }
+  if (typeof value !== 'number' || !inDateRange(value)) return Date.now();
+  return value;
 }
 
 export async function loadInboundWebhookConfig(
-  home: string,
-  env: NodeJS.ProcessEnv = process.env,
+  home: unknown,
+  env: unknown = process.env,
 ): Promise<InboundWebhookConfig | null> {
+  const safeEnv = isEnvRecord(env) ? env : {};
   let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(await readFile(join(dataRoot(home), 'supervisor.json'), 'utf8'));
-  } catch {
-    parsed = null;
+  const root = usableHome(home);
+  if (root) {
+    try {
+      parsed = JSON.parse(await readFile(join(dataRoot(root), 'supervisor.json'), 'utf8'));
+    } catch {
+      parsed = null;
+    }
   }
 
-  const row = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-    ? (parsed as Record<string, unknown>)
-    : null;
+  const row = isRecord(parsed) ? parsed : null;
 
-  const envPort = parsePort(env.SOLOSTEWARD_INBOX_PORT) ?? parsePort(env.ROUNDTABLE_INBOX_PORT);
-  const filePort = row ? parsePort(row.inboxPort) : undefined;
+  const envPort = parsePort(readOwn(safeEnv, 'SOLOSTEWARD_INBOX_PORT'))
+    ?? parsePort(readOwn(safeEnv, 'ROUNDTABLE_INBOX_PORT'));
+  const filePort = row ? parsePort(readOwn(row, 'inboxPort')) : undefined;
   const port = envPort ?? filePort;
   if (port === undefined) return null;
 
-  const envHost = readEnvString(env, 'SOLOSTEWARD_INBOX_HOST', 'ROUNDTABLE_INBOX_HOST');
-  const fileHost = row && typeof row.inboxHost === 'string' ? row.inboxHost.trim() : '';
+  const envHost = cleanControlString(readEnvString(safeEnv, 'SOLOSTEWARD_INBOX_HOST', 'ROUNDTABLE_INBOX_HOST'));
+  const fileHost = cleanControlString(row ? readOwn(row, 'inboxHost') : undefined);
   const host = envHost || fileHost || '127.0.0.1';
 
-  const envSecret = readEnvString(env, 'SOLOSTEWARD_INBOX_SECRET', 'ROUNDTABLE_INBOX_SECRET');
-  const fileSecret = row && typeof row.inboxSecret === 'string' ? row.inboxSecret.trim() : '';
+  const envSecret = cleanControlString(readEnvString(safeEnv, 'SOLOSTEWARD_INBOX_SECRET', 'ROUNDTABLE_INBOX_SECRET'));
+  const fileSecret = cleanControlString(row ? readOwn(row, 'inboxSecret') : undefined);
   const authKey = envSecret || fileSecret || undefined;
 
   return { host, port, ['secret']: authKey };
@@ -378,16 +654,18 @@ async function resolveGlobalRowTargets(
   row: InboxRow,
   activeSupervisors: string[],
 ): Promise<string[]> {
-  const rawSup = row.body?.supervisor;
-  if (typeof rawSup === 'string' && rawSup.trim() !== '') {
+  const body = isRecord(row) ? readOwn(row, 'body') : undefined;
+  const record = isRecord(body) ? body : {};
+  const rawSup = readOwn(record, 'supervisor');
+  if (typeof rawSup === 'string' && rawSup.trim() !== '' && !rawSup.includes('\0')) {
     try {
       return [assertSafeSupervisorName(rawSup.trim())];
     } catch {
       return [DEFAULT_SUPERVISOR];
     }
   }
-  const rawSlug = row.body?.slug;
-  if (typeof rawSlug === 'string' && rawSlug.trim() !== '') {
+  const rawSlug = readOwn(record, 'slug');
+  if (typeof rawSlug === 'string' && rawSlug.trim() !== '' && !rawSlug.includes('\0')) {
     return [await resolveSupervisorForSlug(home, rawSlug.trim())];
   }
   return [...activeSupervisors];
@@ -409,15 +687,20 @@ async function resolveActiveSupervisors(
 
   const globalTargetSupervisors = new Set<string>();
   for (const row of unappliedGlobal) {
-    const rawSup = row.body?.supervisor;
-    if (typeof rawSup === 'string' && rawSup.trim() !== '') {
+    const body = isRecord(row) ? readOwn(row, 'body') : undefined;
+    const record = isRecord(body) ? body : {};
+    const rawSup = readOwn(record, 'supervisor');
+    if (typeof rawSup === 'string' && rawSup.trim() !== '' && !rawSup.includes('\0')) {
       try {
         globalTargetSupervisors.add(assertSafeSupervisorName(rawSup.trim()));
       } catch {
         // ignore invalid supervisor name in row body
       }
-    } else if (typeof row.body?.slug === 'string' && row.body.slug.trim() !== '') {
-      globalTargetSupervisors.add(await resolveSupervisorForSlug(home, row.body.slug.trim()));
+    } else if (typeof readOwn(record, 'slug') === 'string') {
+      const slug = (readOwn(record, 'slug') as string).trim();
+      if (slug && !slug.includes('\0')) {
+        globalTargetSupervisors.add(await resolveSupervisorForSlug(home, slug));
+      }
     }
   }
 
@@ -429,7 +712,10 @@ async function resolveActiveSupervisors(
     if (!hasProjects && !hasSupInbox && globalTargetSupervisors.has(name)) {
       const consumed = await loadConsumedGlobalIds(home, name, unappliedGlobal);
       hasGlobalInbox = unappliedGlobal.some((row) => {
-        const rawSup = typeof row.body?.supervisor === 'string' ? row.body.supervisor.trim() : '';
+        const body = isRecord(row) ? readOwn(row, 'body') : undefined;
+        const record = isRecord(body) ? body : {};
+        const rawSupValue = readOwn(record, 'supervisor');
+        const rawSup = typeof rawSupValue === 'string' ? rawSupValue.trim() : '';
         return rawSup === name && !consumed.has(row.id);
       });
     }
@@ -475,7 +761,7 @@ function createSleepController(customSleep?: (ms: number) => Promise<void>): Sle
         pendingWake = false;
         return;
       }
-      if (customSleep) {
+      if (typeof customSleep === 'function') {
         await new Promise<void>((resolve, reject) => {
           let settled = false;
           const cleanup = () => {
@@ -548,8 +834,10 @@ function createSleepController(customSleep?: (ms: number) => Promise<void>): Sle
  * with pending inbox and tick events, and exits with UPGRADE_RESTART_EXIT on pin upgrades.
  */
 export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
-  const home = deps.home ?? homedir();
-  const env = deps.env ?? process.env;
+  if (!isRecord(deps)) return 1;
+  const home = resolveHome(deps.home, homedir());
+  if (!home) return 1;
+  const env = resolveEnv(deps.env);
   const startsAt = join(dataRoot(home), 'supervisor-starts');
   const supervisorKind = readEnvString(env, 'SOLOSTEWARD_SUPERVISOR', 'ROUNDTABLE_SUPERVISOR');
   if (supervisorKind === 'launchd') {
@@ -558,32 +846,36 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
       return rollbackPending(deps, home, startsAt);
     }
   }
-  const sleepController = createSleepController(deps.sleep);
+  const sleepFn = asFn(deps.sleep) as ((ms: number) => Promise<void>) | undefined;
+  const sleepController = createSleepController(sleepFn);
   const cycleMs = resolvePositiveMs(deps.cycleMs, DEFAULT_CYCLE_MS);
   const ciPollMs = resolveNonNegativeMs(deps.ciPollMs, DEFAULT_CI_POLL_MS);
   const heartbeatMs = resolvePositiveMs(deps.heartbeatMs, DEFAULT_HEARTBEAT_MS);
   const retryBaseMs = resolvePositiveMs(deps.retryBaseMs, DEFAULT_RETRY_BASE_MS);
   const retryMaxMs = Math.max(resolvePositiveMs(deps.retryMaxMs, DEFAULT_RETRY_MAX_MS), retryBaseMs);
   const gapThresholdMs = Math.max(cycleMs * 2, 120_000);
-  const startBy: 'unit' | 'watchdog' | 'manual' = deps.startBy
-    ?? (supervisorKind === 'launchd' ? 'unit' : 'manual');
+  const startBy: 'unit' | 'watchdog' | 'manual' = deps.startBy === 'unit' || deps.startBy === 'watchdog' || deps.startBy === 'manual'
+    ? deps.startBy
+    : (supervisorKind === 'launchd' ? 'unit' : 'manual');
   const trackers = new Map<string, SupervisorWakeTracker>();
   const startedSlugs = new Set<string>();
   const lastTickBySlug = new Map<string, number>();
   const sessionCache = new Map<string, SupervisorSession>();
+  const createSession = asFn(deps.createSession) as ((supervisor: string) => SupervisorSession) | undefined;
   const getSession = (supervisor: string): SupervisorSession => {
-    if (deps.sessions && Object.hasOwn(deps.sessions, supervisor) && deps.sessions[supervisor]) {
-      return deps.sessions[supervisor];
-    }
-    if (deps.createSession) {
+    const owned = ownSession(deps.sessions, supervisor);
+    if (owned) return owned;
+    if (createSession) {
       let cached = sessionCache.get(supervisor);
       if (!cached) {
-        cached = deps.createSession(supervisor);
+        const created = createSession(supervisor);
+        if (!isSession(created)) throw new Error('createSession returned a malformed session');
+        cached = created;
         sessionCache.set(supervisor, cached);
       }
       return cached;
     }
-    if (supervisor === DEFAULT_SUPERVISOR && deps.session) return deps.session;
+    if (supervisor === DEFAULT_SUPERVISOR && isSession(deps.session)) return deps.session;
     let cached = sessionCache.get(supervisor);
     if (!cached) {
       cached = createDefaultSupervisorSession(deps, home, supervisor);
@@ -594,30 +886,38 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
   let webhookServer: InboundWebhookServer | null = null;
 
   const webhookConfig = await loadInboundWebhookConfig(home, env);
-  if (webhookConfig && (!deps.once || deps.startWebhookServer)) {
-    const startServer = deps.startWebhookServer ?? startInboundWebhookServer;
+  const startServer = deps.startWebhookServer === undefined
+    ? startInboundWebhookServer
+    : asFn(deps.startWebhookServer) as ((options: InboundWebhookServerOptions) => Promise<InboundWebhookServer>) | undefined;
+  if (webhookConfig && startServer && (!deps.once || deps.startWebhookServer)) {
     try {
-      webhookServer = await startServer({
+      const started = await startServer({
         home,
         host: webhookConfig.host,
         port: webhookConfig.port,
         ['secret']: webhookConfig.secret,
-        now: deps.now,
+        now: typeof deps.now === 'function' ? () => resolveNowMs(deps.now) : undefined,
         onMessage: (event) => {
-          if (!event.deduplicated && !deps.once) {
+          if (isRecord(event) && event.deduplicated !== true && !deps.once) {
             sleepController.wake();
           }
         },
       });
-      const note = `inbound webhook listening on ${webhookServer.host}:${webhookServer.port}`;
+      if (!isRecord(started) || typeof started.close !== 'function') {
+        throw new Error('inbound webhook server returned a malformed handle');
+      }
+      webhookServer = started as InboundWebhookServer;
+      const hostText = displayToken(readOwn(started, 'host'));
+      const portText = displayToken(readOwn(started, 'port'));
+      const note = `inbound webhook listening on ${hostText}:${portText}`;
       await appendSupervisorLog(home, note);
-      await deps.onNote?.(note);
+      if (typeof deps.onNote === 'function') await deps.onNote(note);
     } catch (err) {
-      const line = oneLine(err instanceof Error ? err.message : String(err));
+      const line = thrownLine(err);
       const note = `inbound webhook server failed: ${line}`;
       await appendSupervisorLog(home, note);
-      await deps.onNote?.(note);
-      await deps.onError?.(err);
+      if (typeof deps.onNote === 'function') await deps.onNote(note);
+      if (typeof deps.onError === 'function') await deps.onError(err);
     }
   }
 
@@ -627,10 +927,34 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
       let activeSupervisors: string[] = [DEFAULT_SUPERVISOR];
       let hadSupervisorError = false;
       try {
-        const inbox = deps.inbox ?? openInbox(home);
-        const unappliedGlobal = inbox.rows().filter((row) => !inbox.applied(row.id));
+        const inbox = isRecord(deps.inbox)
+          && typeof deps.inbox.rows === 'function'
+          && typeof deps.inbox.applied === 'function'
+          && typeof deps.inbox.markApplied === 'function'
+          ? deps.inbox
+          : openInbox(home);
+        let listedRows: unknown;
+        try {
+          listedRows = inbox.rows();
+        } catch (err) {
+          throw new Error(`inbox.rows failed (${errorText(err)})`);
+        }
+        const unappliedGlobal = (Array.isArray(listedRows) ? listedRows : [])
+          .map((row) => asInboxRow(row))
+          .filter((row): row is InboxRow => row !== null)
+          .filter((row) => {
+            try {
+              return !inbox.applied(row.id);
+            } catch (err) {
+              throw new Error(`inbox.applied failed (${errorText(err)})`);
+            }
+          });
         const unappliedGlobalIds = new Set(unappliedGlobal.map((row) => row.id));
-        activeSupervisors = await resolveActiveSupervisors(home, unappliedGlobal, deps.now);
+        activeSupervisors = await resolveActiveSupervisors(
+          home,
+          unappliedGlobal,
+          typeof deps.now === 'function' ? () => resolveNowMs(deps.now) : undefined,
+        );
 
         const rowTargets = new Map<string, string[]>();
         for (const row of unappliedGlobal) {
@@ -691,16 +1015,16 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
             );
             const snapshot = await collectSupervisorSnapshot(home, {
               supervisor: sup,
-              openForge: deps.openForge,
-              env: deps.env,
-              now: deps.now,
+              openForge: typeof deps.openForge === 'function' ? deps.openForge : undefined,
+              env,
+              now: typeof deps.now === 'function' ? () => resolveNowMs(deps.now) : undefined,
               stallMs: deps.stallMs,
             });
             tracker.hasCiWaitLanes = snapshot.hasCiWaitLanes;
             if (snapshot.queueSnapshots) {
               for (const row of snapshot.queueSnapshots) {
                 await appendQueueSnapshot(home, row.slug, row.snapshot);
-                const at = new Date(nowMs).toISOString();
+                const at = isoFromMs(nowMs);
                 if (!startedSlugs.has(row.slug)) {
                   startedSlugs.add(row.slug);
                   await appendSchedLogEvent(home, row.slug, {
@@ -743,9 +1067,10 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
               const tick: SupervisorEvent = {
                 id: `tick:${nowMs}`,
                 kind: 'tick',
-                body: { at: new Date(nowMs).toISOString() },
+                body: { at: isoFromMs(nowMs) },
               };
-              const outcome = await session.deliver([...pending, tick]);
+              const delivered = await session.deliver([...pending, tick]);
+              const outcome = normalizeWake(delivered);
               if (pending.length > 0) {
                 for (const row of pending) {
                   consumed.add(row.id);
@@ -757,7 +1082,7 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
                   {
                     lastId: pending[pending.length - 1]!.id,
                     consumedIds: pruned,
-                    updatedAt: new Date(nowMs).toISOString(),
+                    updatedAt: isoFromMs(nowMs),
                   },
                   sup,
                 );
@@ -765,7 +1090,7 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
               tracker.lastDeliveredFingerprint = snapshot.fingerprint;
               tracker.lastDeliveredAt = nowMs;
               tracker.wasQueueEmpty = snapshot.queueEmpty;
-              if (outcome?.advanceFailed) {
+              if (outcome.advanceFailed) {
                 tracker.consecutiveFailures += 1;
                 const backoffMs = computeRetryBackoffMs(tracker.consecutiveFailures, retryBaseMs, retryMaxMs);
                 tracker.retryAt = nowMs + backoffMs;
@@ -773,12 +1098,12 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
                 tracker.consecutiveFailures = 0;
                 tracker.retryAt = null;
               }
-              if (outcome?.upgradeSha) {
+              if (outcome.upgradeSha) {
                 await markConsumedGlobalRows();
                 await applyPinUpgrade(deps, home, startsAt, outcome.upgradeCheckout ?? '', outcome.upgradeSha, sup);
                 return UPGRADE_RESTART_EXIT;
               }
-              if (outcome?.restart) {
+              if (outcome.restart) {
                 await markConsumedGlobalRows();
                 return UPGRADE_RESTART_EXIT;
               }
@@ -789,9 +1114,9 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
             tracker.consecutiveFailures += 1;
             const backoffMs = computeRetryBackoffMs(tracker.consecutiveFailures, retryBaseMs, retryMaxMs);
             tracker.retryAt = nowMs + backoffMs;
-            const line = oneLine(err instanceof Error ? err.message : String(err));
+            const line = thrownLine(err);
             await appendSupervisorLog(home, line, sup);
-            await deps.onError?.(err);
+            if (typeof deps.onError === 'function') await deps.onError(err);
             if (deps.once) return 1;
           }
         }
@@ -801,9 +1126,9 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
           await writePendingPin(home, null);
         }
       } catch (err) {
-        const line = oneLine(err instanceof Error ? err.message : String(err));
+        const line = thrownLine(err);
         await appendSupervisorLog(home, line);
-        await deps.onError?.(err);
+        if (typeof deps.onError === 'function') await deps.onError(err);
         if (deps.once) return 1;
       }
       if (deps.once) return 0;
@@ -824,11 +1149,11 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
       try {
         await webhookServer.close();
       } catch (err) {
-        const line = oneLine(err instanceof Error ? err.message : String(err));
+        const line = thrownLine(err);
         const note = `inbound webhook close failed: ${line}`;
         await appendSupervisorLog(home, note);
-        await deps.onNote?.(note);
-        await deps.onError?.(err);
+        if (typeof deps.onNote === 'function') await deps.onNote(note);
+        if (typeof deps.onError === 'function') await deps.onError(err);
       }
     }
   }
@@ -836,77 +1161,142 @@ export async function supervise(deps: SuperviseDeps = {}): Promise<number> {
 
 /** Lane cycles run only when the supervisor session emits `advance`. */
 export async function runRegisteredCycles(
-  home: string,
-  deps: SuperviseDeps & { supervisor?: string } = {},
+  home: unknown,
+  deps: SuperviseDeps & { supervisor?: string } | unknown = {},
 ): Promise<{ restart: boolean; failed: boolean }> {
-  const projects = deps.supervisor !== undefined
-    ? await projectsForSupervisor(home, deps.supervisor)
-    : (await loadRegistry(home)).projects;
+  const safeDeps = isRecord(deps) ? deps as SuperviseDeps : {};
+  const root = usableHome(home);
+  if (!root) return { restart: false, failed: true };
+  let projects: ProjectRecord[] = [];
+  try {
+    if (safeDeps.supervisor !== undefined) {
+      if (typeof safeDeps.supervisor !== 'string' || safeDeps.supervisor.includes('\0')) {
+        return { restart: false, failed: true };
+      }
+      const name = assertSafeSupervisorName(safeDeps.supervisor);
+      projects = await projectsForSupervisor(root, name);
+    } else {
+      const registry = await loadRegistry(root);
+      projects = Array.isArray(registry?.projects) ? registry.projects : [];
+    }
+  } catch (err) {
+    if (isPayloadError(err) || isErrorInstance(err)) return { restart: false, failed: true };
+    return { restart: false, failed: true };
+  }
   let restart = false;
   let failed = false;
+  const advance = asFn(safeDeps.advanceProject) as ((project: ProjectRecord) => Promise<{ restart: boolean }>) | undefined;
   for (const project of projects) {
+    if (!isRecord(project)) {
+      failed = true;
+      continue;
+    }
     try {
-      const outcome = deps.advanceProject
-        ? await deps.advanceProject(project)
-        : await cycleProject(project, home, deps);
-      if (outcome.restart) restart = true;
+      const outcome = advance
+        ? await advance(project as ProjectRecord)
+        : await cycleProject(project as ProjectRecord, root, safeDeps);
+      if (isRecord(outcome) && readOwn(outcome, 'restart') === true) restart = true;
     } catch (err) {
       failed = true;
-      const line = oneLine(err instanceof Error ? err.message : String(err));
-      await appendProjectLog(home, project.slug, line);
+      const line = thrownLine(err);
+      const slug = readOwn(project, 'slug');
+      if (typeof slug === 'string' && slug && !slug.includes('\0')) {
+        try {
+          await appendProjectLog(root, slug, line);
+        } catch {
+          // A log failure must not mask the cycle failure.
+        }
+      }
     }
   }
   return { restart, failed };
 }
 
 export function createDefaultSupervisorSession(
-  deps: SuperviseDeps,
-  home: string,
-  supervisor = DEFAULT_SUPERVISOR,
+  deps: SuperviseDeps | unknown,
+  home: unknown,
+  supervisor: unknown = DEFAULT_SUPERVISOR,
 ): SupervisorSession {
-  const sup = assertSafeSupervisorName(supervisor);
+  const safeDeps = isRecord(deps) ? deps as SuperviseDeps : {};
+  const root = usableHome(home);
+  if (!root) {
+    throw new Error(`home must be a non-blank string without NUL (${describe(home)})`);
+  }
+  if (typeof supervisor !== 'string' || supervisor.includes('\0')) {
+    throw new Error(`invalid supervisor name: ${describe(supervisor)}`);
+  }
+  let sup: string;
+  try {
+    sup = assertSafeSupervisorName(supervisor);
+  } catch (err) {
+    throw new Error(`invalid supervisor name: ${errorText(err)}`);
+  }
+  const env = safeDeps.env === undefined ? undefined : resolveEnv(safeDeps.env);
+  const now = typeof safeDeps.now === 'function' ? () => resolveNowMs(safeDeps.now) : undefined;
   const onNote = async (line: string) => {
-    await appendSupervisorLog(home, line, sup);
-    await deps.onNote?.(line);
+    await appendSupervisorLog(root, line, sup);
+    if (typeof safeDeps.onNote === 'function') await safeDeps.onNote(line);
   };
-  const outbox = deps.outbox ?? createDefaultOutboxSink(home, {
-    env: deps.env,
-    now: deps.now,
-    fetch: deps.fetch,
-    onNote,
-    supervisor: sup,
-  });
+  const providedOutbox = isRecord(safeDeps.outbox)
+    && typeof safeDeps.outbox.enqueue === 'function'
+    && typeof safeDeps.outbox.flush === 'function'
+    ? safeDeps.outbox as OutboxSink
+    : undefined;
+  let outbox: OutboxSink;
+  try {
+    outbox = providedOutbox ?? createDefaultOutboxSink(root, {
+      env,
+      now,
+      fetch: typeof safeDeps.fetch === 'function' ? safeDeps.fetch : undefined,
+      onNote,
+      supervisor: sup,
+    });
+  } catch (err) {
+    rethrowSafe(err);
+  }
+  const openForge = typeof safeDeps.openForge === 'function' ? safeDeps.openForge : undefined;
+  const spawn = typeof safeDeps.spawn === 'function' ? safeDeps.spawn : undefined;
   const control = {
     supervisor: sup,
-    spawn: deps.spawn,
-    env: deps.env,
-    now: deps.now,
-    stallMs: deps.stallMs,
-    binding: deps.supervisorBinding,
-    openForge: deps.openForge,
-    advance: () => runRegisteredCycles(home, { ...deps, supervisor: sup }),
+    spawn,
+    env,
+    now,
+    stallMs: safeDeps.stallMs,
+    binding: isRecord(safeDeps.supervisorBinding) ? safeDeps.supervisorBinding : undefined,
+    openForge,
+    advance: () => runRegisteredCycles(root, { ...safeDeps, supervisor: sup, env, now, openForge, spawn }),
     onNote,
     outbox,
   };
-  const statusOptions = { now: deps.now, stallMs: deps.stallMs, env: deps.env, supervisor: sup };
+  const statusOptions = { now, stallMs: safeDeps.stallMs, env, supervisor: sup };
   return {
     async ensureAlive() {
-      await loadSupervisorBinding(home, control);
-      await runSupervisorChat({
-        home,
-        supervisor: sup,
-        deps: control,
-        status: await formatRegistryStatus(home, statusOptions),
-      });
+      try {
+        await loadSupervisorBinding(root, control);
+        await runSupervisorChat({
+          home: root,
+          supervisor: sup,
+          deps: control,
+          status: await formatRegistryStatus(root, statusOptions),
+        });
+      } catch (err) {
+        rethrowSafe(err);
+      }
     },
     async deliver(events) {
-      return deliverSupervisorWake({
-        home,
-        supervisor: sup,
-        events,
-        status: await formatRegistryStatus(home, statusOptions),
-        deps: control,
-      });
+      try {
+        return await deliverSupervisorWake({
+          home: root,
+          supervisor: sup,
+          events: Array.isArray(events)
+            ? events.map((row) => asInboxRow(row)).filter((row): row is InboxRow => row !== null)
+            : [],
+          status: await formatRegistryStatus(root, statusOptions),
+          deps: control,
+        });
+      } catch (err) {
+        rethrowSafe(err);
+      }
     },
   };
 }
@@ -919,7 +1309,7 @@ async function applyPinUpgrade(
   sha: string,
   supervisor = DEFAULT_SUPERVISOR,
 ): Promise<void> {
-  if (deps.installPin) {
+  if (typeof deps.installPin === 'function') {
     await deps.installPin(checkout, sha);
     await resetSupervisedStarts(startsAt);
     return;
@@ -928,7 +1318,10 @@ async function applyPinUpgrade(
   const resolvedCheckout = checkout || supervisorProjects[0]?.checkout || '';
   if (!resolvedCheckout) throw new Error('upgrade requires a repository checkout');
   const spawn = requireSpawn(deps.spawn);
-  const releasesRoot = deps.releasesRoot ?? (deps.entryPath ? releasesRootForEntry(deps.entryPath) : defaultReleasesRoot(deps.home ?? homedir(), deps.env ?? process.env));
+  const entryPath = typeof deps.entryPath === 'string' && !deps.entryPath.includes('\0') ? deps.entryPath : '';
+  const releasesRoot = typeof deps.releasesRoot === 'string' && !deps.releasesRoot.includes('\0')
+    ? deps.releasesRoot
+    : (entryPath ? releasesRootForEntry(entryPath) : defaultReleasesRoot(resolveHome(deps.home, homedir()) ?? homedir(), resolveEnv(deps.env)));
   if (await pinInstallIsCurrent(releasesRoot, sha)) return;
   const dest = candidateInstallDir(releasesRoot, sha);
   await extractPinFromGitArchive(resolvedCheckout, sha, dest, spawn);
@@ -936,15 +1329,29 @@ async function applyPinUpgrade(
   await resetSupervisedStarts(startsAt);
 }
 
-async function appendSupervisorLog(home: string, line: string, supervisor = DEFAULT_SUPERVISOR): Promise<void> {
-  const dir = join(supervisorDir(home, supervisor), 'logs');
-  await mkdir(dir, { recursive: true });
-  await appendFile(join(dir, 'supervisor.log'), `${line.replace(/[\r\n]+/g, ' ')}\n`);
+async function appendSupervisorLog(home: string, line: unknown, supervisor = DEFAULT_SUPERVISOR): Promise<void> {
+  if (typeof home !== 'string' || home.includes('\0') || home.trim() === '') return;
+  if (typeof supervisor !== 'string' || supervisor.includes('\0')) return;
+  let target: string;
+  try {
+    target = assertSafeSupervisorName(supervisor);
+  } catch {
+    return;
+  }
+  const text = typeof line === 'string' ? line : errorText(line);
+  const cleaned = text.replace(/[\r\n\0]+/g, ' ');
+  try {
+    const dir = join(supervisorDir(home, target), 'logs');
+    await mkdir(dir, { recursive: true });
+    await appendFile(join(dir, 'supervisor.log'), `${cleaned}\n`);
+  } catch {
+    // Logging must not mask the original failure or throw TypeError on a bad line.
+  }
 }
 
-function requireSpawn(spawn: ProcessSpawn | undefined): ProcessSpawn {
-  if (!spawn) throw new Error('supervise requires spawn');
-  return spawn;
+function requireSpawn(spawn: unknown): ProcessSpawn {
+  if (typeof spawn !== 'function') throw new Error('supervise requires spawn');
+  return spawn as ProcessSpawn;
 }
 
 async function cycleProject(project: ProjectRecord, home: string, deps: SuperviseDeps): Promise<{ restart: boolean }> {
@@ -971,34 +1378,48 @@ async function cycleProject(project: ProjectRecord, home: string, deps: Supervis
   });
 }
 
-export async function rollbackPending(deps: SuperviseDeps, home: string, startsAt: string): Promise<number> {
-  const pending = await readPendingPin(home);
-  const entryPath = deps.entryPath ?? '';
-  const releasesRoot = deps.releasesRoot ?? (entryPath ? releasesRootForEntry(entryPath) : '');
-  if (releasesRoot) {
-    const failedSha = entryPath
-      ? await resolvePinnedSha(entryPath, releasesRoot)
-      : ((await readActiveSha(releasesRoot)) ?? 'unknown');
-    await runPinRollback({
-      workspace: startsAt,
-      releasesRoot,
-      failedSha,
-      forge: deps.upgradeForge,
-    });
-  }
-  if (deps.onRollback) {
-    await deps.onRollback(pending);
-  } else if (pending) {
-    try {
-      await labelBlocked(home, pending, deps.env);
-    } catch (err) {
-      const line = oneLine(err instanceof Error ? err.message : String(err));
-      await appendSupervisorLog(home, line);
+export async function rollbackPending(deps: SuperviseDeps | unknown, home: unknown, startsAt: unknown): Promise<number> {
+  const safeDeps = isRecord(deps) ? deps as SuperviseDeps : {};
+  const root = usableHome(home);
+  if (!root) return 1;
+  try {
+    const pending = await readPendingPin(root);
+    const entryPath = typeof safeDeps.entryPath === 'string' && safeDeps.entryPath && !safeDeps.entryPath.includes('\0')
+      ? safeDeps.entryPath
+      : '';
+    const releasesRoot = typeof safeDeps.releasesRoot === 'string' && safeDeps.releasesRoot && !safeDeps.releasesRoot.includes('\0')
+      ? safeDeps.releasesRoot
+      : (entryPath ? releasesRootForEntry(entryPath) : '');
+    if (releasesRoot) {
+      const failedSha = entryPath
+        ? await resolvePinnedSha(entryPath, releasesRoot)
+        : ((await readActiveSha(releasesRoot)) ?? 'unknown');
+      await runPinRollback({
+        workspace: typeof startsAt === 'string' ? startsAt : '',
+        releasesRoot,
+        failedSha,
+        forge: safeDeps.upgradeForge,
+      });
     }
+    if (typeof safeDeps.onRollback === 'function') {
+      await safeDeps.onRollback(pending);
+    } else if (safeDeps.onRollback === undefined && isRecord(pending) && typeof pending.slug === 'string' && typeof pending.issue === 'number') {
+      try {
+        await labelBlocked(root, { slug: pending.slug, issue: pending.issue }, isEnvRecord(safeDeps.env) ? safeDeps.env : undefined);
+      } catch (err) {
+        await appendSupervisorLog(root, thrownLine(err));
+      }
+    }
+    await writePendingPin(root, null);
+    if (typeof startsAt === 'string' && startsAt && !startsAt.includes('\0')) {
+      await resetSupervisedStarts(startsAt);
+    }
+    return UPGRADE_RESTART_EXIT;
+  } catch (err) {
+    await appendSupervisorLog(root, thrownLine(err));
+    if (isErrorInstance(err) && !isPayloadError(err)) throw err;
+    return 1;
   }
-  await writePendingPin(home, null);
-  await resetSupervisedStarts(startsAt);
-  return UPGRADE_RESTART_EXIT;
 }
 
 async function labelBlocked(
