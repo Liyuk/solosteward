@@ -651,6 +651,498 @@ test('executableOnPath returns false for directories and skips to later executab
   assert.equal(polled.value, false);
 });
 
+function refusal(err) {
+  return err instanceof ConfigRefusal && err.code === CONFIG_REFUSAL && !(err instanceof TypeError);
+}
+
+function throwingGet(value) {
+  const record = {};
+  for (const [key, thrown] of Object.entries(value)) {
+    Object.defineProperty(record, key, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw thrown;
+      },
+    });
+  }
+  return record;
+}
+
+function sparseArray(entries) {
+  const array = [];
+  for (const [index, value] of entries) array[index] = value;
+  return array;
+}
+
+function inheritIndex(value, length) {
+  const proto = Object.create(Array.prototype);
+  Object.defineProperty(proto, '0', { value, enumerable: true, configurable: true });
+  const array = [];
+  Object.setPrototypeOf(array, proto);
+  array.length = length;
+  return array;
+}
+
+test('loadSettings refuses Symbol, Object.create(null), revoked proxies, and other non-paths', async () => {
+  const { proxy, revoke } = Proxy.revocable({ workspace: '/tmp/ws' }, {});
+  revoke();
+  for (const workspace of [Symbol('ws'), Symbol(), Object.create(null), proxy, 1n, () => '/tmp', new String('/tmp')]) {
+    await assert.rejects(() => loadSettings(workspace), refusal, `workspace=${typeof workspace}`);
+  }
+});
+
+test('loadSettings reads a legacy settings file and normalizes silent paths', async (t) => {
+  const layout = layoutFor(t);
+  writeProjectSettings(layout.workspace, validSettings());
+  const loaded = await loadSettings(layout.workspace);
+  assert.equal(loaded.e2e.command, 'node scripts/run-tests.mjs');
+  assert.deepEqual(loaded.merge.silentPaths, ['docs/**']);
+  assert.equal(loaded.limits.implementerAttempts, 3);
+});
+
+test('normalizeSettings guards inherited, throwing, frozen, sparse, Symbol, and null-prototype inputs', () => {
+  const { proxy, revoke } = Proxy.revocable({ e2e: {}, merge: {}, limits: {}, roles: {} }, {});
+  revoke();
+  for (const bad of [proxy, Symbol('settings'), Symbol()]) {
+    assert.throws(() => normalizeSettings(bad), refusal);
+  }
+  assert.throws(
+    () => normalizeSettings(Object.create(null)),
+    (err) => refusal(err) && err.message === 'missing or invalid settings.e2e',
+  );
+
+  const inheritedSection = validSettings();
+  delete inheritedSection.e2e;
+  Object.setPrototypeOf(inheritedSection, Object.assign(Object.create(Object.prototype), {
+    e2e: { command: 'echo ok', checkName: 'e2e' },
+  }));
+  assert.throws(
+    () => normalizeSettings(inheritedSection),
+    (err) => refusal(err) && err.message === 'invalid .solosteward/settings.json',
+  );
+
+  const inheritedSilent = validSettings();
+  inheritedSilent.merge = Object.assign(Object.create({ silentPaths: ['LEAK'] }), {
+    autoPaths: [],
+    testGlobs: ['test/**'],
+    safetyPaths: [],
+    requiredChecks: ['check'],
+  });
+  assert.throws(
+    () => normalizeSettings(inheritedSilent),
+    (err) => refusal(err) && err.message === 'missing or invalid settings.merge',
+  );
+
+  for (const section of ['e2e', 'merge', 'limits', 'roles']) {
+    const settings = validSettings();
+    settings[section] = throwingGet({ command: new TypeError('boom') });
+    Object.defineProperty(settings, section, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw Symbol(section);
+      },
+    });
+    assert.throws(
+      () => normalizeSettings(settings),
+      (err) => refusal(err) && err.message === `missing or invalid settings.${section}`,
+      section,
+    );
+  }
+
+  const throwingSilent = validSettings();
+  Object.defineProperty(throwingSilent.merge, 'silentPaths', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new TypeError('silent');
+    },
+  });
+  assert.throws(
+    () => normalizeSettings(throwingSilent),
+    (err) => refusal(err) && err.message === 'missing or invalid settings.merge',
+  );
+
+  const throwingAttempts = validSettings();
+  Object.defineProperty(throwingAttempts.limits, 'implementerAttempts', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw Object.create(null);
+    },
+  });
+  assert.throws(
+    () => normalizeSettings(throwingAttempts),
+    (err) => refusal(err) && err.message === 'missing or invalid settings.limits',
+  );
+
+  const frozenMerge = validSettings();
+  Object.freeze(frozenMerge.merge);
+  assert.throws(() => normalizeSettings(frozenMerge), (err) => refusal(err) && err.message === 'missing or invalid settings.merge');
+
+  const nonWritable = validSettings();
+  Object.defineProperty(nonWritable.merge, 'silentPaths', {
+    enumerable: true,
+    configurable: true,
+    writable: false,
+    value: ['README.md'],
+  });
+  assert.throws(() => normalizeSettings(nonWritable), (err) => refusal(err) && err.message === 'missing or invalid settings.merge');
+
+  const throwingSetter = validSettings();
+  let current = ['README.md'];
+  Object.defineProperty(throwingSetter.merge, 'silentPaths', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      return current;
+    },
+    set() {
+      throw new TypeError('nope');
+    },
+  });
+  assert.throws(() => normalizeSettings(throwingSetter), (err) => refusal(err) && err.message === 'missing or invalid settings.merge');
+
+  const frozenLimits = validSettings();
+  Object.defineProperty(frozenLimits.limits, 'implementerAttempts', {
+    enumerable: true,
+    configurable: true,
+    writable: false,
+    value: undefined,
+  });
+  Object.freeze(frozenLimits.limits);
+  assert.throws(() => normalizeSettings(frozenLimits), (err) => refusal(err) && err.message === 'missing or invalid settings.limits');
+
+  const alreadySet = validSettings();
+  alreadySet.limits.implementerAttempts = 4;
+  Object.freeze(alreadySet.limits);
+  assert.equal(normalizeSettings(alreadySet).limits.implementerAttempts, 4);
+
+  const sparse = sparseArray([[2, 'README.md']]);
+  const sparseSettings = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: sparse,
+    },
+  });
+  assert.deepEqual(normalizeSettings(sparseSettings).merge.silentPaths, ['README.md']);
+
+  const inheritedElement = inheritIndex('LEAK', 2);
+  inheritedElement[1] = 'KEEP.md';
+  const inheritedSettings = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: inheritedElement,
+    },
+  });
+  assert.deepEqual(normalizeSettings(inheritedSettings).merge.silentPaths, ['KEEP.md']);
+
+  const throwingElement = ['DROP.md', 'KEEP.md'];
+  Object.defineProperty(throwingElement, '0', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw Symbol('path');
+    },
+  });
+  const throwingElementSettings = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: throwingElement,
+    },
+  });
+  assert.deepEqual(normalizeSettings(throwingElementSettings).merge.silentPaths, ['KEEP.md']);
+
+  const hostileEntries = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: [Symbol('docs'), Object.create(null), 'a\0b', '   ', 'NOTES.md'],
+    },
+  });
+  assert.deepEqual(normalizeSettings(hostileEntries).merge.silentPaths, ['NOTES.md']);
+
+  const nullProtoArray = ['NOTES.md'];
+  Object.setPrototypeOf(nullProtoArray, null);
+  const nullProtoSettings = validSettings({
+    merge: {
+      autoPaths: [],
+      testGlobs: ['test/**'],
+      safetyPaths: [],
+      requiredChecks: ['check'],
+      silentPaths: nullProtoArray,
+    },
+  });
+  assert.deepEqual(normalizeSettings(nullProtoSettings).merge.silentPaths, ['NOTES.md']);
+
+  const nullSettings = Object.create(null);
+  nullSettings.e2e = { command: 'echo ok', checkName: 'e2e' };
+  nullSettings.merge = Object.create(null);
+  nullSettings.merge.requiredChecks = ['check'];
+  nullSettings.limits = Object.create(null);
+  nullSettings.limits.usageCap = 1;
+  nullSettings.roles = Object.create(null);
+  const normalized = normalizeSettings(nullSettings);
+  assert.deepEqual(normalized.merge.silentPaths, ['docs/**']);
+  assert.equal(normalized.limits.implementerAttempts, 3);
+});
+
+test('doctor guards malformed deps, sparse requiredChecks, hostile paths, and throwing accessors', async (t) => {
+  const layout = layoutFor(t);
+  const base = {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: validSettings(),
+    pathEntries: layout.pathEntries,
+  };
+
+  const { proxy, revoke } = Proxy.revocable({ ...base }, {});
+  revoke();
+  await assert.rejects(() => doctor(proxy), (err) => refusal(err) && err.message === 'invalid doctor deps');
+
+  const throwingProto = new Proxy(base, {
+    getPrototypeOf() {
+      throw new TypeError('revoked-like');
+    },
+  });
+  await assert.rejects(() => doctor(throwingProto), (err) => refusal(err) && err.message === 'invalid doctor deps');
+
+  const throwingHas = new Proxy({ ...base }, {
+    getOwnPropertyDescriptor() {
+      throw new TypeError('has');
+    },
+  });
+  await assert.rejects(() => doctor(throwingHas), refusal);
+
+  const nullDeps = Object.create(null);
+  nullDeps.workspace = layout.workspace;
+  nullDeps.entryPath = layout.entryPath;
+  nullDeps.settings = validSettings();
+  nullDeps.pathEntries = layout.pathEntries;
+  await doctor(nullDeps);
+
+  const inheritedDeps = Object.create({
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings: validSettings(),
+    pathEntries: layout.pathEntries,
+  });
+  await assert.rejects(() => doctor(inheritedDeps), (err) => refusal(err) && err.message === 'invalid doctor deps');
+
+  const originalUsage = Object.getOwnPropertyDescriptor(Object.prototype, 'usageCap');
+  Object.defineProperty(Object.prototype, 'usageCap', { configurable: true, value: 10 });
+  try {
+    const settings = validSettings();
+    delete settings.limits.usageCap;
+    await assert.rejects(
+      () => doctor({ ...base, settings }),
+      (err) => refusal(err) && err.message === 'invalid usage cap',
+    );
+  } finally {
+    if (originalUsage) Object.defineProperty(Object.prototype, 'usageCap', originalUsage);
+    else delete Object.prototype.usageCap;
+  }
+
+  const throwingCommand = validSettings();
+  Object.defineProperty(throwingCommand.e2e, 'command', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw Symbol('command');
+    },
+  });
+  await assert.rejects(
+    () => doctor({ ...base, settings: throwingCommand }),
+    (err) => refusal(err) && err.message === 'empty end-to-end command',
+  );
+
+  const throwingChecks = validSettings();
+  Object.defineProperty(throwingChecks.merge, 'requiredChecks', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw Object.create(null);
+    },
+  });
+  await assert.rejects(
+    () => doctor({ ...base, settings: throwingChecks }),
+    (err) => refusal(err) && err.message === 'empty merge.requiredChecks',
+  );
+
+  const elementThrow = ['check'];
+  Object.defineProperty(elementThrow, '0', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new TypeError('check');
+    },
+  });
+  for (const requiredChecks of [
+    [,],
+    [,'check'],
+    ['check', ,],
+    elementThrow,
+    [Symbol('check')],
+    [Object.create(null)],
+    ['check\0'],
+    ['\0'],
+    ['   '],
+    sparseArray([[0, 'check'], [2, 'other']]),
+  ]) {
+    await assert.rejects(
+      () => doctor({
+        ...base,
+        settings: validSettings({
+          merge: { autoPaths: [], testGlobs: ['test/**'], safetyPaths: [], requiredChecks },
+        }),
+      }),
+      (err) => refusal(err) && err.message === 'empty merge.requiredChecks',
+      `requiredChecks length=${requiredChecks.length}`,
+    );
+  }
+
+  const nullProtoChecks = ['check'];
+  Object.setPrototypeOf(nullProtoChecks, null);
+  await doctor({
+    ...base,
+    settings: validSettings({
+      merge: { autoPaths: [], testGlobs: ['test/**'], safetyPaths: [], requiredChecks: nullProtoChecks },
+    }),
+  });
+
+  const inheritedPath = inheritIndex(layout.pathEntries[0], 1);
+  await assert.rejects(
+    () => doctor({ ...base, pathEntries: inheritedPath }),
+    (err) => refusal(err) && err.message === 'missing grok binary for dispatch role',
+  );
+
+  const throwingPath = [];
+  Object.defineProperty(throwingPath, '0', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw Symbol('dir');
+    },
+  });
+  const { proxy: revokedEntries, revoke: revokeEntries } = Proxy.revocable([layout.pathEntries[0]], {});
+  revokeEntries();
+  for (const pathEntries of [throwingPath, revokedEntries, Symbol('path'), Object.create(null)]) {
+    await assert.rejects(
+      () => doctor({ ...base, pathEntries }),
+      (err) => refusal(err) && err.message === 'invalid pathEntries',
+    );
+  }
+
+  let calls = 0;
+  await assert.rejects(
+    () => doctor({
+      ...base,
+      entryPath: `${layout.entryPath}\0`,
+      realpathFn: async (p) => {
+        calls += 1;
+        return p;
+      },
+    }),
+    (err) => refusal(err) && err.message === 'unresolvable entry path',
+  );
+  assert.equal(calls, 0);
+
+  for (const bad of [Symbol('p'), Object.create(null), '', '   ', 'a\0b', '\0', null, undefined, 1, new String(layout.entryPath)]) {
+    await assert.rejects(
+      () => doctor({
+        ...base,
+        realpathFn: async () => bad,
+      }),
+      (err) => refusal(err) && (err.message === 'unresolvable entry path' || err.message === 'unresolvable workspace'),
+      `resolved=${Object.prototype.toString.call(bad)}`,
+    );
+  }
+  await assert.rejects(
+    () => doctor({
+      ...base,
+      realpathFn: async () => {
+        throw Symbol('realpath');
+      },
+    }),
+    (err) => refusal(err) && err.message === 'unresolvable entry path',
+  );
+  await assert.rejects(
+    () => doctor({
+      ...base,
+      realpathFn: async (p) => (p === layout.entryPath ? layout.entryPath : Object.create(null)),
+    }),
+    (err) => refusal(err) && err.message === 'unresolvable workspace',
+  );
+
+  const throwingMode = validSettings();
+  Object.defineProperty(throwingMode.roles.implementer, 'mode', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw Symbol('mode');
+    },
+  });
+  await assert.rejects(
+    () => doctor({ ...base, settings: throwingMode }),
+    (err) => refusal(err) && err.message === 'unknown mode for role implementer: [unknown]',
+  );
+
+  const inheritedRow = Object.create({ mode: 'dispatch', model: 'composer-2.5', harness: 'grok' });
+  const inheritedMode = validSettings();
+  inheritedMode.roles.implementer = inheritedRow;
+  await assert.rejects(
+    () => doctor({ ...base, settings: inheritedMode }),
+    (err) => refusal(err) && err.message === 'missing role implementer',
+  );
+
+  const originalMode = Object.getOwnPropertyDescriptor(Object.prototype, 'mode');
+  Object.defineProperty(Object.prototype, 'mode', { configurable: true, value: 'dispatch' });
+  try {
+    const settings = validSettings();
+    settings.roles.implementer = { harness: 'grok', model: 'composer-2.5' };
+    await assert.rejects(
+      () => doctor({ ...base, settings }),
+      (err) => refusal(err) && err.message === 'unknown mode for role implementer: undefined',
+    );
+  } finally {
+    if (originalMode) Object.defineProperty(Object.prototype, 'mode', originalMode);
+    else delete Object.prototype.mode;
+  }
+
+  const nullRow = Object.create(null);
+  nullRow.mode = 'dispatch';
+  nullRow.harness = 'grok';
+  nullRow.model = 'composer-2.5';
+  const nullRoles = validSettings();
+  nullRoles.roles.implementer = nullRow;
+  await doctor({ ...base, settings: nullRoles });
+
+  const throwingIssue = validSettings({ heartbeat: {} });
+  Object.defineProperty(throwingIssue.heartbeat, 'issue', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new TypeError('issue');
+    },
+  });
+  await assert.rejects(
+    () => doctor({ ...base, settings: throwingIssue }),
+    (err) => refusal(err) && err.message === 'invalid heartbeat.issue',
+  );
+});
+
 function layoutFor(t) {
   const workspace = mkdtempSync(join(tmpdir(), 'rt-ws-'));
   const install = mkdtempSync(join(tmpdir(), 'rt-pin-'));
