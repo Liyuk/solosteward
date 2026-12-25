@@ -390,3 +390,381 @@ test('hasActiveClaim returns false for malformed inbox or rows and skips non-pla
   inbox.markApplied('claim:1');
   assert.equal(hasActiveClaim(inbox), false);
 });
+
+function assertTypeError(fn, label) {
+  const none = Symbol('none');
+  let caught = none;
+  try {
+    fn();
+  } catch (err) {
+    caught = err;
+  }
+  assert.notEqual(caught, none, label);
+  let isType = false;
+  try {
+    isType = caught instanceof TypeError;
+  } catch {
+    isType = false;
+  }
+  assert.equal(isType, true, label);
+}
+
+function withPrototype(props, fn) {
+  const keys = Object.keys(props);
+  for (const key of keys) {
+    Object.defineProperty(Object.prototype, key, {
+      configurable: true,
+      enumerable: false,
+      ...props[key],
+    });
+  }
+  try {
+    return fn();
+  } finally {
+    for (const key of keys) delete Object.prototype[key];
+  }
+}
+
+test('path helpers, openInbox, readJsonlJournal, append, markApplied, and replay reject Symbol and Object.create(null)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const state = defaultStateDir(root);
+  mkdirSync(state, { recursive: true });
+  const file = join(state, 'pad.jsonl');
+  writeFileSync(file, '{"ok":true}\n');
+  const before = readFileSync(file, 'utf8');
+  const symbol = Symbol('bad');
+  const nullProto = Object.create(null);
+  for (const bad of [symbol, Symbol(), nullProto]) {
+    assertTypeError(() => defaultStateDir(bad), 'defaultStateDir');
+    assertTypeError(() => inboxPath(bad, state), 'inboxPath root');
+    assertTypeError(() => inboxPath(root, bad), 'inboxPath stateDir');
+    assertTypeError(() => readJsonlJournal(bad, () => null), 'readJsonlJournal file');
+    assertTypeError(() => readJsonlJournal(file, bad), 'readJsonlJournal parseLine');
+    assertTypeError(() => openInbox(bad), 'openInbox root');
+  }
+  for (const bad of [symbol, Symbol()]) {
+    assertTypeError(() => openInbox(root, bad), 'openInbox options');
+  }
+  assert.equal(openInbox(root, nullProto).path, inboxPath(root));
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.equal(existsSync(inboxPath(root)), false);
+
+  const inbox = openInbox(root);
+  assert.equal(inbox.append({ id: 'keep:1', kind: 'poll', body: { n: 1 } }), true);
+  for (const bad of [symbol, Symbol(), nullProto, 1n, true]) {
+    assertTypeError(() => inbox.append(bad), 'append row');
+    assertTypeError(() => inbox.markApplied(bad), 'markApplied');
+    assertTypeError(() => inbox.replay(bad), 'replay');
+    assert.equal(inbox.row(bad), undefined);
+    assert.equal(inbox.applied(bad), false);
+  }
+  assert.equal(inbox.applied('keep:1'), false);
+  assert.deepEqual(inbox.row('keep:1'), { id: 'keep:1', kind: 'poll', body: { n: 1 } });
+  const lines = readFileSync(inbox.path, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+});
+
+test('openInbox accepts null-prototype options and ignores inherited stateDir', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const state = defaultStateDir(root);
+  const custom = join(root, 'custom-state');
+  const nullOptions = Object.create(null);
+  nullOptions.stateDir = `  ${custom}  `;
+  const inbox = openInbox(root, nullOptions);
+  assert.equal(inbox.path, join(custom, INBOX_FILE));
+  assert.equal(openInbox(root, Object.create(null)).path, inboxPath(root));
+
+  withPrototype({ stateDir: { value: join(root, 'evil-state') } }, () => {
+    const ignored = openInbox(root, {});
+    assert.equal(ignored.path, inboxPath(root));
+    assert.equal(existsSync(join(root, 'evil-state', INBOX_FILE)), false);
+  });
+
+  const throwingSymbol = {};
+  Object.defineProperty(throwingSymbol, 'stateDir', {
+    enumerable: true,
+    get() {
+      throw Symbol('stateDir');
+    },
+  });
+  const throwingNull = Object.create(null);
+  Object.defineProperty(throwingNull, 'stateDir', {
+    enumerable: true,
+    get() {
+      throw Object.create(null);
+    },
+  });
+  assertTypeError(() => openInbox(root, throwingSymbol), 'throwing stateDir symbol');
+  assertTypeError(() => openInbox(root, throwingNull), 'throwing stateDir null');
+  assertTypeError(() => openInbox(root, { stateDir: Symbol('dir') }), 'symbol stateDir');
+  assertTypeError(() => openInbox(root, { stateDir: Object.create(null) }), 'null stateDir');
+  assert.equal(existsSync(join(state, INBOX_FILE)), false);
+});
+
+test('append accepts null-prototype rows and bodies and rejects inherited or throwing fields', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  const inbox = openInbox(root);
+  const row = Object.create(null);
+  row.id = 'null:1';
+  row.kind = 'poll';
+  row.body = Object.create(null);
+  row.body.n = 1;
+  assert.equal(inbox.append(row), true);
+  assert.deepEqual(inbox.row('null:1'), { id: 'null:1', kind: 'poll', body: { n: 1 } });
+
+  withPrototype(
+    {
+      id: { value: 'inherited-id' },
+      kind: { value: 'poll' },
+      body: { value: { n: 9 } },
+    },
+    () => {
+      assertTypeError(() => inbox.append({}), 'inherited row fields');
+      assertTypeError(() => inbox.append({ id: 'own:1', body: {} }), 'inherited kind');
+      assertTypeError(() => inbox.append({ id: 'own:2', kind: 'poll' }), 'inherited body');
+    },
+  );
+
+  const throwId = { kind: 'poll', body: {} };
+  Object.defineProperty(throwId, 'id', {
+    enumerable: true,
+    get() {
+      throw Symbol('id');
+    },
+  });
+  const throwKind = { id: 'throw:kind', body: {} };
+  Object.defineProperty(throwKind, 'kind', {
+    enumerable: true,
+    get() {
+      throw Object.create(null);
+    },
+  });
+  const throwBody = { id: 'throw:body', kind: 'poll' };
+  Object.defineProperty(throwBody, 'body', {
+    enumerable: true,
+    get() {
+      throw Symbol('body');
+    },
+  });
+  const throwNested = { id: 'throw:nested', kind: 'poll', body: {} };
+  Object.defineProperty(throwNested.body, 'n', {
+    enumerable: true,
+    get() {
+      throw Object.create(null);
+    },
+  });
+  assertTypeError(() => inbox.append(throwId), 'throwing id');
+  assertTypeError(() => inbox.append(throwKind), 'throwing kind');
+  assertTypeError(() => inbox.append(throwBody), 'throwing body');
+  assertTypeError(() => inbox.append(throwNested), 'throwing nested');
+  assert.deepEqual(inbox.rows(), [{ id: 'null:1', kind: 'poll', body: { n: 1 } }]);
+});
+
+test('parseInboxLine ignores inherited record fields and does not coerce type with String()', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rt-v2-journal-'));
+  mkdirSync(defaultStateDir(root), { recursive: true });
+  const file = inboxPath(root);
+  writeFileSync(file, '{}\n');
+  withPrototype(
+    {
+      type: { value: 'row' },
+      id: { value: 'inherited' },
+      kind: { value: 'poll' },
+      body: { value: {} },
+      at: { value: 1 },
+    },
+    () => {
+      assertTypeError(() => openInbox(root), 'inherited record');
+    },
+  );
+  assert.equal(readFileSync(file, 'utf8'), '{}\n');
+
+  writeFileSync(file, `${JSON.stringify({ type: { evil: true }, id: 'obj-type' })}\n`);
+  const originalToString = Object.prototype.toString;
+  const originalValueOf = Object.prototype.valueOf;
+  Object.prototype.toString = function throwingToString() {
+    throw Symbol('toString');
+  };
+  Object.prototype.valueOf = function throwingValueOf() {
+    throw Object.create(null);
+  };
+  try {
+    assertTypeError(() => openInbox(root), 'throwing type coercion');
+  } finally {
+    Object.prototype.toString = originalToString;
+    Object.prototype.valueOf = originalValueOf;
+  }
+
+  const good = JSON.stringify({ type: 'row', id: 'kept:1', kind: 'poll', body: { n: 1 }, at: 4 });
+  writeFileSync(file, `${good}\n`);
+  withPrototype({ kind: { value: 'claim' }, id: { value: 'stolen' }, at: { value: 99 } }, () => {
+    const inbox = openInbox(root);
+    assert.deepEqual(inbox.row('kept:1'), { id: 'kept:1', kind: 'poll', body: { n: 1 } });
+    assert.equal(inbox.row('stolen'), undefined);
+  });
+});
+
+test('hasActiveClaim guards throwing getters, non-Error throws, non-string ids, and inherited claim fields', () => {
+  assert.equal(hasActiveClaim(Symbol('inbox')), false);
+  assert.equal(hasActiveClaim(Symbol()), false);
+  assert.equal(hasActiveClaim(Object.create(null)), false);
+
+  const nullInbox = Object.create(null);
+  nullInbox.rows = () => [{ kind: 'claim', id: 'null-claim' }];
+  nullInbox.applied = () => false;
+  assert.equal(hasActiveClaim(nullInbox), true);
+
+  const throwingRows = {};
+  Object.defineProperty(throwingRows, 'rows', {
+    get() {
+      throw Symbol('rows');
+    },
+  });
+  Object.defineProperty(throwingRows, 'applied', {
+    value() {
+      return false;
+    },
+  });
+  const throwingApplied = {};
+  Object.defineProperty(throwingApplied, 'rows', {
+    value() {
+      return [];
+    },
+  });
+  Object.defineProperty(throwingApplied, 'applied', {
+    get() {
+      throw Object.create(null);
+    },
+  });
+  assert.equal(hasActiveClaim(throwingRows), false);
+  assert.equal(hasActiveClaim(throwingApplied), false);
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        throw Symbol('list');
+      },
+      applied() {
+        return false;
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        throw Object.create(null);
+      },
+      applied() {
+        return false;
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        return [{ kind: 'claim', id: 'c-throw' }];
+      },
+      applied() {
+        throw Symbol('applied');
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        return [{ kind: 'claim', id: 'c-null' }];
+      },
+      applied() {
+        throw Object.create(null);
+      },
+    }),
+    false,
+  );
+
+  const calls = [];
+  const throwingRow = {};
+  Object.defineProperty(throwingRow, 'kind', {
+    enumerable: true,
+    get() {
+      throw Symbol('kind');
+    },
+  });
+  Object.defineProperty(throwingRow, 'id', {
+    enumerable: true,
+    get() {
+      throw Object.create(null);
+    },
+  });
+  assert.equal(
+    hasActiveClaim({
+      rows() {
+        return [
+          throwingRow,
+          { kind: 'claim', id: Symbol('id') },
+          { kind: 'claim', id: Object.create(null) },
+          { kind: 'claim', id: 1 },
+          { kind: 'claim', id: null },
+          { kind: 'claim', id: undefined },
+          { kind: 'timer', id: 'timer' },
+          { kind: 'claim', id: 'live' },
+        ];
+      },
+      applied(id) {
+        calls.push(id);
+        return false;
+      },
+    }),
+    true,
+  );
+  assert.deepEqual(calls, ['live']);
+
+  withPrototype(
+    {
+      kind: { value: 'claim' },
+      id: { value: 'inherited-claim' },
+    },
+    () => {
+      assert.equal(
+        hasActiveClaim({
+          rows() {
+            return [{}];
+          },
+          applied() {
+            return false;
+          },
+        }),
+        false,
+      );
+    },
+  );
+
+  withPrototype(
+    {
+      kind: {
+        get() {
+          throw Symbol('inherited-kind');
+        },
+      },
+      id: {
+        get() {
+          throw Object.create(null);
+        },
+      },
+    },
+    () => {
+      assert.equal(
+        hasActiveClaim({
+          rows() {
+            return [{}];
+          },
+          applied() {
+            return false;
+          },
+        }),
+        false,
+      );
+    },
+  );
+});
