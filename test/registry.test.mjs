@@ -9,8 +9,18 @@ import { DEFAULT_LANES } from '../runtime/project-config.ts';
 import {
   addProject,
   addSupervisor,
+  appendDecisionEvent,
+  appendOutcomeEvent,
   appendProjectLog,
+  appendQueueSnapshot,
+  appendRunReceipt,
+  appendSchedLogEvent,
+  appendVetoEvent,
+  assertSafeSupervisorName,
+  bindProjectSupervisor,
+  clearSupervisorSession,
   dataRoot,
+  emptyLane,
   emptyState,
   findProject,
   groupProjectsBySupervisor,
@@ -25,15 +35,37 @@ import {
   readPendingPin,
   registryPath,
   resizeLanes,
+  resolveProjectSupervisor,
+  resolveSupervisorForSlug,
   resolveSupervisorForSlugSync,
   saveRegistry,
   saveState,
   saveSupervisorSession,
+  slugFor,
   slugFromRemote,
+  supervisorConfigPath,
   supervisorDir,
+  supervisorSessionDir,
   supervisorSessionPath,
+  unbindProjectSupervisor,
   writePendingPin,
 } from '../runtime/registry.ts';
+
+function throwsNotTypeError(fn, pattern) {
+  assert.throws(fn, (err) => {
+    assert.equal(err instanceof TypeError, false, err && err.stack);
+    if (pattern) assert.match(String(err && err.message), pattern);
+    return true;
+  });
+}
+
+async function rejectsNotTypeError(fn, pattern) {
+  await assert.rejects(fn, (err) => {
+    assert.equal(err instanceof TypeError, false, err && err.stack);
+    if (pattern) assert.match(String(err && err.message), pattern);
+    return true;
+  });
+}
 
 function withTmpHome(fn) {
   const home = mkdtempSync(join(tmpdir(), 'rt-registry-'));
@@ -611,5 +643,296 @@ test('loadSupervisorSession rejects whitespace-only sessionId and sanitizes inva
       turnCount: 0,
       contextTokens: 0,
     });
+  });
+});
+
+const MALFORMED = [null, undefined, '', '   ', '\0', 'bad\0value', 1, Symbol('bad'), Object.create(null)];
+
+test('assertSafeSupervisorName and slug helpers reject Symbol, null-prototype, blank, and NUL inputs', () => {
+  assert.equal(assertSafeSupervisorName('alpha'), 'alpha');
+  for (const bad of [null, undefined, '', '   ', '\0', 'a\0b', Symbol('sup'), Object.create(null), 1, []] ) {
+    throwsNotTypeError(() => assertSafeSupervisorName(bad), /invalid supervisor name/);
+  }
+
+  assert.equal(slugFor('acme', 'demo'), 'acme__demo');
+  assert.equal(slugFor('a b', 'c/d'), 'a_b__c_d');
+  for (const bad of MALFORMED) {
+    throwsNotTypeError(() => slugFor(bad, 'repo'), /owner must be a non-blank string without NUL/);
+    throwsNotTypeError(() => slugFor('owner', bad), /repo must be a non-blank string without NUL/);
+  }
+
+  assert.equal(slugFromRemote(Symbol('url')), null);
+  assert.equal(slugFromRemote(Object.create(null)), null);
+  assert.equal(slugFromRemote('https://github.com/acme/demo\0'), null);
+
+  assert.equal(emptyLane('1').id, '1');
+  for (const bad of MALFORMED) {
+    throwsNotTypeError(() => emptyLane(bad), /invalid lane id/);
+  }
+
+  assert.equal(emptyState(Symbol('lanes')).lanes.length, DEFAULT_LANES);
+  assert.equal(emptyState(Object.create(null)).lanes.length, DEFAULT_LANES);
+  assert.equal(emptyState(null).lanes.length, DEFAULT_LANES);
+});
+
+test('dataRoot rejects bad home and ignores nullish, non-object, blank, and NUL env overrides', () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-registry-root-'));
+  try {
+    assert.equal(dataRoot(home, null), join(home, '.solosteward'));
+    assert.equal(dataRoot(home, Symbol('env')), join(home, '.solosteward'));
+    assert.equal(dataRoot(home, Object.create(null)), join(home, '.solosteward'));
+    assert.equal(dataRoot(home, { SOLOSTEWARD_HOME: 12, ROUNDTABLE_HOME: '' }), join(home, '.solosteward'));
+    assert.equal(
+      dataRoot(home, { SOLOSTEWARD_HOME: '   ', ROUNDTABLE_HOME: join(home, 'override') }),
+      join(home, 'override'),
+    );
+    assert.equal(
+      dataRoot(home, { SOLOSTEWARD_HOME: 'bad\0path', ROUNDTABLE_HOME: '  /tmp/rt-home  ' }),
+      '/tmp/rt-home',
+    );
+
+    const throwing = {};
+    Object.defineProperty(throwing, 'SOLOSTEWARD_HOME', {
+      get() {
+        throw new TypeError('env getter');
+      },
+    });
+    assert.equal(dataRoot(home, throwing), join(home, '.solosteward'));
+
+    assert.equal(dataRoot('', { SOLOSTEWARD_HOME: '/tmp/override' }), '/tmp/override');
+    assert.equal(dataRoot(null, { SOLOSTEWARD_HOME: '  /tmp/override  ' }), '/tmp/override');
+    assert.equal(dataRoot(Symbol('home'), { SOLOSTEWARD_HOME: '/tmp/override' }), '/tmp/override');
+    assert.equal(dataRoot(Object.create(null), { ROUNDTABLE_HOME: '/tmp/legacy-override' }), '/tmp/legacy-override');
+    for (const bad of [null, undefined, '', '   ', '\t', 'bad\0home', Symbol('home'), Object.create(null), 1]) {
+      throwsNotTypeError(() => dataRoot(bad, {}), /home must be a non-blank string without NUL/);
+      throwsNotTypeError(
+        () => dataRoot(bad, { SOLOSTEWARD_HOME: '   ', ROUNDTABLE_HOME: 'bad\0' }),
+        /home must be a non-blank string without NUL/,
+      );
+      throwsNotTypeError(() => registryPath(bad), /home must be a non-blank string without NUL/);
+      throwsNotTypeError(() => pendingPinPath(bad), /home must be a non-blank string without NUL/);
+      throwsNotTypeError(() => projectDir(bad, 'acme__demo'), /home must be a non-blank string without NUL/);
+      throwsNotTypeError(() => supervisorDir(bad), /home must be a non-blank string without NUL/);
+      throwsNotTypeError(() => supervisorSessionDir(bad, 'alpha'), /home must be a non-blank string without NUL/);
+      throwsNotTypeError(() => supervisorConfigPath(bad, 'alpha'), /home must be a non-blank string without NUL/);
+      throwsNotTypeError(() => supervisorSessionPath(bad), /home must be a non-blank string without NUL/);
+    }
+    throwsNotTypeError(() => supervisorDir(home, Symbol('sup')), /invalid supervisor name/);
+    throwsNotTypeError(() => supervisorDir(home, Object.create(null)), /invalid supervisor name/);
+    throwsNotTypeError(() => supervisorSessionPath(home, Symbol('sup')), /invalid supervisor name/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('resizeLanes rejects nullish, non-plain, and non-array lane state without TypeError', () => {
+  const initial = emptyState(2);
+  for (const bad of [null, undefined, Symbol('state'), Object.create(null), [], 'state', 1]) {
+    throwsNotTypeError(() => resizeLanes(bad, 1), /state must be a plain object/);
+  }
+  throwsNotTypeError(() => resizeLanes({}, 1), /state\.lanes must be an array/);
+  throwsNotTypeError(() => resizeLanes({ lanes: null }, 1), /state\.lanes must be an array/);
+  throwsNotTypeError(() => resizeLanes({ lanes: 'nope' }, Symbol('n')), /state\.lanes must be an array/);
+  assert.equal(resizeLanes(initial, Symbol('n')).lanes.length, DEFAULT_LANES);
+  assert.equal(resizeLanes(initial, Object.create(null)).lanes.length, DEFAULT_LANES);
+  assert.equal(resizeLanes(initial, 1).lanes[0].id, '1');
+});
+
+test('registry mutations reject malformed records, slugs, and supervisor inputs', async () => {
+  await withTmpHome(async (home) => {
+    for (const bad of [null, undefined, [], Symbol('rec'), Object.create(null), 'nope', 1]) {
+      await rejectsNotTypeError(() => addProject(home, bad), /project record must be a plain object/);
+    }
+    await rejectsNotTypeError(
+      () => addProject(home, { slug: 'acme__demo', owner: '', repo: 'demo', checkout: '/tmp/acme' }),
+      /owner must be a non-blank string without NUL/,
+    );
+    await rejectsNotTypeError(
+      () => addProject(home, { slug: 'acme__demo', owner: 'a\0b', repo: 'demo', checkout: '/tmp/acme' }),
+      /owner must be a non-blank string without NUL/,
+    );
+    await rejectsNotTypeError(
+      () => addProject(home, { slug: 'acme__demo', owner: 'acme', repo: '   ', checkout: '/tmp/acme' }),
+      /repo must be a non-blank string without NUL/,
+    );
+    await rejectsNotTypeError(
+      () => addProject(home, { slug: 'acme__demo', owner: 'acme', repo: 'demo', checkout: '/tmp/acme\0' }),
+      /checkout must be a non-blank string without NUL/,
+    );
+    await rejectsNotTypeError(
+      () => addProject(home, { slug: 'acme__demo', owner: 'acme', repo: 'demo', checkout: '/tmp/acme', addedAt: 1 }),
+      /addedAt must be a non-blank string without NUL/,
+    );
+    await rejectsNotTypeError(
+      () => addProject(home, { slug: 'a..b', owner: 'acme', repo: 'demo', checkout: '/tmp/acme' }),
+      /invalid project slug/,
+    );
+    assert.equal(existsSync(registryPath(home)), false);
+
+    for (const bad of [null, undefined, 1, Symbol('sup'), Object.create(null), []]) {
+      await rejectsNotTypeError(() => addSupervisor(home, bad), /supervisor must be a string or plain object/);
+    }
+    await rejectsNotTypeError(() => addSupervisor(home, { name: 'alpha', addedAt: 1 }), /addedAt must be a non-blank string without NUL/);
+    await rejectsNotTypeError(
+      () => addSupervisor(home, { name: 'alpha', addedAt: 'bad\0at' }),
+      /addedAt must be a non-blank string without NUL/,
+    );
+    await rejectsNotTypeError(() => addSupervisor(home, { name: Symbol('n') }), /invalid supervisor name/);
+    await rejectsNotTypeError(() => addSupervisor(home, {}), /invalid supervisor name/);
+
+    await rejectsNotTypeError(() => bindProjectSupervisor(home, Symbol('slug'), 'alpha'), /invalid project slug/);
+    await rejectsNotTypeError(() => bindProjectSupervisor(home, Object.create(null), 'alpha'), /invalid project slug/);
+    await rejectsNotTypeError(() => bindProjectSupervisor(home, 'acme__demo', Symbol('sup')), /invalid supervisor name/);
+    await rejectsNotTypeError(() => bindProjectSupervisor(home, 'acme__demo', Object.create(null)), /invalid supervisor name/);
+    await rejectsNotTypeError(() => unbindProjectSupervisor(home, Symbol('slug')), /invalid project slug/);
+    await rejectsNotTypeError(() => unbindProjectSupervisor(home, Object.create(null)), /invalid project slug/);
+    await rejectsNotTypeError(() => hasSupervisor(home, Symbol('sup')), /invalid supervisor name/);
+    await rejectsNotTypeError(() => projectsForSupervisor(home, Object.create(null)), /invalid supervisor name/);
+    await rejectsNotTypeError(() => clearSupervisorSession(home, Symbol('sup')), /invalid supervisor name/);
+
+    assert.equal(resolveProjectSupervisor(Symbol('p')), 'default');
+    assert.equal(resolveProjectSupervisor(Object.create(null)), 'default');
+    assert.equal(resolveProjectSupervisor(null), 'default');
+    assert.equal(resolveProjectSupervisor({ supervisor: 'alpha' }), 'alpha');
+    throwsNotTypeError(() => resolveProjectSupervisor({ supervisor: '../x' }), /invalid supervisor name/);
+    assert.equal(await findProject(home, Symbol('slug')), undefined);
+    assert.equal(await resolveSupervisorForSlug(home, Object.create(null)), 'default');
+    assert.deepEqual(await listSupervisors(Symbol('home')), []);
+    assert.equal((await groupProjectsBySupervisor(null)).size, 0);
+  });
+});
+
+test('loadRegistry and sync slug resolution tolerate tampered project rows', async () => {
+  await withTmpHome(async (home) => {
+    mkdirSync(dataRoot(home), { recursive: true });
+    const validProject = {
+      slug: 'acme__demo',
+      owner: 'acme',
+      repo: 'demo',
+      checkout: '/tmp/acme-demo',
+      addedAt: '2026-01-01T00:00:00.000Z',
+      supervisor: 'alpha',
+    };
+    await writeFile(
+      registryPath(home),
+      JSON.stringify({
+        projects: [
+          null,
+          'bad',
+          { slug: 'a..b', owner: 'acme', repo: 'demo', checkout: '/tmp/x' },
+          { slug: '../x', owner: 'acme', repo: 'demo', checkout: '/tmp/x' },
+          { slug: 'a/b', owner: 'acme', repo: 'demo', checkout: '/tmp/x' },
+          { slug: 'acme__nul', owner: 'acme', repo: 'demo', checkout: '/tmp/acme\0demo' },
+          { slug: 'acme__blank', owner: '   ', repo: 'demo', checkout: '/tmp/x' },
+          validProject,
+        ],
+        supervisors: [{ name: 'alpha', addedAt: '2026-01-01T00:00:00.000Z' }],
+      }),
+      'utf8',
+    );
+
+    assert.deepEqual(await loadRegistry(home), {
+      projects: [validProject],
+      supervisors: [{ name: 'alpha', addedAt: '2026-01-01T00:00:00.000Z' }],
+    });
+    assert.equal(resolveSupervisorForSlugSync(home, 'acme__demo'), 'alpha');
+    assert.equal(resolveSupervisorForSlugSync(home, null), 'default');
+    assert.equal(resolveSupervisorForSlugSync(Symbol('home'), 'acme__demo'), 'default');
+    assert.deepEqual(await loadRegistry(Object.create(null)), { projects: [] });
+  });
+});
+
+test('state, pending pin, and session persistence reject malformed payloads and tampered records', async () => {
+  await withTmpHome(async (home) => {
+    const slug = 'acme__demo';
+    mkdirSync(projectDir(home, slug), { recursive: true });
+    const statePath = join(projectDir(home, slug), 'state.json');
+
+    for (const payload of ['null', '[]', '"x"', '1', 'true', JSON.stringify({ lanes: 'no' }), JSON.stringify({ lanes: { id: '1' } })]) {
+      await writeFile(statePath, payload, 'utf8');
+      assert.deepEqual(await loadState(home, slug), emptyState());
+      assert.deepEqual(await loadState(home, slug, Symbol('cfg')), emptyState());
+      assert.deepEqual(await loadState(home, slug, Object.create(null)), emptyState());
+    }
+
+    await writeFile(
+      statePath,
+      JSON.stringify({ lanes: [{ id: '9', issue: 3 }, null, 'bad'], pauseReason: 'kept' }),
+      'utf8',
+    );
+    const loaded = await loadState(home, slug, { lanes: 1 });
+    assert.equal(loaded.lanes.length, 1);
+    assert.equal(loaded.pauseReason, 'kept');
+    assert.equal(loaded.lanes[0].issue, 3);
+
+    await rejectsNotTypeError(() => saveRegistry(home, null), /registry must be a plain object/);
+    await rejectsNotTypeError(() => saveRegistry(home, Object.create(null)), /registry must be a plain object/);
+    await rejectsNotTypeError(() => saveRegistry(home, []), /registry must be a plain object/);
+    await rejectsNotTypeError(() => saveRegistry(home, Symbol('reg')), /registry must be a plain object/);
+    await rejectsNotTypeError(() => saveRegistry(Symbol('home'), { projects: [] }), /home must be a non-blank string without NUL/);
+    const circular = { projects: [] };
+    circular.self = circular;
+    await rejectsNotTypeError(() => saveRegistry(home, circular), /not JSON-serializable/);
+
+    await rejectsNotTypeError(() => saveState(home, slug, null), /state must be a plain object/);
+    await rejectsNotTypeError(() => saveState(home, slug, Object.create(null)), /state must be a plain object/);
+    await rejectsNotTypeError(() => saveState(home, slug, Symbol('state')), /state must be a plain object/);
+    await rejectsNotTypeError(() => saveState(Symbol('home'), slug, emptyState()), /home must be a non-blank string without NUL/);
+
+    await rejectsNotTypeError(() => writePendingPin(home, undefined), /pending pin must be a plain object or null/);
+    await rejectsNotTypeError(() => writePendingPin(home, Object.create(null)), /pending pin must be a plain object or null/);
+    await rejectsNotTypeError(() => writePendingPin(home, []), /pending pin must be a plain object or null/);
+    await rejectsNotTypeError(() => writePendingPin(home, Symbol('pin')), /pending pin must be a plain object or null/);
+    await writePendingPin(home, null);
+    assert.equal(readFileSync(pendingPinPath(home), 'utf8'), '{}\n');
+
+    mkdirSync(dataRoot(home), { recursive: true });
+    const invalidPins = [
+      JSON.stringify({ sha: 'abc\u0000def', slug: 'acme__demo', issue: 1 }),
+      JSON.stringify({ sha: '\u0000', slug: 'acme__demo', issue: 1 }),
+      JSON.stringify({ sha: '   ', slug: 'acme__demo', issue: 1 }),
+      JSON.stringify({ sha: 'abc', slug: 'a..b', issue: 1 }),
+      JSON.stringify({ sha: 'abc', slug: '../x', issue: 1 }),
+      JSON.stringify({ sha: 'abc', slug: 'a/b', issue: 1 }),
+      JSON.stringify({ sha: 'abc', slug: '.hidden', issue: 1 }),
+    ];
+    for (const payload of invalidPins) {
+      await writeFile(pendingPinPath(home), payload, 'utf8');
+      assert.equal(await readPendingPin(home), null, payload);
+    }
+
+    const sessionPath = supervisorSessionPath(home);
+    mkdirSync(supervisorDir(home), { recursive: true });
+    for (const payload of ['[]', 'null', '"sess"', '1', 'true']) {
+      await writeFile(sessionPath, payload, 'utf8');
+      assert.equal(await loadSupervisorSession(home), null);
+    }
+    await writeFile(
+      sessionPath,
+      JSON.stringify({ sessionId: 'bad\u0000id', status: 'idle', createdAt: '2026-01-01T00:00:00.000Z', turnCount: 1 }),
+      'utf8',
+    );
+    assert.equal(await loadSupervisorSession(home), null);
+    assert.equal(await loadSupervisorSession(Symbol('home')), null);
+    assert.equal(await loadSupervisorSession(home, Symbol('sup')), null);
+
+    await rejectsNotTypeError(() => saveSupervisorSession(home, null), /supervisor session must be a plain object/);
+    await rejectsNotTypeError(() => saveSupervisorSession(home, Object.create(null)), /supervisor session must be a plain object/);
+    await rejectsNotTypeError(() => saveSupervisorSession(home, Symbol('sess')), /supervisor session must be a plain object/);
+    await rejectsNotTypeError(
+      () => saveSupervisorSession(home, { sessionId: 'sess', status: 'idle', createdAt: '2026-01-01T00:00:00.000Z', turnCount: 0 }, Object.create(null)),
+      /invalid supervisor name/,
+    );
+
+    await appendProjectLog(home, slug, Symbol('line'));
+    await appendProjectLog(home, slug, Object.create(null));
+    await appendRunReceipt(home, slug, Symbol('receipt'));
+    await appendRunReceipt(home, Symbol('slug'), { at: 'x' });
+    await appendQueueSnapshot(home, slug, null);
+    await appendSchedLogEvent(home, slug, Object.create(null));
+    await appendVetoEvent(home, slug, Symbol('veto'));
+    await appendOutcomeEvent(home, slug, null);
+    await appendDecisionEvent(home, slug, Object.create(null));
+    await appendDecisionEvent(Symbol('home'), slug, { kind: 'nope' });
   });
 });

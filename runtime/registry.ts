@@ -22,27 +22,130 @@ export const DEFAULT_SUPERVISOR = 'default';
 const SAFE_SUPERVISOR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SAFE_PROJECT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
+function describe(value: unknown): string {
+  try {
+    if (typeof value === 'string') return value.includes('\0') ? value.split('\0').join('\\0') : value;
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'number') {
+      if (Number.isNaN(value)) return 'NaN';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '-Infinity';
+      return String(value);
+    }
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Prototype must be Object.prototype. Null-prototype objects and arrays are not plain. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try {
+    return Object.getPrototypeOf(value) === Object.prototype;
+  } catch {
+    return false;
+  }
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
+}
+
+/** Own-property read. A throwing getter is a missing field, never an unhandled TypeError. */
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function assertPlainObject(value: unknown, label: string): Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    throw new Error(`${label} must be a plain object (${describe(value)})`);
+  }
+  return value;
+}
+
+function assertHome(home: unknown): string {
+  if (typeof home !== 'string' || home.trim() === '' || home.includes('\0')) {
+    throw new Error(`home must be a non-blank string without NUL (${describe(home)})`);
+  }
+  return home;
+}
+
+function readEnvOverride(env: unknown, key: string): string | undefined {
+  if (env === null || typeof env !== 'object') return undefined;
+  let value: unknown;
+  try {
+    value = (env as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== 'string' || value.includes('\0')) return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function jsonLine(value: unknown, space?: number): string {
+  try {
+    const text = space === undefined ? JSON.stringify(value) : JSON.stringify(value, null, space);
+    if (typeof text !== 'string') {
+      throw new Error(`payload is not JSON-serializable (${describe(value)})`);
+    }
+    return `${text}\n`;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('not JSON-serializable')) throw err;
+    throw new Error(`payload is not JSON-serializable (${describe(value)})`);
+  }
+}
+
 function isSafeSupervisorName(value: unknown): value is string {
-  return typeof value === 'string' && SAFE_SUPERVISOR_RE.test(value) && !value.includes('..');
+  return typeof value === 'string' && !value.includes('\0') && SAFE_SUPERVISOR_RE.test(value) && !value.includes('..');
+}
+
+function isSafeProjectSlug(value: unknown): value is string {
+  return typeof value === 'string' && SAFE_PROJECT_SLUG_RE.test(value) && !value.includes('..') && !value.includes('\0');
 }
 
 function assertSafeProjectSlug(slug: unknown): string {
-  if (typeof slug !== 'string' || !SAFE_PROJECT_SLUG_RE.test(slug) || slug.includes('..')) {
-    throw new Error(`invalid project slug: ${typeof slug === 'string' ? slug : typeof slug}`);
+  if (!isSafeProjectSlug(slug)) {
+    throw new Error(`invalid project slug: ${typeof slug === 'string' ? slug.split('\0').join('\\0') : typeof slug}`);
   }
   return slug;
 }
 
-export function assertSafeSupervisorName(name: string): string {
+export function assertSafeSupervisorName(name: unknown): string {
   if (!isSafeSupervisorName(name)) {
-    throw new Error(`invalid supervisor name: ${String(name)}`);
+    throw new Error(`invalid supervisor name: ${describe(name)}`);
   }
   return name;
 }
 
-function resolveSupervisorName(supervisor?: string): string {
+function resolveSupervisorName(supervisor?: unknown): string {
   if (supervisor === undefined) return DEFAULT_SUPERVISOR;
   return assertSafeSupervisorName(supervisor);
+}
+
+function assertSlugPart(value: unknown, label: string): string {
+  if (!isNonEmptyString(value)) {
+    throw new Error(`${label} must be a non-blank string without NUL (${describe(value)})`);
+  }
+  return value;
+}
+
+function assertLaneId(id: unknown): string {
+  if (!isNonEmptyString(id)) {
+    throw new Error(`invalid lane id: ${describe(id)}`);
+  }
+  return id;
 }
 
 export type SupervisorRecord = {
@@ -231,11 +334,13 @@ export type SupervisorSession = {
   contextTokens?: number;
 };
 
+/** Reject non-string, blank, or NUL home. Nullish/non-object env is ignored. Blank, non-string, or NUL overrides are ignored. */
 export function dataRoot(home: string, env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.SOLOSTEWARD_HOME?.trim() || env.ROUNDTABLE_HOME?.trim();
+  const override = readEnvOverride(env, 'SOLOSTEWARD_HOME') || readEnvOverride(env, 'ROUNDTABLE_HOME');
   if (override) return override;
-  const next = join(home, '.solosteward');
-  const legacy = join(home, '.roundtable');
+  const rootHome = assertHome(home);
+  const next = join(rootHome, '.solosteward');
+  const legacy = join(rootHome, '.roundtable');
   if (!existsSync(next) && existsSync(legacy)) return legacy;
   return next;
 }
@@ -275,21 +380,15 @@ export function supervisorSessionPath(home: string, supervisor?: string): string
 }
 
 export function slugFor(owner: string, repo: string): string {
+  const safeOwner = assertSlugPart(owner, 'owner');
+  const safeRepo = assertSlugPart(repo, 'repo');
   const clean = (value: string) => value.replace(/[^A-Za-z0-9._-]/g, '_');
-  return `${clean(owner)}__${clean(repo)}`;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
+  return `${clean(safeOwner)}__${clean(safeRepo)}`;
 }
 
 /** Parse an origin URL into owner and repo. Filesystem paths are refused. */
 export function slugFromRemote(url: string): { owner: string; repo: string } | null {
-  if (typeof url !== 'string') return null;
+  if (typeof url !== 'string' || url.includes('\0')) return null;
   const trimmed = url.trim().replace(/\/+$/, '').replace(/\.git$/, '');
   if (!trimmed || trimmed.startsWith('/') || trimmed.startsWith('.')) return null;
   if (/^file:/i.test(trimmed) || /^[A-Za-z]:/.test(trimmed)) return null;
@@ -320,8 +419,9 @@ export function slugFromRemote(url: string): { owner: string; repo: string } | n
 }
 
 export function emptyLane(id: string): LaneState {
+  const safeId = assertLaneId(id);
   return {
-    id,
+    id: safeId,
     issue: null,
     title: '',
     stage: 'idle',
@@ -339,8 +439,16 @@ export function emptyLane(id: string): LaneState {
   };
 }
 
-function normalizeLaneCount(lanes: number): number {
-  return !Number.isFinite(lanes) ? DEFAULT_LANES : Math.max(0, Math.floor(lanes));
+function normalizeLaneCount(lanes: unknown): number {
+  if (typeof lanes !== 'number' || !Number.isFinite(lanes)) return DEFAULT_LANES;
+  return Math.max(0, Math.floor(lanes));
+}
+
+function laneCountFromConfig(config: unknown): number {
+  if (config === undefined || config === null || typeof config !== 'object') return DEFAULT_LANES;
+  const value = readOwn(config, 'lanes');
+  if (value === undefined) return DEFAULT_LANES;
+  return normalizeLaneCount(value);
 }
 
 export function emptyState(lanes = DEFAULT_LANES): ProjectState {
@@ -357,8 +465,15 @@ export function emptyState(lanes = DEFAULT_LANES): ProjectState {
 }
 
 export function resizeLanes(state: ProjectState, lanes: number): ProjectState {
+  if (!isPlainObject(state)) {
+    throw new Error(`state must be a plain object (${describe(state)})`);
+  }
+  const current = readOwn(state, 'lanes');
+  if (!Array.isArray(current)) {
+    throw new Error(`state.lanes must be an array (${describe(current)})`);
+  }
   const target = normalizeLaneCount(lanes);
-  const next = state.lanes.slice(0, target);
+  const next = current.slice(0, target);
   while (next.length < target) next.push(emptyLane(String(next.length + 1)));
   return { ...state, lanes: next };
 }
@@ -387,21 +502,22 @@ async function writeJsonAtomic(path: string, content: string): Promise<void> {
 function isValidProjectRecord(value: unknown): value is ProjectRecord {
   if (!isPlainObject(value)) return false;
   if (
-    !isNonEmptyString(value.slug) ||
-    !isNonEmptyString(value.owner) ||
-    !isNonEmptyString(value.repo) ||
-    !isNonEmptyString(value.checkout)
+    !isSafeProjectSlug(readOwn(value, 'slug')) ||
+    !isNonEmptyString(readOwn(value, 'owner')) ||
+    !isNonEmptyString(readOwn(value, 'repo')) ||
+    !isNonEmptyString(readOwn(value, 'checkout'))
   ) {
     return false;
   }
-  if (value.supervisor !== undefined && !isSafeSupervisorName(value.supervisor)) {
+  const supervisor = readOwn(value, 'supervisor');
+  if (supervisor !== undefined && !isSafeSupervisorName(supervisor)) {
     return false;
   }
   return true;
 }
 
 function isValidSupervisorRecord(value: unknown): value is SupervisorRecord {
-  return isPlainObject(value) && isSafeSupervisorName(value.name);
+  return isPlainObject(value) && isSafeSupervisorName(readOwn(value, 'name'));
 }
 
 export async function loadRegistry(home: string): Promise<RegistryFile> {
@@ -422,22 +538,41 @@ export async function loadRegistry(home: string): Promise<RegistryFile> {
 }
 
 export async function saveRegistry(home: string, registry: RegistryFile): Promise<void> {
-  await writeJsonAtomic(registryPath(home), `${JSON.stringify(registry, null, 2)}\n`);
+  const record = assertPlainObject(registry, 'registry');
+  await writeJsonAtomic(registryPath(home), jsonLine(record, 2));
 }
 
 export async function addProject(home: string, record: Omit<ProjectRecord, 'addedAt'> & { addedAt?: string }): Promise<ProjectRecord> {
-  const slug = assertSafeProjectSlug(record.slug);
+  const row = assertPlainObject(record, 'project record');
+  const slug = assertSafeProjectSlug(readOwn(row, 'slug'));
+  const owner = readOwn(row, 'owner');
+  const repo = readOwn(row, 'repo');
+  const checkout = readOwn(row, 'checkout');
+  if (!isNonEmptyString(owner)) {
+    throw new Error(`owner must be a non-blank string without NUL (${describe(owner)})`);
+  }
+  if (!isNonEmptyString(repo)) {
+    throw new Error(`repo must be a non-blank string without NUL (${describe(repo)})`);
+  }
+  if (!isNonEmptyString(checkout)) {
+    throw new Error(`checkout must be a non-blank string without NUL (${describe(checkout)})`);
+  }
+  const addedAtInput = readOwn(row, 'addedAt');
+  if (addedAtInput !== undefined && !isNonEmptyString(addedAtInput)) {
+    throw new Error(`addedAt must be a non-blank string without NUL (${describe(addedAtInput)})`);
+  }
+  const supervisorInput = readOwn(row, 'supervisor');
   const registry = await loadRegistry(home);
-  const existing = registry.projects.find((row) => row.slug === slug);
-  const supervisor = record.supervisor !== undefined
-    ? assertSafeSupervisorName(record.supervisor)
+  const existing = registry.projects.find((item) => item.slug === slug);
+  const supervisor = supervisorInput !== undefined
+    ? assertSafeSupervisorName(supervisorInput)
     : existing?.supervisor;
   const saved: ProjectRecord = {
     slug,
-    owner: record.owner,
-    repo: record.repo,
-    checkout: record.checkout,
-    addedAt: existing?.addedAt ?? record.addedAt ?? new Date().toISOString(),
+    owner,
+    repo,
+    checkout,
+    addedAt: existing?.addedAt ?? (typeof addedAtInput === 'string' ? addedAtInput : new Date().toISOString()),
     ...(supervisor && supervisor !== DEFAULT_SUPERVISOR ? { supervisor } : {}),
   };
   if (existing) {
@@ -457,8 +592,10 @@ export async function addProject(home: string, record: Omit<ProjectRecord, 'adde
 }
 
 export function resolveProjectSupervisor(project?: Pick<ProjectRecord, 'supervisor'> | null): string {
-  if (!project?.supervisor) return DEFAULT_SUPERVISOR;
-  return assertSafeSupervisorName(project.supervisor);
+  if (project === null || project === undefined || typeof project !== 'object') return DEFAULT_SUPERVISOR;
+  const supervisor = readOwn(project, 'supervisor');
+  if (typeof supervisor !== 'string' || supervisor.length === 0) return DEFAULT_SUPERVISOR;
+  return assertSafeSupervisorName(supervisor);
 }
 
 export async function listSupervisors(home: string): Promise<SupervisorRecord[]> {
@@ -477,9 +614,20 @@ export async function addSupervisor(
   home: string,
   nameOrRecord: string | (Omit<SupervisorRecord, 'addedAt'> & { addedAt?: string }),
 ): Promise<SupervisorRecord> {
-  const rawName = typeof nameOrRecord === 'string' ? nameOrRecord : nameOrRecord.name;
-  const name = assertSafeSupervisorName(rawName);
-  const addedAt = typeof nameOrRecord === 'string' ? undefined : nameOrRecord.addedAt;
+  let name: string;
+  let addedAt: string | undefined;
+  if (typeof nameOrRecord === 'string') {
+    name = assertSafeSupervisorName(nameOrRecord);
+  } else if (isPlainObject(nameOrRecord)) {
+    name = assertSafeSupervisorName(readOwn(nameOrRecord, 'name'));
+    const rawAdded = readOwn(nameOrRecord, 'addedAt');
+    if (rawAdded !== undefined && !isNonEmptyString(rawAdded)) {
+      throw new Error(`addedAt must be a non-blank string without NUL (${describe(rawAdded)})`);
+    }
+    addedAt = typeof rawAdded === 'string' ? rawAdded : undefined;
+  } else {
+    throw new Error(`supervisor must be a string or plain object (${describe(nameOrRecord)})`);
+  }
   const registry = await loadRegistry(home);
   const supervisors = registry.supervisors ?? [];
   const existing = supervisors.find((row) => row.name === name);
@@ -500,18 +648,19 @@ export async function findProject(home: string, slug: string): Promise<ProjectRe
 }
 
 export async function bindProjectSupervisor(home: string, slug: string, supervisor: string): Promise<ProjectRecord> {
+  const safeSlug = assertSafeProjectSlug(slug);
   const target = assertSafeSupervisorName(supervisor);
   const registry = await loadRegistry(home);
-  const project = registry.projects.find((row) => row.slug === slug);
+  const project = registry.projects.find((row) => row.slug === safeSlug);
   if (!project) {
-    throw new Error(`unknown project: ${slug}`);
+    throw new Error(`unknown project: ${safeSlug}`);
   }
   if (target !== DEFAULT_SUPERVISOR && !(registry.supervisors ?? []).some((row) => row.name === target)) {
     throw new Error(`unknown supervisor: ${target}`);
   }
   const current = resolveProjectSupervisor(project);
   if (current !== DEFAULT_SUPERVISOR && current !== target) {
-    throw new Error(`project "${slug}" is already bound to supervisor "${current}"`);
+    throw new Error(`project "${safeSlug}" is already bound to supervisor "${current}"`);
   }
   if (target === DEFAULT_SUPERVISOR) {
     delete project.supervisor;
@@ -523,10 +672,11 @@ export async function bindProjectSupervisor(home: string, slug: string, supervis
 }
 
 export async function unbindProjectSupervisor(home: string, slug: string): Promise<ProjectRecord> {
+  const safeSlug = assertSafeProjectSlug(slug);
   const registry = await loadRegistry(home);
-  const project = registry.projects.find((row) => row.slug === slug);
+  const project = registry.projects.find((row) => row.slug === safeSlug);
   if (!project) {
-    throw new Error(`unknown project: ${slug}`);
+    throw new Error(`unknown project: ${safeSlug}`);
   }
   delete project.supervisor;
   await saveRegistry(home, registry);
@@ -563,10 +713,19 @@ export async function resolveSupervisorForSlug(home: string, slug: string): Prom
 
 export function resolveSupervisorForSlugSync(home: string, slug: string): string {
   try {
-    const parsed = JSON.parse(readFileSync(registryPath(home), 'utf8')) as RegistryFile;
-    if (!parsed || !Array.isArray(parsed.projects)) return DEFAULT_SUPERVISOR;
-    const hit = parsed.projects.find((row) => row.slug === slug);
-    return resolveProjectSupervisor(hit);
+    const parsed: unknown = JSON.parse(readFileSync(registryPath(home), 'utf8'));
+    if (!isPlainObject(parsed)) return DEFAULT_SUPERVISOR;
+    const projects = readOwn(parsed, 'projects');
+    if (!Array.isArray(projects)) return DEFAULT_SUPERVISOR;
+    const hit = projects.find((row) => {
+      if (row === null || typeof row !== 'object') return false;
+      try {
+        return (row as { slug?: unknown }).slug === slug;
+      } catch {
+        return false;
+      }
+    });
+    return resolveProjectSupervisor(hit as ProjectRecord | undefined);
   } catch {
     return DEFAULT_SUPERVISOR;
   }
@@ -574,19 +733,22 @@ export function resolveSupervisorForSlugSync(home: string, slug: string): string
 
 export async function loadState(home: string, slug: string, config?: ProjectConfig): Promise<ProjectState> {
   const path = join(projectDir(home, slug), 'state.json');
-  const lanes = config?.lanes ?? DEFAULT_LANES;
+  const lanes = laneCountFromConfig(config);
   if (!(await exists(path))) return emptyState(lanes);
   try {
-    const parsed = JSON.parse(await readFile(path, 'utf8')) as ProjectState;
-    if (!parsed || !Array.isArray(parsed.lanes)) return emptyState(lanes);
-    return resizeLanes({ ...emptyState(lanes), ...parsed, lanes: parsed.lanes }, lanes);
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
+    if (!isPlainObject(parsed)) return emptyState(lanes);
+    const parsedLanes = readOwn(parsed, 'lanes');
+    if (!Array.isArray(parsedLanes)) return emptyState(lanes);
+    return resizeLanes({ ...emptyState(lanes), ...parsed, lanes: parsedLanes as ProjectState['lanes'] }, lanes);
   } catch {
     return emptyState(lanes);
   }
 }
 
 export async function saveState(home: string, slug: string, state: ProjectState): Promise<void> {
-  await writeJsonAtomic(join(projectDir(home, slug), 'state.json'), `${JSON.stringify(state, null, 2)}\n`);
+  const record = assertPlainObject(state, 'state');
+  await writeJsonAtomic(join(projectDir(home, slug), 'state.json'), jsonLine(record, 2));
 }
 
 export async function appendProjectLog(home: string, slug: string, line: string): Promise<void> {
@@ -680,41 +842,55 @@ export async function readPendingPin(home: string): Promise<PendingPin | null> {
   try {
     const parsed: unknown = JSON.parse(await readFile(pendingPinPath(home), 'utf8'));
     if (!isPlainObject(parsed)) return null;
-    if (!isNonEmptyString(parsed.sha) || !isNonEmptyString(parsed.slug)) return null;
-    if (typeof parsed.issue !== 'number' || !Number.isSafeInteger(parsed.issue) || parsed.issue <= 0) {
+    const sha = readOwn(parsed, 'sha');
+    const slug = readOwn(parsed, 'slug');
+    const issue = readOwn(parsed, 'issue');
+    if (!isNonEmptyString(sha) || sha.includes('\0') || sha.trim() === '') return null;
+    if (!isSafeProjectSlug(slug)) return null;
+    if (typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue <= 0) {
       return null;
     }
-    return { sha: parsed.sha, slug: parsed.slug, issue: parsed.issue };
+    return { sha, slug, issue };
   } catch {
     return null;
   }
 }
 
 export async function writePendingPin(home: string, pending: PendingPin | null): Promise<void> {
-  await writeJsonAtomic(pendingPinPath(home), pending ? `${JSON.stringify(pending)}\n` : '{}\n');
+  if (pending !== null && !isPlainObject(pending)) {
+    throw new Error(`pending pin must be a plain object or null (${describe(pending)})`);
+  }
+  await writeJsonAtomic(pendingPinPath(home), pending === null ? '{}\n' : jsonLine(pending));
 }
 
 const VALID_SESSION_STATUSES = new Set<SupervisorSessionStatus>(['idle', 'running', 'stopped', 'error']);
 
 export async function loadSupervisorSession(home: string, supervisor?: string): Promise<SupervisorSession | null> {
   try {
-    const parsed = JSON.parse(await readFile(supervisorSessionPath(home, supervisor), 'utf8')) as Partial<SupervisorSession>;
-    if (!parsed || !isNonEmptyString(parsed.sessionId)) return null;
-    if (typeof parsed.status !== 'string' || !VALID_SESSION_STATUSES.has(parsed.status as SupervisorSessionStatus)) return null;
+    const parsed: unknown = JSON.parse(await readFile(supervisorSessionPath(home, supervisor), 'utf8'));
+    if (!isPlainObject(parsed)) return null;
+    const sessionId = readOwn(parsed, 'sessionId');
+    const status = readOwn(parsed, 'status');
+    if (!isNonEmptyString(sessionId)) return null;
+    if (typeof status !== 'string' || !VALID_SESSION_STATUSES.has(status as SupervisorSessionStatus)) return null;
+    const lastTurnAt = readOwn(parsed, 'lastTurnAt');
+    const createdAt = readOwn(parsed, 'createdAt');
+    const turnCount = readOwn(parsed, 'turnCount');
+    const harness = readOwn(parsed, 'harness');
+    const model = readOwn(parsed, 'model');
+    const lastError = readOwn(parsed, 'lastError');
+    const contextTokens = readOwn(parsed, 'contextTokens');
     return {
-      sessionId: parsed.sessionId,
-      lastTurnAt: typeof parsed.lastTurnAt === 'string' ? parsed.lastTurnAt : null,
-      status: parsed.status as SupervisorSessionStatus,
-      createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date(0).toISOString(),
-      turnCount:
-        typeof parsed.turnCount === 'number' && Number.isInteger(parsed.turnCount) && parsed.turnCount >= 0
-          ? parsed.turnCount
-          : 0,
-      ...(typeof parsed.harness === 'string' ? { harness: parsed.harness } : {}),
-      ...(typeof parsed.model === 'string' ? { model: parsed.model } : {}),
-      ...(parsed.lastError !== undefined ? { lastError: typeof parsed.lastError === 'string' ? parsed.lastError : null } : {}),
-      ...(typeof parsed.contextTokens === 'number' && Number.isFinite(parsed.contextTokens) && parsed.contextTokens >= 0
-        ? { contextTokens: parsed.contextTokens }
+      sessionId,
+      lastTurnAt: typeof lastTurnAt === 'string' ? lastTurnAt : null,
+      status: status as SupervisorSessionStatus,
+      createdAt: typeof createdAt === 'string' ? createdAt : new Date(0).toISOString(),
+      turnCount: typeof turnCount === 'number' && Number.isInteger(turnCount) && turnCount >= 0 ? turnCount : 0,
+      ...(typeof harness === 'string' ? { harness } : {}),
+      ...(typeof model === 'string' ? { model } : {}),
+      ...(Object.hasOwn(parsed, 'lastError') ? { lastError: typeof lastError === 'string' ? lastError : null } : {}),
+      ...(typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens >= 0
+        ? { contextTokens }
         : {}),
     };
   } catch {
@@ -723,7 +899,8 @@ export async function loadSupervisorSession(home: string, supervisor?: string): 
 }
 
 export async function saveSupervisorSession(home: string, session: SupervisorSession, supervisor?: string): Promise<void> {
-  await writeJsonAtomic(supervisorSessionPath(home, supervisor), `${JSON.stringify(session, null, 2)}\n`);
+  const record = assertPlainObject(session, 'supervisor session');
+  await writeJsonAtomic(supervisorSessionPath(home, supervisor), jsonLine(record, 2));
 }
 
 export async function clearSupervisorSession(home: string, supervisor?: string): Promise<void> {
