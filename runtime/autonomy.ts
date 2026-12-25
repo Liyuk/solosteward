@@ -35,19 +35,51 @@ export interface AutonomyTierResult {
   approver?: string;
 }
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null &&
-  typeof value === 'object' &&
-  !Array.isArray(value) &&
-  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+type ReadText = (filePath: string) => Promise<string>;
+type Field = { state: 'missing' | 'unreadable' | 'value'; value?: unknown };
+type StringListState = 'strings' | 'not-array' | 'bad-entries';
 
-const isStringArray = (value: unknown): value is string[] =>
-  Array.isArray(value) && value.every((entry): entry is string => typeof entry === 'string');
+/** Plain data or a null-prototype dictionary. Arrays, classes, and primitives are not records. */
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+};
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
+/** Own-property read. A throwing getter is unreadable, never an unhandled TypeError. */
+function readField(record: object, key: string): Field {
+  try {
+    if (!Object.hasOwn(record, key)) return { state: 'missing' };
+    return { state: 'value', value: (record as Record<string, unknown>)[key] };
+  } catch {
+    return { state: 'unreadable' };
+  }
+}
 
-const TIER_APPROVE_LABELS = new Set(['rt:tier-approve', 'ss:tier-approve']);
+function readOwn(record: object, key: string): unknown {
+  const field = readField(record, key);
+  return field.state === 'value' ? field.value : undefined;
+}
+
+const isStringArray = (value: unknown): value is string[] => stringListState(value) === 'strings';
+
+function stringListState(value: unknown): StringListState {
+  if (!Array.isArray(value)) return 'not-array';
+  try {
+    const length = value.length;
+    if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) return 'bad-entries';
+    for (let i = 0; i < length; i++) {
+      if (!Object.hasOwn(value, i) || typeof value[i] !== 'string') return 'bad-entries';
+    }
+    return 'strings';
+  } catch {
+    return 'bad-entries';
+  }
+}
 
 function assertAutonomyFilePath(name: 'defaultsPath' | 'hostPath', value: unknown): asserts value is string {
   if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) {
@@ -55,11 +87,34 @@ function assertAutonomyFilePath(name: 'defaultsPath' | 'hostPath', value: unknow
   }
 }
 
+/** Reads `.code` only from non-null objects so a null, Symbol, or primitive throw cannot become a TypeError. */
+function errnoCode(err: unknown): string | undefined {
+  try {
+    if (err == null || typeof err !== 'object') return undefined;
+    if (!Object.hasOwn(err, 'code')) return undefined;
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const defaultReadText: ReadText = (filePath) => readFile(filePath, 'utf8');
+
+async function readAutonomyText(read: ReadText, filePath: string, label: 'Defaults' | 'Host'): Promise<string> {
+  const text = await read(filePath);
+  if (typeof text !== 'string') throw new Error(`${label} autonomy file is not valid JSON: ${filePath}`);
+  return text;
+}
+
 // Errors name only the key or the file path, never host values or file content.
-async function readHost(path: string): Promise<Record<string, unknown>> {
+async function readHost(path: string, read: ReadText): Promise<Record<string, unknown>> {
   let text: string;
-  try { text = await readFile(path, 'utf8'); }
-  catch (err: unknown) { if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw err; }
+  try { text = await readAutonomyText(read, path, 'Host'); }
+  catch (err: unknown) {
+    if (errnoCode(err) === 'ENOENT') return {};
+    throw err;
+  }
   let host: unknown;
   try { host = JSON.parse(text); }
   catch { throw new Error(`Host autonomy file is not valid JSON: ${path}`); }
@@ -67,24 +122,57 @@ async function readHost(path: string): Promise<Record<string, unknown>> {
   return host;
 }
 
-// Tighten-only merge: lists intersect with the defaults, the TTL takes the minimum, and the approver may only move to owner.
-// Entries the host adds beyond the defaults are ignored and listed.
+function resolveReadText(readText: unknown): ReadText {
+  const read = readText ?? defaultReadText;
+  if (typeof read !== 'function') throw new TypeError('autonomy reader must be a function');
+  return read as ReadText;
+}
+
+function optionPath(options: object, name: 'defaultsPath' | 'hostPath', fallback: string): string {
+  const field = readField(options, name);
+  if (field.state === 'unreadable') throw new TypeError(`${name} must be a non-empty string`);
+  const value = field.state === 'missing' || field.value === undefined ? fallback : field.value;
+  assertAutonomyFilePath(name, value);
+  return value;
+}
+
+/**
+ * Load defaults and the optional host override.
+ * `readText` is an optional reader so tests can inject non-Error throws without replacing `node:fs`.
+ */
 export async function loadAutonomy(
   options?: { defaultsPath?: string; hostPath?: string } | null,
+  readText?: unknown,
 ): Promise<{ autonomy: AutonomyConfig; ignored: string[] }> {
+  if (options != null && !isPlainObject(options)) throw new TypeError('autonomy options must be a plain object');
+  const read = resolveReadText(readText);
   const resolved = options ?? {};
-  const defaultsPath = resolved.defaultsPath === undefined ? DEFAULTS_PATH : resolved.defaultsPath;
-  const hostPath = resolved.hostPath === undefined ? HOST_PATH : resolved.hostPath;
-  assertAutonomyFilePath('defaultsPath', defaultsPath);
-  assertAutonomyFilePath('hostPath', hostPath);
-  const text = await readFile(defaultsPath, 'utf8');
+  const defaultsPath = optionPath(resolved, 'defaultsPath', DEFAULTS_PATH);
+  const hostPath = optionPath(resolved, 'hostPath', HOST_PATH);
+  const text = await readAutonomyText(read, defaultsPath, 'Defaults');
   let defaults: unknown;
   try { defaults = JSON.parse(text); }
   catch { throw new Error(`Defaults autonomy file is not valid JSON: ${defaultsPath}`); }
   if (!isPlainObject(defaults)) throw new Error(`Defaults autonomy file must contain a JSON object: ${defaultsPath}`);
-  return mergeAutonomy(defaults as AutonomyConfig, await readHost(hostPath));
+  return mergeAutonomy(defaults as AutonomyConfig, await readHost(hostPath, read));
 }
 
+function requireDefaultList(defaults: object, key: (typeof LIST_KEYS)[number]): string[] {
+  const value = readOwn(defaults, key);
+  if (!isStringArray(value)) throw new Error(`Defaults autonomy list must be an array of strings: ${key}`);
+  return value;
+}
+
+function hostKeys(host: object): string[] {
+  try {
+    return Object.keys(host);
+  } catch {
+    throw new Error('Host autonomy config must be a plain object');
+  }
+}
+
+// Tighten-only merge: lists intersect with the defaults, the TTL takes the minimum, and the approver may only move to owner.
+// Entries the host adds beyond the defaults are ignored and listed. Null-prototype objects are plain config.
 /** The tighten-only merge itself, shared with `solosteward init` so written overrides follow the same rules. */
 export function mergeAutonomy(
   defaults: AutonomyConfig,
@@ -92,40 +180,49 @@ export function mergeAutonomy(
 ): { autonomy: AutonomyConfig; ignored: string[] } {
   if (!isPlainObject(defaults)) throw new Error('Defaults autonomy config must be a plain object');
   if (!isPlainObject(host)) throw new Error('Host autonomy config must be a plain object');
-  for (const key of LIST_KEYS) {
-    if (!isStringArray(defaults[key])) {
-      throw new Error(`Defaults autonomy list must be an array of strings: ${key}`);
-    }
-  }
-  if (typeof defaults.notifyTtlDays !== 'number' || !Number.isFinite(defaults.notifyTtlDays) || defaults.notifyTtlDays < 0) {
+  const kinds = requireDefaultList(defaults, 'kinds');
+  const silentKinds = requireDefaultList(defaults, 'silentKinds');
+  const silentPaths = requireDefaultList(defaults, 'silentPaths');
+  const notifyTtlDays = readOwn(defaults, 'notifyTtlDays');
+  if (typeof notifyTtlDays !== 'number' || !Number.isFinite(notifyTtlDays) || notifyTtlDays < 0) {
     throw new Error('Defaults autonomy value must be a finite number >= 0: notifyTtlDays');
   }
-  if (typeof defaults.safetyApprover !== 'string' || defaults.safetyApprover.trim().length === 0) {
+  const safetyApprover = readOwn(defaults, 'safetyApprover');
+  if (typeof safetyApprover !== 'string' || safetyApprover.trim().length === 0 || safetyApprover.includes('\0')) {
     throw new Error('Defaults autonomy value must be a non-empty string: safetyApprover');
   }
+  let copied: Record<string, unknown>;
+  try {
+    copied = { ...defaults };
+  } catch {
+    throw new Error('Defaults autonomy config must be a plain object');
+  }
   const autonomy: AutonomyConfig = {
-    ...defaults,
-    kinds: [...defaults.kinds],
-    silentKinds: [...defaults.silentKinds],
-    silentPaths: [...defaults.silentPaths],
+    ...copied,
+    kinds: [...kinds],
+    silentKinds: [...silentKinds],
+    silentPaths: [...silentPaths],
+    notifyTtlDays,
+    safetyApprover,
   };
   const ignored = new Set<string>();
-  for (const [key, value] of Object.entries(host)) {
+  for (const key of hostKeys(host)) {
+    const value = readOwn(host, key);
     if ((LIST_KEYS as readonly string[]).includes(key)) {
       if (!isStringArray(value)) {
         throw new Error(`Host autonomy list must be an array of strings: ${key}`);
       }
-      const defaultList = defaults[key] as string[];
+      const defaultList = key === 'kinds' ? kinds : key === 'silentKinds' ? silentKinds : silentPaths;
       autonomy[key] = defaultList.filter((entry) => value.includes(entry));
       for (const entry of value) {
         if (!defaultList.includes(entry)) ignored.add(`${key}:${entry}`);
       }
     } else if (key === 'notifyTtlDays') {
       if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error(`Host autonomy value must be a number >= 0: ${key}`);
-      autonomy[key] = Math.min(defaults[key], value);
+      autonomy[key] = Math.min(notifyTtlDays, value);
     } else if (key === 'safetyApprover') {
-      if (typeof value !== 'string') throw new Error(`Host autonomy value must be a string: ${key}`);
-      if (value === 'owner' && defaults[key] === 'decider') autonomy[key] = value;
+      if (typeof value !== 'string' || value.includes('\0')) throw new Error(`Host autonomy value must be a string: ${key}`);
+      if (value === 'owner' && safetyApprover === 'decider') autonomy[key] = value;
       else ignored.add(key);
     } else {
       ignored.add(key);
@@ -141,7 +238,7 @@ const segmentMatches = (pattern: string, segment: string): boolean => {
 };
 
 function normalizeSegments(raw: string, collapseDoubleStar = false): string[] | null {
-  if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0')) return null;
+  if (typeof raw !== 'string' || raw.trim().length === 0 || raw.includes('\0')) return null;
   const unified = raw.replace(/\\/g, '/');
   if (unified.startsWith('/') || /^[A-Za-z]:/.test(unified)) return null;
   const segments: string[] = [];
@@ -182,24 +279,85 @@ export function globMatches(path: string, glob: string): boolean {
 
 const approve = (reasons: string[]): AutonomyTierResult => ({ tier: 'approve-first', reasons });
 
+function presentString(value: unknown): 'absent' | 'string' | 'invalid' {
+  // Falsy category/production values were never interpolated; only truthy non-strings can throw.
+  if (value == null || value === false || value === '' || value === 0) return 'absent';
+  return typeof value === 'string' ? 'string' : 'invalid';
+}
+
+const TIER_APPROVE_LABELS = new Set(['rt:tier-approve', 'ss:tier-approve']);
+
 /** Pure tier function: first matching rule wins. Safety files are derived from the live paths only. */
 export function autonomyTier(action: AutonomyAction, autonomy: AutonomyConfig): AutonomyTierResult {
-  if (!isRecord(action)) return approve(['invalid-action']);
-  if (!isRecord(autonomy)) return approve(['invalid-autonomy']);
-  if (!isStringArray(action.paths)) return approve(['invalid-paths']);
-  const { kind, category, production, revert, revertOf, labels, risk, paths } = action;
-  if (!Array.isArray(autonomy.kinds) || !autonomy.kinds.includes(kind)) return approve(['kind-not-allowed']);
-  if (category && ASK_CATEGORIES.includes(category as AskCategory)) return approve([`closed-category:${category}`]);
-  if (production) return approve([`production:${production}`]);
-  if (revert === false) return approve(['irreversible']);
+  if (!isPlainObject(action)) return approve(['invalid-action']);
+  if (!isPlainObject(autonomy)) return approve(['invalid-autonomy']);
+  if (readField(action, 'paths').state === 'unreadable' || readField(action, 'kind').state === 'unreadable') {
+    return approve(['invalid-action']);
+  }
+  const paths = readOwn(action, 'paths');
+  if (stringListState(paths) !== 'strings') return approve(['invalid-paths']);
+  const kind = readOwn(action, 'kind');
+  const kindsField = readField(autonomy, 'kinds');
+  const kinds = kindsField.state === 'value' ? kindsField.value : undefined;
+  if (kindsField.state === 'unreadable' || typeof kind !== 'string' || !isStringArray(kinds) || !kinds.includes(kind)) {
+    return approve(['kind-not-allowed']);
+  }
+
+  const categoryField = readField(action, 'category');
+  if (categoryField.state === 'unreadable') return approve(['invalid-category']);
+  const categoryState = presentString(categoryField.value);
+  if (categoryState === 'invalid') return approve(['invalid-category']);
+  if (categoryState === 'string' && ASK_CATEGORIES.includes(categoryField.value as AskCategory)) {
+    return approve([`closed-category:${categoryField.value as string}`]);
+  }
+
+  const productionField = readField(action, 'production');
+  if (productionField.state === 'unreadable') return approve(['invalid-production']);
+  const productionState = presentString(productionField.value);
+  if (productionState === 'invalid') return approve(['invalid-production']);
+  if (productionState === 'string') return approve([`production:${productionField.value as string}`]);
+
+  if (readField(action, 'revert').state === 'unreadable') return approve(['invalid-action']);
+  if (readOwn(action, 'revert') === false) return approve(['irreversible']);
+
   const files = safetyFiles(paths);
-  if (files.length > 0) return { ...approve(files.map((path) => `safety-file:${path}`)), approver: autonomy.safetyApprover };
-  if (labels !== undefined && !Array.isArray(labels)) return approve(['invalid-labels']);
-  if (Array.isArray(labels) && labels.some((label) => TIER_APPROVE_LABELS.has(label))) return approve(['owner-override']);
-  if (risk === 'risk:high') return approve(['risk-high']);
-  const silent = Array.isArray(autonomy.silentKinds) && autonomy.silentKinds.includes(kind) &&
-    risk === 'risk:low' && paths.length > 0 && !revertOf &&
-    Array.isArray(autonomy.silentPaths) &&
-    paths.every((path) => autonomy.silentPaths.some((glob) => globMatches(path, glob)));
+  if (files.length > 0) {
+    const approverField = readField(autonomy, 'safetyApprover');
+    const result = approve(files.map((filePath) => `safety-file:${filePath}`));
+    if (approverField.state === 'value' && typeof approverField.value === 'string' && !approverField.value.includes('\0')) {
+      return { ...result, approver: approverField.value };
+    }
+    return result;
+  }
+
+  const labelsField = readField(action, 'labels');
+  if (labelsField.state === 'unreadable') return approve(['invalid-labels']);
+  if (labelsField.value !== undefined) {
+    if (stringListState(labelsField.value) !== 'strings') return approve(['invalid-labels']);
+    const labels = labelsField.value as string[];
+    if (labels.some((label) => TIER_APPROVE_LABELS.has(label))) return approve(['owner-override']);
+  }
+
+  const riskField = readField(action, 'risk');
+  if (riskField.state === 'unreadable') return approve(['invalid-risk']);
+  if (riskField.value != null && typeof riskField.value !== 'string') return approve(['invalid-risk']);
+  if (riskField.value === 'risk:high') return approve(['risk-high']);
+
+  const silentKindsField = readField(autonomy, 'silentKinds');
+  const silentPathsField = readField(autonomy, 'silentPaths');
+  // Missing or non-array lists are unusable policy, not "no silent match". Fail closed.
+  if (silentKindsField.state !== 'value' || stringListState(silentKindsField.value) !== 'strings') {
+    return approve(['invalid-silent-kinds']);
+  }
+  if (silentPathsField.state !== 'value' || stringListState(silentPathsField.value) !== 'strings') {
+    return approve(['invalid-silent-paths']);
+  }
+  const silentKinds = silentKindsField.value as string[];
+  const silentPaths = silentPathsField.value as string[];
+  const revertOfField = readField(action, 'revertOf');
+  if (revertOfField.state === 'unreadable') return approve(['invalid-action']);
+  const silent = silentKinds.includes(kind) &&
+    riskField.value === 'risk:low' && (paths as string[]).length > 0 && !revertOfField.value &&
+    (paths as string[]).every((filePath) => silentPaths.some((glob) => globMatches(filePath, glob)));
   return { tier: silent ? 'auto-silent' : 'auto-notify', reasons: [] };
 }
