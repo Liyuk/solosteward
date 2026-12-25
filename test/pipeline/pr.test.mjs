@@ -1039,3 +1039,287 @@ test('runImplementerPullRequest records a failure when adapter.run returns a non
     assert.equal(harness.state.pullRequests.length, 0);
   }
 });
+
+function baseCtx(layout, harness, settings = SETTINGS) {
+  return {
+    workspace: layout.workspace,
+    entryPath: layout.entryPath,
+    settings,
+    forge: harness.forge,
+    git: harness.git,
+    spawn: harness.spawn,
+    native: { run: async () => validResult },
+    parentEnv: harness.parentEnv,
+  };
+}
+
+function nullProto(props) {
+  return Object.assign(Object.create(null), props);
+}
+
+test('runImplementerPullRequest fails closed for Symbol, inherited, and throwing-getter inputs', async (t) => {
+  const layout = pinLayout(t);
+  const harness = makeHarness(layout, 150, 149);
+  const ctx = baseCtx(layout, harness);
+  await runImplementerPullRequest(Symbol('ctx'), 150);
+  for (const badIssue of [Symbol('issue'), 1n, { valueOf() { throw new Error('valueOf'); } }]) {
+    await runImplementerPullRequest(ctx, badIssue);
+  }
+  await runImplementerPullRequest({ ...ctx, workspace: Symbol('workspace') }, 150);
+  await runImplementerPullRequest({ ...ctx, workspace: 'bad\0path' }, 150);
+
+  const inherited = Object.create({
+    workspace: layout.workspace,
+    forge: harness.forge,
+    git: harness.git,
+    settings: SETTINGS,
+    spawn: harness.spawn,
+    native: ctx.native,
+    parentEnv: harness.parentEnv,
+  });
+  await runImplementerPullRequest(inherited, 150);
+
+  const inheritedLimits = Object.create({ limits: SETTINGS.limits });
+  inheritedLimits.roles = SETTINGS.roles;
+  await runImplementerPullRequest({ ...ctx, settings: inheritedLimits }, 150);
+
+  const throwingWorkspace = { ...ctx };
+  Object.defineProperty(throwingWorkspace, 'workspace', {
+    enumerable: true,
+    get() { throw new Error('workspace'); },
+  });
+  await runImplementerPullRequest(throwingWorkspace, 150);
+
+  for (const key of ['forge', 'git', 'settings', 'spawn', 'native', 'parentEnv']) {
+    const hostile = { ...ctx };
+    Object.defineProperty(hostile, key, {
+      enumerable: true,
+      get() { throw new Error(key); },
+    });
+    await runImplementerPullRequest(hostile, 150);
+  }
+
+  const throwingLimits = { ...SETTINGS };
+  Object.defineProperty(throwingLimits, 'limits', {
+    enumerable: true,
+    get() { throw new Error('limits'); },
+  });
+  await runImplementerPullRequest({ ...ctx, settings: throwingLimits }, 150);
+
+  for (const key of ['implementerAttempts', 'cycleDeadlineMs', 'maxTurns']) {
+    const limits = { ...SETTINGS.limits };
+    Object.defineProperty(limits, key, {
+      enumerable: true,
+      get() { throw new Error(key); },
+    });
+    await runImplementerPullRequest({ ...ctx, settings: { ...SETTINGS, limits } }, 150);
+  }
+
+  const throwingForge = { ...harness.forge };
+  Object.defineProperty(throwingForge, 'getIssue', {
+    enumerable: true,
+    get() { throw new Error('getIssue'); },
+  });
+  await runImplementerPullRequest({ ...ctx, forge: throwingForge }, 150);
+
+  assert.equal(harness.state.worktreeEnsures, 0);
+  assert.equal(harness.state.roleRuns, 0);
+  assert.equal(harness.state.pushes, 0);
+
+  const inheritedCaps = Object.create({
+    cycleDeadlineMs: 3600000,
+    maxTurns: 8,
+    implementerAttempts: 1,
+  });
+  inheritedCaps.usageCap = 1;
+  const capHarness = makeHarness(layout, 153, 149);
+  await runImplementerPullRequest({
+    ...baseCtx(layout, capHarness),
+    settings: { ...SETTINGS, limits: inheritedCaps },
+  }, 153);
+  assert.equal(capHarness.state.worktreeEnsures, 1);
+  assert.equal(capHarness.state.roleRuns, 0);
+  assert.equal(capHarness.state.pushes, 0);
+});
+
+test('runImplementerPullRequest binds resetToDefaultHead and ignores a throwing reset getter', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 151;
+  const harness = makeHarness(layout, issueNumber, 149);
+  const inbox = openInbox(layout.workspace);
+  inbox.append({ id: 'claim:issue:151', kind: 'claim', body: { issue: issueNumber } });
+  inbox.append({ id: 'implementer:reset:151:1', kind: 'implementer_reset', body: { issue: issueNumber, generation: 1 } });
+  const seen = [];
+  class Git {
+    async ensureWorktree() {
+      seen.push(this);
+      harness.state.worktreeEnsures += 1;
+      mkdirSync(harness.state.worktree, { recursive: true });
+      return harness.state.worktree;
+    }
+    async pushBranch() {
+      seen.push(this);
+      harness.state.pushes += 1;
+    }
+    async resetToDefaultHead() {
+      seen.push(this);
+      return `  ${harness.state.worktree}  `;
+    }
+    async checkoutHead() {
+      seen.push(this);
+    }
+  }
+  const git = new Git();
+  await runImplementerPullRequest({ ...baseCtx(layout, harness), git }, issueNumber);
+  assert.ok(seen.length >= 2);
+  assert.ok(seen.every((receiver) => receiver === git));
+  assert.equal(openInbox(layout.workspace).applied('worktree:reset:151:1'), true);
+  assert.equal(harness.state.pushes, 1);
+
+  const resetIssue = 154;
+  const resetHarness = makeHarness(layout, resetIssue, 149);
+  const resetInbox = openInbox(layout.workspace);
+  resetInbox.append({ id: 'claim:issue:154', kind: 'claim', body: { issue: resetIssue } });
+  resetInbox.append({ id: 'implementer:reset:154:1', kind: 'implementer_reset', body: { issue: resetIssue, generation: 1 } });
+  let ensured = 0;
+  const throwingGit = {
+    ensureWorktree: async () => {
+      ensured += 1;
+      return resetHarness.state.worktree;
+    },
+    pushBranch: async () => {
+      resetHarness.state.pushes += 1;
+    },
+    checkoutHead: async () => {},
+  };
+  Object.defineProperty(throwingGit, 'resetToDefaultHead', {
+    enumerable: true,
+    get() { throw new Error('reset'); },
+  });
+  await runImplementerPullRequest({ ...baseCtx(layout, resetHarness), git: throwingGit }, resetIssue);
+  assert.equal(ensured, 1);
+  assert.equal(resetHarness.state.pushes, 0);
+  assert.equal(resetHarness.state.pullRequests.length, 0);
+});
+
+test('runImplementerPullRequest accepts Object.create(null) inputs and rejects inherited or throwing status', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 152;
+  const harness = makeHarness(layout, issueNumber, 149);
+  const settings = nullProto(SETTINGS);
+  settings.limits = nullProto(SETTINGS.limits);
+  settings.roles = nullProto(SETTINGS.roles);
+  settings.roles.implementer = nullProto({ ...SETTINGS.roles.implementer, mode: 'native' });
+  let runs = 0;
+  const native = {
+    async run() {
+      runs += 1;
+      return nullProto(validResult);
+    },
+  };
+  harness.forge.getIssue = async () => nullProto({
+    number: issueNumber,
+    body: 'null-proto issue body',
+    labels: ['rt:go'],
+  });
+  const ctx = nullProto({
+    workspace: layout.workspace,
+    settings,
+    forge: harness.forge,
+    git: harness.git,
+    spawn: harness.spawn,
+    native,
+    parentEnv: nullProto(harness.parentEnv),
+  });
+  Object.defineProperty(ctx, 'unrelated', {
+    enumerable: true,
+    get() { throw new Error('spread'); },
+  });
+  await primeClaim(layout.workspace, issueNumber);
+  await runImplementerPullRequest(ctx, issueNumber);
+  assert.equal(runs, 1);
+  assert.equal(harness.state.pushes, 1);
+  assert.equal(harness.state.pullRequests.length, 1);
+  const runRow = openInbox(layout.workspace).row(`implementer:run:${issueNumber}`);
+  assert.equal(runRow.body.runId, validResult.runId);
+  assert.equal(runRow.body.head, validResult.head);
+
+  for (const [index, bad] of [
+    Object.create({ status: 'ok', runId: 'inherited', head: 'abc', usage: { input: 1, output: 1, parseOk: true } }),
+    Object.defineProperty({}, 'status', { enumerable: true, get() { throw new Error('status'); } }),
+    Symbol('result'),
+  ].entries()) {
+    const badIssue = 160 + index;
+    const badHarness = makeHarness(layout, badIssue, 149);
+    const badSettings = structuredClone(SETTINGS);
+    badSettings.roles.implementer.mode = 'native';
+    let badRuns = 0;
+    await primeClaim(layout.workspace, badIssue);
+    await runImplementerPullRequest({
+      ...baseCtx(layout, badHarness, badSettings),
+      native: {
+        run: async () => {
+          badRuns += 1;
+          return bad;
+        },
+      },
+    }, badIssue);
+    assert.equal(badRuns, 1);
+    const failRow = openInbox(layout.workspace)
+      .rows()
+      .find((row) => row.kind === INBOX_KIND.implementerFail && row.body.issue === badIssue);
+    assert.ok(failRow);
+    assert.equal(failRow.body.status, 'error');
+    assert.equal(badHarness.state.pushes, 0);
+  }
+});
+
+test('runImplementerPullRequest ignores inherited implementerAttempts and still blocks from own caps', async (t) => {
+  const layout = pinLayout(t);
+  const issueNumber = 170;
+  const harness = makeHarness(layout, issueNumber, 169);
+  const limits = Object.create({ implementerAttempts: 1, cycleDeadlineMs: 1, maxTurns: 1 });
+  Object.assign(limits, SETTINGS.limits);
+  delete limits.implementerAttempts;
+  const settings = structuredClone(SETTINGS);
+  settings.limits = limits;
+  settings.roles.implementer.mode = 'native';
+  let runs = 0;
+  await primeClaim(layout.workspace, issueNumber);
+  openInbox(layout.workspace).append({
+    id: 'implementer:fail:170:1',
+    kind: 'implementer_fail',
+    body: { issue: issueNumber },
+  });
+  await runImplementerPullRequest({
+    ...baseCtx(layout, harness, settings),
+    native: {
+      run: async () => {
+        runs += 1;
+        return validResult;
+      },
+    },
+  }, issueNumber);
+  assert.equal(runs, 1);
+  assert.equal(openInbox(layout.workspace).row('block:implementer:170'), undefined);
+
+  const blockIssue = 171;
+  const blockHarness = makeHarnessWithSpawn(layout, blockIssue, 169, async (spawnCtx) => {
+    spawnCtx.emitStdout('not-json');
+    return { code: 0 };
+  });
+  const blockSettings = structuredClone(SETTINGS);
+  blockSettings.limits.implementerAttempts = 1;
+  await primeClaim(layout.workspace, blockIssue);
+  const blockCtx = {
+    ...baseCtx(layout, blockHarness, blockSettings),
+    workspace: `  ${layout.workspace}  `,
+  };
+  Object.defineProperty(blockCtx, 'extra', {
+    enumerable: true,
+    get() { throw new Error('extra'); },
+  });
+  await runImplementerPullRequest(blockCtx, blockIssue);
+  assert.ok(openInbox(layout.workspace).row('block:implementer:171'));
+  assert.equal(blockHarness.state.issues.get(blockIssue).labels.includes('ss:blocked'), true);
+});
