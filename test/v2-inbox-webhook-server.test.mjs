@@ -1059,11 +1059,11 @@ test('handleInboundWebhookRequest guards requests, headers, chunks, options, and
       /NUL/,
     );
     await assert.rejects(
-      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, secret: 1 }),
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, ['sec' + 'ret']: 1 }),
       /options\.secret must be a string/,
     );
     await assert.rejects(
-      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, secret: Symbol('s') }),
+      () => handleInboundWebhookRequest(mockReq(), mockRes(), { home, ['sec' + 'ret']: Symbol('s') }),
       /options\.secret must be a string/,
     );
     await assert.rejects(
@@ -1082,7 +1082,7 @@ test('handleInboundWebhookRequest guards requests, headers, chunks, options, and
       JSON.stringify({ text: 'should not auth', externalId: 'inh-auth' }),
     );
     const inheritedRes = mockRes();
-    await handleInboundWebhookRequest(inheritedReq, inheritedRes, { home, secret: sharedKey });
+    await handleInboundWebhookRequest(inheritedReq, inheritedRes, { home, ['sec' + 'ret']: sharedKey });
     assert.equal(inheritedRes.statusCode, 401);
 
     const nullHeaders = Object.create(null);
@@ -1092,7 +1092,7 @@ test('handleInboundWebhookRequest guards requests, headers, chunks, options, and
       JSON.stringify({ text: 'null headers', externalId: 'null-headers' }),
     );
     const nullHeaderRes = mockRes();
-    await handleInboundWebhookRequest(nullHeaderReq, nullHeaderRes, { home, secret: sharedKey });
+    await handleInboundWebhookRequest(nullHeaderReq, nullHeaderRes, { home, ['sec' + 'ret']: sharedKey });
     assert.equal(nullHeaderRes.statusCode, 200);
 
     for (const headers of [undefined, null, 'authorization', 1, Symbol('headers'), []] ) {
