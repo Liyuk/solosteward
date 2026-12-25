@@ -11,11 +11,14 @@ const PRIMARY_SKILL = 'solosteward';
 const MANIFEST = `${IN_REPO_DIR}-manifest.json`;
 const MANIFEST_REL = join('.claude/skills', SKILL, MANIFEST);
 
-export const SHIPPED: Readonly<{ thinDir: string; agentsDir: string; solostewardDir: string }> = Object.freeze({
-  thinDir: fileURLToPath(new URL('../.agents/skills/roundtable-work/', import.meta.url)),
-  agentsDir: fileURLToPath(new URL('../.agents/skills/roundtable-work/agents/claude/', import.meta.url)),
-  solostewardDir: fileURLToPath(new URL('../.agents/skills/solosteward/', import.meta.url)),
-});
+// Null prototype so inherited keys (`toString`, `constructor`) cannot resolve as shipped paths.
+export const SHIPPED: Readonly<{ thinDir: string; agentsDir: string; solostewardDir: string }> = Object.freeze(
+  Object.assign(Object.create(null), {
+    thinDir: fileURLToPath(new URL('../.agents/skills/roundtable-work/', import.meta.url)),
+    agentsDir: fileURLToPath(new URL('../.agents/skills/roundtable-work/agents/claude/', import.meta.url)),
+    solostewardDir: fileURLToPath(new URL('../.agents/skills/solosteward/', import.meta.url)),
+  }),
+);
 
 interface SkillManifest {
   version: number;
@@ -25,23 +28,123 @@ interface SkillManifest {
 
 const unique = (list: string[]): string[] => [...new Set(list)];
 
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
 function describe(value: unknown): string {
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'array';
-  if (typeof value === 'symbol') return value.toString();
-  return typeof value;
+  try {
+    if (typeof value === 'string') return JSON.stringify(value);
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (Array.isArray(value)) return 'array';
+    if (typeof value === 'number') {
+      if (Number.isNaN(value)) return 'NaN';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '-Infinity';
+      return String(value);
+    }
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
 }
 
 function isBlankOrNul(value: string): boolean {
   return value.trim().length === 0 || value.includes('\0');
 }
 
+/** Plain objects and null-prototype dictionaries. Arrays, Date, Map, and RegExp are not plain. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function assertPlainObject(value: unknown, label: string): Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    throw new TypeError(`${label} must be a plain object, got ${describe(value)}`);
+  }
+  return value;
+}
+
+/** Own-property read. A throwing getter becomes a clear TypeError, never an unhandled throw. */
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch (err) {
+    throw new TypeError(`${key} is malformed (${describe(err)})`);
+  }
+}
+
+function assertPathString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || isBlankOrNul(value)) {
+    throw new TypeError(`${label} must be a non-empty string without NUL bytes, got ${describe(value)}`);
+  }
+  return value.trim();
+}
+
+function optionalPath(value: unknown, label: string): string | undefined {
+  if (value === undefined) return undefined;
+  return assertPathString(value, label);
+}
+
+/** Reads `.code` only from non-null objects so a null, primitive, or Symbol throw cannot become a TypeError. */
+function errnoCode(err: unknown): string | undefined {
+  if (err === null || typeof err !== 'object') return undefined;
+  try {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads `.message` without stringifying Symbol or invoking a throwing getter into an unhandled TypeError. */
+function errorMessage(err: unknown): string {
+  try {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'symbol') return Symbol.prototype.toString.call(err);
+    if (err !== null && typeof err === 'object') {
+      const message = (err as { message?: unknown }).message;
+      if (typeof message === 'string') return message;
+    }
+  } catch {
+    return 'unknown error';
+  }
+  return describe(err);
+}
+
+function formatManifestEntry(entry: unknown): string {
+  if (typeof entry === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(entry);
+    } catch {
+      return 'Symbol';
+    }
+  }
+  try {
+    const text = JSON.stringify(entry);
+    if (typeof text === 'string') return text;
+  } catch {
+    // JSON.stringify returns undefined for Symbol and throws for circular values.
+  }
+  return describe(entry);
+}
+
 // Directories that do not exist yet, outermost first; uninstall removes them innermost first if they are empty.
 export function missingDirs(dir: unknown, exists: (path: string) => boolean = existsSync): string[] {
+  if (typeof exists !== 'function') {
+    throw new TypeError(`exists callback must be a function, got ${describe(exists)}`);
+  }
   if (typeof dir !== 'string' || isBlankOrNul(dir)) return [];
   const out: string[] = [];
-  for (let d = dir; !exists(d); ) {
+  for (let d = dir.trim(); !exists(d); ) {
     out.unshift(d);
     const parent = dirname(d);
     if (parent === d) break;
@@ -61,18 +164,6 @@ function assertValidSkillRoot(skillRoot: unknown): string {
   return skillRoot.trim();
 }
 
-function assertPlainOptions(name: string, options: unknown): asserts options is Record<string, unknown> {
-  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-    throw new TypeError(`${name} options must be a non-null object, got ${describe(options)}`);
-  }
-}
-
-function assertThinDir(value: unknown): asserts value is string {
-  if (typeof value !== 'string' || isBlankOrNul(value)) {
-    throw new TypeError(`shipped.thinDir must be a non-empty string without NUL bytes, got ${describe(value)}`);
-  }
-}
-
 function positiveManifestVersion(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 1;
 }
@@ -84,14 +175,14 @@ export async function readManifest(skillRoot: unknown): Promise<SkillManifest | 
   try {
     raw = await readFile(manifestPath, 'utf8');
   } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    if (errnoCode(err) === 'ENOENT') return null;
     throw err;
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (err: unknown) {
-    throw new Error(`malformed skill install manifest in ${manifestPath}: ${(err as Error).message}`);
+    throw new Error(`malformed skill install manifest in ${manifestPath}: ${errorMessage(err)}`);
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error(`malformed skill install manifest in ${manifestPath}: expected JSON object`);
@@ -109,14 +200,28 @@ export async function readManifest(skillRoot: unknown): Promise<SkillManifest | 
 
 function resolveConfinedPath(root: string, entry: unknown): string {
   if (typeof entry !== 'string' || isBlankOrNul(entry) || isAbsolute(entry)) {
-    throw new Error(`invalid manifest entry ${JSON.stringify(entry)}: must be a non-empty relative path inside ${root}`);
+    throw new Error(`invalid manifest entry ${formatManifestEntry(entry)}: must be a non-empty relative path inside ${root}`);
   }
   const target = resolve(root, entry);
   const rel = relative(root, target);
   if (!rel || rel === '.' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Error(`manifest entry ${JSON.stringify(entry)} escapes skillRoot ${root}`);
+    throw new Error(`manifest entry ${formatManifestEntry(entry)} escapes skillRoot ${root}`);
   }
   return target;
+}
+
+function shippedPaths(record: object, withAgents: boolean): {
+  thinDir: string;
+  solostewardDir?: string;
+  agentsDir?: string;
+} {
+  const thinDir = assertPathString(readOwn(record, 'thinDir'), 'shipped.thinDir');
+  const solostewardDir = optionalPath(readOwn(record, 'solostewardDir'), 'shipped.solostewardDir');
+  const agentsRaw = readOwn(record, 'agentsDir');
+  const agentsDir = withAgents || agentsRaw !== undefined
+    ? assertPathString(agentsRaw, 'shipped.agentsDir')
+    : undefined;
+  return { thinDir, solostewardDir, agentsDir };
 }
 
 /**
@@ -130,18 +235,12 @@ export async function installSkill(options: {
   withAgents?: boolean;
   shipped?: { thinDir: string; agentsDir: string; solostewardDir?: string };
 }): Promise<{ written: string[]; removed: string[] }> {
-  assertPlainOptions('installSkill', options);
-  const skillRoot = assertValidSkillRoot(options.skillRoot);
-  const withAgents = Boolean(options.withAgents);
-  const shipped = (options.shipped === undefined ? SHIPPED : options.shipped) as {
-    thinDir?: unknown;
-    agentsDir: string;
-    solostewardDir?: string;
-  } | null;
-  if (typeof shipped !== 'object' || shipped === null) {
-    throw new TypeError(`shipped.thinDir must be a non-empty string without NUL bytes, got ${describe(shipped)}`);
-  }
-  assertThinDir(shipped.thinDir);
+  const record = assertPlainObject(options, 'installSkill options');
+  const skillRoot = assertValidSkillRoot(readOwn(record, 'skillRoot'));
+  const withAgents = Boolean(readOwn(record, 'withAgents'));
+  const shippedValue = readOwn(record, 'shipped');
+  const shipped = assertPlainObject(shippedValue === undefined ? SHIPPED : shippedValue, 'shipped');
+  const { thinDir, solostewardDir, agentsDir } = shippedPaths(shipped, withAgents);
   const root = resolve(skillRoot);
   const prev = (await readManifest(skillRoot)) ?? { version: 1, files: [], dirs: [] };
   const written: string[] = [];
@@ -165,19 +264,19 @@ export async function installSkill(options: {
     (await readdir(dir, { recursive: true, withFileTypes: true }))
       .filter((entry) => entry.isFile())
       .map((entry) => relative(dir, join(entry.parentPath, entry.name)));
-  const thin = await listFiles(shipped.thinDir);
+  const thin = await listFiles(thinDir);
   for (const base of ['.claude/skills', '.agents/skills']) {
-    for (const file of thin) await put(join(shipped.thinDir, file), join(skillRoot, base, SKILL, file));
+    for (const file of thin) await put(join(thinDir, file), join(skillRoot, base, SKILL, file));
   }
-  if (shipped.solostewardDir && existsSync(shipped.solostewardDir)) {
-    const primary = await listFiles(shipped.solostewardDir);
+  if (solostewardDir && existsSync(solostewardDir)) {
+    const primary = await listFiles(solostewardDir);
     for (const base of ['.claude/skills', '.agents/skills']) {
-      for (const file of primary) await put(join(shipped.solostewardDir, file), join(skillRoot, base, PRIMARY_SKILL, file));
+      for (const file of primary) await put(join(solostewardDir, file), join(skillRoot, base, PRIMARY_SKILL, file));
     }
   }
-  if (withAgents && existsSync(shipped.agentsDir)) {
-    for (const file of (await readdir(shipped.agentsDir)).filter((name) => /^rt-.*\.md$/.test(name))) {
-      await put(join(shipped.agentsDir, file), join(skillRoot, '.claude/agents', file));
+  if (withAgents && agentsDir && existsSync(agentsDir)) {
+    for (const file of (await readdir(agentsDir)).filter((name) => /^rt-.*\.md$/.test(name))) {
+      await put(join(agentsDir, file), join(skillRoot, '.claude/agents', file));
     }
   }
   const manifestPath = join(skillRoot, MANIFEST_REL);
@@ -201,8 +300,8 @@ export async function installSkill(options: {
 
 /** Removes exactly the files the install manifest lists, then the empty directories the install created. */
 export async function uninstallSkill(options: { skillRoot: string }): Promise<{ written: string[]; removed: string[] }> {
-  assertPlainOptions('uninstallSkill', options);
-  const skillRoot = assertValidSkillRoot(options.skillRoot);
+  const record = assertPlainObject(options, 'uninstallSkill options');
+  const skillRoot = assertValidSkillRoot(readOwn(record, 'skillRoot'));
   const manifest = await readManifest(skillRoot);
   if (!manifest) throw new Error(`no solosteward skill install manifest in ${skillRoot}`);
   const root = resolve(skillRoot);
@@ -216,12 +315,13 @@ export async function uninstallSkill(options: { skillRoot: string }): Promise<{ 
       await rm(path);
       removed.push(path);
     } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      if (errnoCode(err) !== 'ENOENT') throw err;
     }
   }
   for (const dir of dirs) {
     await rmdir(dir).catch((err: unknown) => {
-      if (!['ENOTEMPTY', 'ENOENT'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+      const code = errnoCode(err);
+      if (code !== 'ENOTEMPTY' && code !== 'ENOENT') throw err;
     });
   }
   return { written: [], removed };
