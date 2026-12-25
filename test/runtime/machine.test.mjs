@@ -276,3 +276,162 @@ test('pickQueue returns [] for non-arrays and skips null, primitive, and array e
     [2],
   );
 });
+
+const sym = Symbol('decision');
+const nil = Object.create(null);
+
+function illegal(code) {
+  return (err) => {
+    assert.ok(err instanceof IllegalTransitionError, err);
+    assert.equal(err instanceof TypeError, false);
+    assert.equal(err.code, code);
+    assert.doesNotMatch(err.message, /Cannot convert a Symbol|Cannot convert object to primitive|Cannot read properties of null|Cannot read properties of undefined/);
+    return true;
+  };
+}
+
+test('decide rejects non-plain objects and accepts null-prototype decision records', () => {
+  class DecisionBox {
+    constructor() {
+      this.decision = 'continue';
+    }
+  }
+  const inherited = Object.create({ decision: 'continue' });
+  for (const input of [
+    undefined, 0, 1, 'continue', true, false, sym, 1n,
+    new Date(), new Map(), new Set(), new DecisionBox(), inherited,
+    new String('continue'), new Number(1), () => ({ decision: 'continue' }),
+  ]) {
+    assert.throws(() => decide(input), TypeError);
+  }
+
+  const cont = Object.assign(Object.create(null), { decision: 'continue' });
+  assert.deepEqual(decide(cont), { decision: 'continue' });
+  const asked = Object.assign(Object.create(null), { decision: 'ask', category: 'scope', question: 'widen?' });
+  assert.deepEqual(decide(asked), { decision: 'ask', category: 'scope', question: 'widen?' });
+  const stopped = Object.assign(Object.create(null), { decision: 'stop', reason: 'policy' });
+  assert.deepEqual(decide(stopped), { decision: 'stop', reason: 'policy' });
+  const at = '2026-11-15T00:00:00Z';
+  const waiting = Object.assign(Object.create(null), { decision: 'wait', event: 'ci:done', unblockAt: `  ${at}  ` });
+  assert.deepEqual(decide(waiting), { decision: 'wait', event: 'ci:done', unblockAt: at });
+  const done = Object.assign(Object.create(null), ready);
+  assert.deepEqual(decide(done), { decision: 'done', pr: 42, ciGreen: true, reviewAccepted: true });
+});
+
+test('decide formats Symbol and null-prototype unknown decisions without TypeError', () => {
+  assert.throws(() => decide({ decision: sym }), illegal('UNKNOWN_DECISION'));
+  assert.throws(() => decide({ decision: Symbol('merge') }), (err) => {
+    assert.equal(illegal('UNKNOWN_DECISION')(err), true);
+    assert.match(err.message, /Symbol\(merge\)/);
+    return true;
+  });
+  assert.throws(() => decide({ decision: nil }), (err) => {
+    assert.equal(illegal('UNKNOWN_DECISION')(err), true);
+    assert.match(err.message, /\[object Object\]/);
+    return true;
+  });
+  const hostile = {
+    toString() { throw new TypeError('Cannot convert object to primitive value'); },
+    valueOf() { throw new TypeError('Cannot convert object to primitive value'); },
+  };
+  assert.throws(() => decide({ decision: hostile }), illegal('UNKNOWN_DECISION'));
+  assert.throws(
+    () => decide(Object.assign(Object.create(null), { decision: nil })),
+    illegal('UNKNOWN_DECISION'),
+  );
+});
+
+test('decide rejects non-string category, reason, and unblockAt with policy codes', () => {
+  const at = '2026-11-15T00:00:00Z';
+  for (const category of [1, null, undefined, true, sym, nil, ['scope'], { toString() { return 'scope'; } }, new String('scope')]) {
+    assert.throws(() => decide({ decision: 'ask', category, question: 'q' }), illegal('ILLEGAL_ASK_CATEGORY'));
+  }
+  for (const reason of [1, null, undefined, true, sym, nil, ['budget'], { toString() { return 'budget'; } }, ' budget ', '']) {
+    assert.throws(() => decide({ decision: 'stop', reason }), illegal('ILLEGAL_STOP_REASON'));
+  }
+  for (const unblockAt of [1, Date.parse(at), null, undefined, true, sym, nil, new Date(at), '', '   ', 'soon', { toString() { return at; } }]) {
+    assert.throws(
+      () => decide({ decision: 'wait', event: 'ci:done', unblockAt }),
+      illegal('WAIT_NO_UNBLOCK'),
+    );
+  }
+});
+
+test('classifyPause accepts null-prototype records and ignores arrays, symbols, and invalid regexes', () => {
+  const production = { decision: 'ask', category: 'production', rule: 'label:deploy' };
+  for (const input of [[], ['deploy'], sym, 1n, () => {}, new Date(), new Map()]) {
+    assert.deepEqual(classifyPause(input), { decision: 'continue' });
+    assert.deepEqual(classifyPause({ labels: ['deploy'] }, input), production);
+  }
+
+  const nullInput = Object.assign(Object.create(null), { labels: ['deploy'], body: sym, diffPaths: 'live/app.yaml' });
+  assert.deepEqual(classifyPause(nullInput, Object.create(null)), production);
+
+  const nullConfig = Object.assign(Object.create(null), {
+    productionLabels: ['custom'],
+    bodyPatterns: [sym, '', '[unclosed', '\\bprod\\b'],
+    diffPrefixes: ['', '   ', './', sym],
+  });
+  assert.equal(classifyPause(Object.assign(Object.create(null), { labels: ['deploy'], body: '', diffPaths: [] }), nullConfig).decision, 'continue');
+  assert.equal(
+    classifyPause(Object.assign(Object.create(null), { labels: [], body: 'touching prod', diffPaths: ['src/a.ts'] }), nullConfig).rule,
+    'body:\\bprod\\b',
+  );
+  assert.equal(
+    classifyPause({ labels: [sym, null, 'custom'], body: sym, diffPaths: [sym, null, ''] }, nullConfig).rule,
+    'label:custom',
+  );
+  assert.equal(
+    classifyPause({ labels: [], body: 'plain', diffPaths: ['anywhere.yaml'] }, { diffPrefixes: [''] }).decision,
+    'continue',
+  );
+  assert.equal(
+    classifyPause({ labels: [], body: Symbol('prod'), diffPaths: [] }, { bodyPatterns: ['Symbol', '('] }).decision,
+    'continue',
+  );
+});
+
+test('validPause and resumeFromPause reject non-plain issues and accept null-prototype records', () => {
+  const pause = { runnerId: 'r1', runId: 'run-9', at: '2026-11-14T10:00:00Z', issueUpdatedAt: 'U', decision: 'ask' };
+  const arrayIssue = [];
+  arrayIssue.updatedAt = 'U';
+  const dated = new Date();
+  dated.updatedAt = 'U';
+  class IssueBox { updatedAt = 'U'; }
+  for (const issue of [null, undefined, 'U', 1, true, sym, 1n, arrayIssue, dated, new IssueBox(), new Map(), () => {}]) {
+    assert.equal(validPause(pause, issue), null);
+    assert.deepEqual(resumeFromPause(pause, issue), { decision: 'continue' });
+  }
+  assert.equal(validPause(sym, { updatedAt: 'U' }), null);
+  assert.deepEqual(resumeFromPause(nil, { updatedAt: 'U' }), { decision: 'continue' });
+
+  const nullPause = Object.assign(Object.create(null), {
+    runnerId: 'r1', runId: 'run-9', at: '2026-11-14T10:00:00Z', issueUpdatedAt: 'U', decision: 'ask',
+  });
+  const nullIssue = Object.assign(Object.create(null), { updatedAt: 'U' });
+  assert.equal(validPause(nullPause, nullIssue), nullPause);
+  assert.equal(resumeFromPause(nullPause, nullIssue), nullPause);
+  assert.equal(validPause(nullPause, Object.assign(Object.create(null), { updatedAt: 'other' })), null);
+  assert.deepEqual(resumeFromPause(pause, Object.assign(Object.create(null), {})), { decision: 'continue' });
+});
+
+test('pickQueue ignores non-arrays, non-objects, symbols, and non-array labels without substring matches', () => {
+  for (const issues of [sym, 1n, () => {}, Object.create(null), new Map(), new Date()]) {
+    assert.deepEqual(pickQueue(issues), []);
+  }
+  const fn = () => {};
+  fn.id = 9;
+  fn.labels = ['bug'];
+  const nullIssue = Object.assign(Object.create(null), { id: 1, labels: ['bug'] });
+  const proposedNull = Object.assign(Object.create(null), { id: 2, labels: [' rt:proposed '] });
+  const substring = { id: 3, labels: 'xxrt:proposedyy' };
+  const stringObject = { id: 4, labels: new String('rt:proposed') };
+  const includesObj = { id: 5, labels: { includes: () => true, 0: 'rt:proposed', length: 1 } };
+  const symLabels = { id: 6, labels: sym };
+  const symbolInList = { id: 7, labels: [sym, 'bug'] };
+  const proposedWithSymbol = { id: 8, labels: [sym, 'ss:proposed'] };
+  assert.deepEqual(
+    pickQueue([fn, null, sym, nullIssue, proposedNull, substring, stringObject, includesObj, symLabels, symbolInList, proposedWithSymbol]).map((i) => i.id),
+    [1, 3, 4, 5, 6, 7],
+  );
+});
