@@ -4,29 +4,19 @@ import { posix } from 'node:path';
 
 import type { Settings } from './pipeline.ts';
 import { hasActiveClaim, openInbox, type InboxRow } from './inbox.ts';
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  try {
-    const proto = Object.getPrototypeOf(value);
-    return proto === Object.prototype || proto === null;
-  } catch {
-    return false;
-  }
+  try { const proto = Object.getPrototypeOf(value); return proto === Object.prototype || proto === null; }
+  catch { return false; }
 }
-
 function isHost(value: unknown): value is object {
   return typeof value === 'object' && value !== null;
 }
 
 /** Own data only. Inherited keys and throwing getters are missing, never an unhandled TypeError. */
 function readOwn(record: object, key: string): unknown {
-  try {
-    if (!Object.hasOwn(record, key)) return undefined;
-    return (record as Record<string, unknown>)[key];
-  } catch {
-    return undefined;
-  }
+  try { if (!Object.hasOwn(record, key)) return undefined; return (record as Record<string, unknown>)[key]; }
+  catch { return undefined; }
 }
 
 /** Inherited methods stay visible. A throwing getter is absent. */
@@ -34,81 +24,56 @@ function readCallable(record: object, key: string): ((...args: unknown[]) => unk
   try {
     const value = (record as Record<string, unknown>)[key];
     return typeof value === 'function' ? value as (...args: unknown[]) => unknown : null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
-
 function assignHookValue(hook: object, value: unknown): void {
   try { (hook as { value: unknown }).value = value; } catch { /* throwing setter */ }
 }
-
 function nonEmptyCheckName(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
-
 function isArrayIndex(key: string): boolean {
-  if (key.length === 0 || key.length > 10) return false;
   const index = Number(key);
-  return Number.isInteger(index) && index >= 0 && index < 2 ** 32 - 1 && String(index) === key;
+  return key.length > 0 && key.length <= 10 && Number.isInteger(index) && index >= 0 && index < 2 ** 32 - 1 && String(index) === key;
 }
 
 /** Present indexes only, so a sparse array cannot force a walk of every hole. */
 function arrayIndexes(rows: object): string[] {
-  try {
-    return Object.getOwnPropertyNames(rows).filter(isArrayIndex).sort((a, b) => Number(a) - Number(b));
-  } catch {
-    return [];
-  }
+  try { return Object.getOwnPropertyNames(rows).filter(isArrayIndex).sort((a, b) => Number(a) - Number(b)); }
+  catch { return []; }
 }
-
 function ownItems(value: unknown): unknown[] {
-  if (!Array.isArray(value)) return [];
-  return arrayIndexes(value).map((index) => readOwn(value, index));
+  return Array.isArray(value) ? arrayIndexes(value).map((index) => readOwn(value, index)) : [];
 }
-
 function arrayLength(rows: readonly unknown[]): number | null {
   try {
     const length = (rows as { length: unknown }).length;
     return typeof length === 'number' && Number.isInteger(length) && length >= 0 && length < 2 ** 32 ? length : null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
-/** Inbox row kinds the v2 pipeline writes; exams and usage caps read these strings. */
-export const INBOX_KIND = Object.freeze(Object.assign(Object.create(null), {
-  implementerRun: 'implementer_run',
-  implementerFail: 'implementer_fail',
-  review: 'review',
-  reviewFail: 'review_fail',
-  fixerRun: 'fixer_run',
-  fixerFail: 'fixer_fail',
-  restartBudgetExhaustion: 'restart_budget_exhaustion',
-})) as {
-  readonly implementerRun: 'implementer_run';
-  readonly implementerFail: 'implementer_fail';
-  readonly review: 'review';
-  readonly reviewFail: 'review_fail';
-  readonly fixerRun: 'fixer_run';
-  readonly fixerFail: 'fixer_fail';
+type InboxKindMap = {
+  readonly implementerRun: 'implementer_run'; readonly implementerFail: 'implementer_fail';
+  readonly review: 'review'; readonly reviewFail: 'review_fail';
+  readonly fixerRun: 'fixer_run'; readonly fixerFail: 'fixer_fail';
   readonly restartBudgetExhaustion: 'restart_budget_exhaustion';
 };
 
+/** Inbox row kinds the v2 pipeline writes; exams and usage caps read these strings. */
+export const INBOX_KIND = Object.freeze(Object.assign(Object.create(null), {
+  implementerRun: 'implementer_run', implementerFail: 'implementer_fail', review: 'review',
+  reviewFail: 'review_fail', fixerRun: 'fixer_run', fixerFail: 'fixer_fail',
+  restartBudgetExhaustion: 'restart_budget_exhaustion',
+})) as InboxKindMap;
+
 const USAGE_INBOX_KINDS = new Set<string>([
-  INBOX_KIND.implementerRun,
-  INBOX_KIND.implementerFail,
-  INBOX_KIND.review,
-  INBOX_KIND.reviewFail,
-  INBOX_KIND.fixerRun,
-  INBOX_KIND.fixerFail,
+  INBOX_KIND.implementerRun, INBOX_KIND.implementerFail, INBOX_KIND.review,
+  INBOX_KIND.reviewFail, INBOX_KIND.fixerRun, INBOX_KIND.fixerFail,
 ]);
 
 export type DefaultBranchCheck = {
-  name: string;
-  status: 'queued' | 'in_progress' | 'completed';
-  conclusion: 'success' | 'failure' | 'cancelled' | 'skipped' | 'timed_out' | null;
-  runId?: string;
+  name: string; status: 'queued' | 'in_progress' | 'completed';
+  conclusion: 'success' | 'failure' | 'cancelled' | 'skipped' | 'timed_out' | null; runId?: string;
 };
 
 type CheckRun = { name: string; status: string | undefined; conclusion: string | undefined };
@@ -125,7 +90,6 @@ export function pollMergeRequiredCheckNames(settings: Settings | unknown): strin
   if (nonEmptyCheckName(checkName) && !names.includes(checkName)) names.push(checkName);
   return names;
 }
-
 function usableChecks(checks: readonly unknown[]): CheckRun[] {
   const runs: CheckRun[] = [];
   for (const check of ownItems(checks)) {
@@ -142,7 +106,6 @@ function usableChecks(checks: readonly unknown[]): CheckRun[] {
   }
   return runs;
 }
-
 function requiredChecksAllGreen(checks: readonly CheckRun[], required: readonly unknown[]): boolean {
   const byName = new Map<unknown, CheckRun>(checks.map((check) => [check.name, check]));
   for (const name of required) {
@@ -181,16 +144,9 @@ export function defaultBranchPhase(checks: DefaultBranchCheck[], required: reado
 }
 
 export interface PollHook {
-  polled?: { value: boolean };
-  usagePaused?: { value: boolean };
-  claimIssue?: { value: number | null };
+  polled?: { value: boolean }; usagePaused?: { value: boolean }; claimIssue?: { value: number | null };
 }
-
-export interface ForgeIssue {
-  number: number;
-  body: string;
-  labels: readonly string[];
-}
+export interface ForgeIssue { number: number; body: string; labels: readonly string[]; }
 
 export interface ForgeClient {
   listOpenIssues(): Promise<ForgeIssue[]>;
@@ -210,12 +166,7 @@ export interface GitClient {
 }
 
 export type PollCycleStats = { eligibleCount: number; claimedIssue: number | null };
-
-export type PollContext = PollHook & {
-  workspace?: string;
-  settings?: Settings;
-  forge?: ForgeClient;
-};
+export type PollContext = PollHook & { workspace?: string; settings?: Settings; forge?: ForgeClient };
 
 const REFUSE_MISSING_TEST =
   'SoloSteward refused this issue: the body must include a `Test:` line with a repository-relative test path.';
@@ -228,11 +179,9 @@ export function issueLabels(issue: ForgeIssue): string[] {
 export function issueHasLabel(issue: ForgeIssue, name: string): boolean {
   return typeof name === 'string' && issueLabels(issue).includes(name);
 }
-
 function issueHasTag(issue: ForgeIssue, tag: string): boolean {
   return issueHasLabel(issue, `ss:${tag}`) || issueHasLabel(issue, `rt:${tag}`);
 }
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -270,7 +219,6 @@ export function isAdmittedChild(issue: ForgeIssue, parent: ForgeIssue | null): b
   if (parentNum == null || !isPlainObject(parent) || readOwn(parent, 'number') !== parentNum) return false;
   return issueHasTag(parent, 'requirement');
 }
-
 function inboxRows(inbox: unknown): readonly unknown[] | null {
   if (!isHost(inbox)) return null;
   const rowsFn = readCallable(inbox, 'rows');
@@ -278,36 +226,30 @@ function inboxRows(inbox: unknown): readonly unknown[] | null {
   const listed = rowsFn.call(inbox);
   return Array.isArray(listed) ? listed : null;
 }
-
 function presentEntries(rows: readonly unknown[]): { index: number; row: unknown }[] {
   return arrayIndexes(rows).map((index) => ({ index: Number(index), row: readOwn(rows, index) }));
 }
-
 function rowBody(row: unknown): Record<string, unknown> | null {
   if (!isPlainObject(row)) return null;
   const body = readOwn(row, 'body');
   return isPlainObject(body) ? body : null;
 }
-
 function rowKind(row: unknown): string | null {
   if (!isPlainObject(row)) return null;
   const kind = readOwn(row, 'kind');
   return typeof kind === 'string' ? kind : null;
 }
-
 function rowIssue(row: unknown): number | null {
   const body = rowBody(row);
   if (!body) return null;
   const issue = readOwn(body, 'issue');
   return typeof issue === 'number' ? issue : null;
 }
-
 function rowId(row: unknown): string | null {
   if (!isPlainObject(row)) return null;
   const id = readOwn(row, 'id');
   return typeof id === 'string' && id.length > 0 ? id : null;
 }
-
 function issueNumberKey(issueNumber: unknown): string {
   return typeof issueNumber === 'number' && Number.isFinite(issueNumber) ? String(issueNumber) : 'invalid';
 }
@@ -384,11 +326,10 @@ export function noteOwnerImplementerReset(
     if (kind === 'implementer_reset') { lastReset = entry.index; resets += 1; }
   }
   if (lastBlock < 0 || lastReset > lastBlock) return;
-  const generation = resets + 1;
   append.call(inbox, {
-    id: `implementer_reset:${issueNumber}:${generation}`,
+    id: `implementer_reset:${issueNumber}:${resets + 1}`,
     kind: 'implementer_reset',
-    body: { issue: issueNumber, generation },
+    body: { issue: issueNumber, generation: resets + 1 },
   });
 }
 
@@ -399,9 +340,7 @@ export async function poll(ctx: PollContext = {}): Promise<PollCycleStats> {
   if (isHost(polled)) assignHookValue(polled, true);
   const forge = readOwn(ctx, 'forge');
   const workspace = readOwn(ctx, 'workspace');
-  if (!isHost(forge) || typeof workspace !== 'string' || workspace.trim() === '' || workspace.includes('\0')) {
-    return stats;
-  }
+  if (!isHost(forge) || typeof workspace !== 'string' || workspace.trim() === '' || workspace.includes('\0')) return stats;
   const listOpenIssues = readCallable(forge, 'listOpenIssues');
   if (!listOpenIssues) return stats;
   const inbox = openInbox(workspace);
@@ -436,10 +375,7 @@ export async function poll(ctx: PollContext = {}): Promise<PollCycleStats> {
     if (isHost(usagePaused) && readOwn(usagePaused, 'value')) continue;
     // Claims pause only while the default branch phase is red; pending CI does not block claims.
     if (settings && listChecks) {
-      const phase = defaultBranchPhase(
-        await listChecks.call(forge) as DefaultBranchCheck[],
-        pollMergeRequiredCheckNames(settings),
-      );
+      const phase = defaultBranchPhase(await listChecks.call(forge) as DefaultBranchCheck[], pollMergeRequiredCheckNames(settings));
       if (phase === 'red') return stats;
     }
     const reqNum = parseRequirementNumber(body);
@@ -458,18 +394,9 @@ export async function poll(ctx: PollContext = {}): Promise<PollCycleStats> {
 }
 
 export type MergeTier = "auto-silent" | "approve-first";
-
 export interface IntakeComment { body: string; }
-
-export interface IntakeIssue {
-  body: string;
-  labels: readonly string[];
-  comments?: readonly IntakeComment[];
-}
-
-export interface IntakeSettings {
-  merge: { autoPaths: readonly string[]; safetyPaths: readonly string[]; };
-}
+export interface IntakeIssue { body: string; labels: readonly string[]; comments?: readonly IntakeComment[]; }
+export interface IntakeSettings { merge: { autoPaths: readonly string[]; safetyPaths: readonly string[]; }; }
 
 /** Remove HTML comments (`<!--` … `-->`) from issue text before any prompt is built. */
 export function stripHtmlComments(text: string): string {
@@ -478,10 +405,7 @@ export function stripHtmlComments(text: string): string {
   let i = 0;
   while (i < text.length) {
     const start = text.indexOf("<!--", i);
-    if (start === -1) {
-      out += text.slice(i);
-      break;
-    }
+    if (start === -1) { out += text.slice(i); break; }
     out += text.slice(i, start);
     const end = text.indexOf("-->", start + 4);
     if (end === -1) break;
@@ -503,7 +427,6 @@ export function buildPrompt(issue: IntakeIssue): string {
   }
   return stripHtmlComments(parts.join("\n\n")).replace(/\n{3,}/g, "\n\n").trim();
 }
-
 function normalizeRepoPath(raw: unknown): string | null {
   if (typeof raw !== 'string' || raw.includes('\0')) return null;
   let value = raw.trim().replace(/\\/g, '/');
@@ -529,7 +452,6 @@ export function pathMatches(pattern: string, filePath: string): boolean {
   if (normalizedPattern.endsWith('/')) return normalizedFile.startsWith(normalizedPattern);
   return normalizedFile === normalizedPattern;
 }
-
 function somePathMatch(patterns: unknown, filePath: string): boolean {
   return ownItems(patterns).some((pattern) => pathMatches(pattern as string, filePath));
 }
@@ -600,9 +522,7 @@ export function failureSignature(failures: readonly SuiteFailure[]): string {
   normalized.sort((a, b) => a.name.localeCompare(b.name) || a.message.localeCompare(b.message));
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 16);
 }
-
 type TokenAmount = number | 'overflow';
-
 function roleUsageAmount(body: unknown): TokenAmount {
   if (!isPlainObject(body)) return 0;
   const usage = readOwn(body, 'usage');
@@ -619,7 +539,6 @@ export function roleUsageTokens(body: Record<string, unknown>): number {
   const amount = roleUsageAmount(body);
   return amount === 'overflow' ? 0 : amount;
 }
-
 function sumRoleUsage(rows: readonly unknown[]): { spent: number; overflow: boolean } {
   if (!Array.isArray(rows)) return { spent: 0, overflow: false };
   let spent = 0;
