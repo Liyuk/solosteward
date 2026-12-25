@@ -24,6 +24,7 @@ import {
   extractPlistProgramArguments,
   installedSupervisorPlistPath,
   isHomebrewCellarNodePath,
+  TCC_PROTECTED_DIRS,
 } from '../runtime/service-units.ts';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -819,4 +820,329 @@ test('checkMacosTccWarnings tolerates omitted, malformed options, blank home, an
   assert.equal(paddedPlistWarnings.length, 1);
   assert.ok(paddedPlistWarnings[0].includes(customPlist));
   assert.equal(paddedPlistWarnings[0].includes(`  ${customPlist}`), false);
+});
+
+function safeLabel(value) {
+  if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'bigint' || typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (typeof value === 'function') return '[function]';
+  if (typeof value === 'string') return JSON.stringify(value).replaceAll('\\u0000', '\\0');
+  try {
+    if (typeof value === 'object' && Object.getPrototypeOf(value) === null) return 'Object.create(null)';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return typeof value;
+  }
+}
+
+function assertCleanError(fn, pattern) {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof Error, 'expected Error');
+    assert.equal(err instanceof TypeError, false, err && err.message);
+    assert.equal(String(err.message).includes('Cannot convert a Symbol'), false, err.message);
+    assert.equal(String(err.message).includes('Cannot read properties'), false, err.message);
+    if (pattern) assert.match(err.message, pattern);
+    return true;
+  });
+}
+
+const BAD_OBJECTS = [null, undefined, 'input', '', '   ', 'bad\0', 0, 1, true, false, 1n, Symbol('input'), () => {}, [], new Date(), new Map(), new Set()];
+const BAD_STRINGS = [null, undefined, '', '   ', '\t', 'bad\0', '\0', Symbol('path'), 1, true, false, 1n, Object.create(null), [], {}];
+const CELLAR_NODE = '/opt/homebrew/Cellar/node@24/24.20.0/bin/node';
+
+test('TCC_PROTECTED_DIRS is frozen and still names Documents, Desktop, and Downloads', () => {
+  assert.equal(Object.isFrozen(TCC_PROTECTED_DIRS), true);
+  assert.deepEqual([...TCC_PROTECTED_DIRS], ['Documents', 'Desktop', 'Downloads']);
+  assert.throws(() => { TCC_PROTECTED_DIRS[0] = 'Music'; }, TypeError);
+  assert.throws(() => { TCC_PROTECTED_DIRS.push('Music'); }, TypeError);
+  assert.deepEqual([...TCC_PROTECTED_DIRS], ['Documents', 'Desktop', 'Downloads']);
+  assert.equal(findTccProtectedFolder(join(homedir(), 'Documents', 'repo')), '~/Documents');
+});
+
+test('service unit renderers reject nullish, non-object, Symbol, and exotic inputs with Error', () => {
+  const template = 'WorkingDirectory=<workspace>\nExecStart=<entry> run --workspace <workspace>\n';
+  for (const input of BAD_OBJECTS) {
+    assertCleanError(() => renderSystemdUnit(input, template), /input must be an object/);
+    assertCleanError(() => renderGlobalSystemdUnit(input), /input must be an object/);
+    assertCleanError(() => renderGlobalLaunchdPlist(input), /input must be an object/);
+    assertCleanError(() => renderLaunchdPlist(input), /input must be an object/);
+  }
+  for (const templateValue of [null, 1, true, false, 1n, Symbol('template'), {}, [], Object.create(null), () => {}]) {
+    assertCleanError(
+      () => renderSystemdUnit({ workspace: '/ws', entry: '/opt/entry' }, templateValue),
+      /template must be a string/,
+    );
+  }
+});
+
+test('service unit renderers accept null-prototype inputs and reject Symbol, blank, and NUL path fields', () => {
+  const template = 'WorkingDirectory=<workspace>\nExecStart=<entry> run --workspace <workspace>\n';
+  const nullProto = Object.assign(Object.create(null), {
+    workspace: '/ws',
+    entry: '/opt/pins/current/bin/solosteward.ts',
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: '/usr/bin/node',
+    workingDirectory: '/Users/test/.solosteward',
+    home: '/Users/tester',
+  });
+  const plain = {
+    workspace: '/ws',
+    entry: '/opt/pins/current/bin/solosteward.ts',
+    releasesRoot: '/opt/pins',
+    logDir: '/var/log/ss',
+    nodePath: '/usr/bin/node',
+    workingDirectory: '/Users/test/.solosteward',
+    home: '/Users/tester',
+  };
+  assert.equal(renderSystemdUnit(nullProto, template), renderSystemdUnit(plain, template));
+  assert.equal(renderGlobalSystemdUnit(nullProto), renderGlobalSystemdUnit(plain));
+  assert.equal(renderGlobalLaunchdPlist(nullProto), renderGlobalLaunchdPlist(plain));
+  assert.equal(renderLaunchdPlist(nullProto), renderLaunchdPlist(plain));
+
+  const optionalBad = BAD_STRINGS.filter((bad) => bad != null);
+  for (const bad of BAD_STRINGS) {
+    assertCleanError(() => renderSystemdUnit({ workspace: bad, entry: '/opt/entry' }, template), /workspace/);
+    assertCleanError(() => renderSystemdUnit({ workspace: '/ws', entry: bad }, template), /entry/);
+    assertCleanError(() => renderGlobalSystemdUnit({ releasesRoot: bad, logDir: '/var/log/ss', nodePath: '/usr/bin/node' }), /releasesRoot/);
+    assertCleanError(() => renderGlobalSystemdUnit({ releasesRoot: '/opt/pins', logDir: bad, nodePath: '/usr/bin/node' }), /logDir/);
+    assertCleanError(() => renderGlobalLaunchdPlist({ releasesRoot: bad, logDir: '/var/log/ss', nodePath: '/usr/bin/node', workingDirectory: '/Users/test/.solosteward' }), /releasesRoot/);
+    assertCleanError(() => renderLaunchdPlist({ workspace: bad, releasesRoot: '/opt/pins', nodePath: '/usr/bin/node' }), /workspace/);
+    assertCleanError(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: bad, nodePath: '/usr/bin/node' }), /releasesRoot/);
+  }
+  for (const bad of optionalBad) {
+    assertCleanError(() => renderGlobalSystemdUnit({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: bad }), /nodePath/);
+    assertCleanError(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: '/usr/bin/node', workingDirectory: bad }), /workingDirectory/);
+    assertCleanError(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: '/opt/pins', nodePath: bad }), /nodePath/);
+  }
+  for (const home of [Symbol('home'), Symbol()]) {
+    assertCleanError(() => renderGlobalSystemdUnit({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: '/usr/bin/node', home }), /home/);
+    assertCleanError(() => renderGlobalLaunchdPlist({ releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: '/usr/bin/node', workingDirectory: '/Users/test/.solosteward', home }), /home/);
+    assertCleanError(() => renderLaunchdPlist({ workspace: '/ws', releasesRoot: '/opt/pins', nodePath: '/usr/bin/node', home }), /home/);
+  }
+
+  const hostile = { entry: '/opt/entry' };
+  Object.defineProperty(hostile, 'workspace', { enumerable: true, get() { throw Symbol('workspace'); } });
+  assertCleanError(() => renderSystemdUnit(hostile, template), /workspace is malformed/);
+  const nullThrow = Object.assign(Object.create(null), { releasesRoot: '/opt/pins', logDir: '/var/log/ss', nodePath: '/usr/bin/node' });
+  Object.defineProperty(nullThrow, 'logDir', { enumerable: true, get() { throw null; } });
+  assertCleanError(() => renderGlobalSystemdUnit(nullThrow), /logDir is malformed/);
+});
+
+test('homebrew node path helpers guard Symbol paths and non-function or throwing exists callbacks', () => {
+  for (const bad of [null, undefined, 1, false, Symbol('node'), Symbol(), 1n, Object.create(null), ['/usr/bin/node'], { toString() { return CELLAR_NODE; } }]) {
+    assert.equal(isHomebrewCellarNodePath(bad), false, safeLabel(bad));
+    assert.equal(collapseHomebrewNodePath(bad, () => { throw new Error('exists should not be called'); }), '', safeLabel(bad));
+  }
+  assert.equal(isHomebrewCellarNodePath(`${CELLAR_NODE}\0`), false);
+  assert.equal(collapseHomebrewNodePath('/usr/bin/node', Symbol('exists')), '/usr/bin/node');
+  for (const exists of [null, 1, 'fn', Symbol('exists'), {}, Object.create(null), true]) {
+    assertCleanError(() => collapseHomebrewNodePath(CELLAR_NODE, exists), /exists must be a function/);
+  }
+  for (const thrown of [Symbol('exists'), null, undefined, 'nope', 1, Object.create(null), new TypeError('disk')]) {
+    assertCleanError(
+      () => collapseHomebrewNodePath(CELLAR_NODE, () => { throw thrown; }),
+      /exists callback failed/,
+    );
+  }
+  assert.equal(collapseHomebrewNodePath(CELLAR_NODE, () => false), '/opt/homebrew/opt/node@24/bin/node');
+});
+
+test('findTccProtectedFolder, installedSupervisorPlistPath, and defaultWorkingDirectory guard NUL, Symbol, and non-object env', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ss-path-guard-'));
+  mkdirSync(join(home, '.roundtable'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  for (const bad of [null, undefined, '', '   ', '\0', `bad\0path`, Symbol('path'), 1, true, 1n, Object.create(null), []]) {
+    assert.equal(findTccProtectedFolder(bad, home), null, safeLabel(bad));
+    assert.equal(findTccProtectedFolder(join(home, 'Documents', 'repo'), bad), null, safeLabel(bad));
+  }
+  assert.equal(findTccProtectedFolder(`${join(home, 'Documents', 'repo')}\0`, home), null);
+  assert.equal(findTccProtectedFolder(join(home, 'Documents', 'repo'), `${home}\0`), null);
+  assert.equal(findTccProtectedFolder(join(home, 'Desktop'), home), '~/Desktop');
+
+  const fallbackPlist = installedSupervisorPlistPath();
+  for (const bad of [null, undefined, '', '   ', '\0', `  ${home}\0  `, Symbol('home'), Symbol(), 1, false, 1n, Object.create(null), []]) {
+    const plist = installedSupervisorPlistPath(bad);
+    assert.equal(plist.includes('\0'), false, safeLabel(bad));
+    assert.equal(plist, fallbackPlist, safeLabel(bad));
+  }
+  assert.equal(installedSupervisorPlistPath(`  ${home}  `), join(home, 'Library', 'LaunchAgents', 'io.solosteward.supervisor.plist'));
+
+  for (const env of [null, undefined, 'env', 1, true, false, Symbol('env'), 1n, [], () => {}, new Date(), new Map()]) {
+    const working = env == null ? defaultWorkingDirectory(home, env) : defaultWorkingDirectory(home, env);
+    assert.equal(typeof working, 'string', safeLabel(env));
+    assert.equal(working.includes('\0'), false, safeLabel(env));
+    if (env != null && (typeof env !== 'object' || Array.isArray(env))) {
+      assert.equal(working, join(home, '.roundtable'), safeLabel(env));
+    }
+  }
+  const nullProtoEnv = Object.assign(Object.create(null), {
+    SOLOSTEWARD_HOME: Symbol('solo'),
+    ROUNDTABLE_HOME: '  /override/rt  ',
+  });
+  assert.equal(defaultWorkingDirectory(home, nullProtoEnv), '/override/rt');
+  const nulEnv = Object.assign(Object.create(null), {
+    SOLOSTEWARD_HOME: '/override/solo\0',
+    ROUNDTABLE_HOME: '  /override/round  ',
+  });
+  assert.equal(defaultWorkingDirectory('', nulEnv), '/override/round');
+  const bothBad = Object.assign(Object.create(null), {
+    SOLOSTEWARD_HOME: Symbol('solo'),
+    ROUNDTABLE_HOME: '\0',
+  });
+  assert.equal(defaultWorkingDirectory(home, bothBad), join(home, '.roundtable'));
+  const hostile = Object.create(null);
+  Object.defineProperty(hostile, 'SOLOSTEWARD_HOME', { get() { throw Symbol('solo'); } });
+  Object.defineProperty(hostile, 'ROUNDTABLE_HOME', { get() { throw Object.create(null); } });
+  assert.equal(defaultWorkingDirectory(home, hostile), join(home, '.roundtable'));
+  assert.equal(defaultWorkingDirectory(Symbol('home'), {}).startsWith(homedir()), true);
+  assert.equal(defaultWorkingDirectory(`${home}\0`, {}).includes('\0'), false);
+});
+
+test('extractPlistProgramArguments ignores non-string and Symbol XML and does not crash on out-of-range entities', () => {
+  for (const bad of [null, undefined, 1, false, Symbol('xml'), Symbol(), 1n, Object.create(null), [], {}, () => {}]) {
+    assert.deepEqual(extractPlistProgramArguments(bad), [], safeLabel(bad));
+  }
+  const plist = [
+    '<?xml version="1.0"?><plist><dict><key>ProgramArguments</key><array>',
+    '<string>&#x110000;</string>',
+    '<string>&#1114112;</string>',
+    '<string>&#xD800;</string>',
+    '<string>&#xFFFFFFFF;</string>',
+    '<string>&#999999999999999999999;</string>',
+    '<string>&#x0;</string>',
+    '<string>ok</string>',
+    '</array></dict></plist>',
+  ].join('');
+  const args = extractPlistProgramArguments(plist);
+  assert.equal(args[0], '&#x110000;');
+  assert.equal(args[1], '&#1114112;');
+  assert.equal(args[3], '&#xFFFFFFFF;');
+  assert.equal(args[4], '&#999999999999999999999;');
+  assert.equal(args[6], 'ok');
+  assert.equal(args.some((arg) => arg === undefined), false);
+});
+
+test('checkMacosTccWarnings guards malformed options, Symbol and NUL fields, and non-Error plist reads', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ss-tcc-malformed-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const missing = join(home, 'missing.plist');
+  const desktop = join(home, 'Desktop', 'proj');
+
+  for (const bad of [null, undefined, 'darwin', 1, true, false, Symbol('opts'), Symbol(), 1n, [], () => {}, new Date(), new Map()]) {
+    assert.ok(Array.isArray(await checkMacosTccWarnings(bad)), safeLabel(bad));
+  }
+
+  const nullProto = Object.assign(Object.create(null), {
+    home,
+    platform: 'darwin',
+    paths: [Object.assign(Object.create(null), { label: 'repo', path: desktop })],
+    plistPath: missing,
+  });
+  const nullProtoWarnings = await checkMacosTccWarnings(nullProto);
+  assert.equal(nullProtoWarnings.length, 1);
+  assert.match(nullProtoWarnings[0], /~\/Desktop/);
+  assert.match(nullProtoWarnings[0], /repo/);
+
+  for (const paths of [null, undefined, 'nope', 1, Symbol('paths'), Object.create(null), { length: 1, 0: { label: 'repo', path: desktop } }]) {
+    const ignored = await checkMacosTccWarnings({ home, platform: 'darwin', paths, plistPath: missing });
+    assert.deepEqual(ignored, [], safeLabel(paths));
+  }
+
+  const hostileEntry = {};
+  Object.defineProperty(hostileEntry, 'path', { get() { throw Symbol('path'); } });
+  const mixed = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    plistPath: missing,
+    paths: [
+      null,
+      undefined,
+      'nope',
+      1,
+      Symbol('entry'),
+      hostileEntry,
+      Object.create(null),
+      { label: Symbol('label'), path: desktop },
+      { label: 'bad\0label', path: join(home, 'Downloads', 'x') },
+      { label: 'nul-path', path: `${desktop}\0` },
+      { label: '   ', path: '   ' },
+      { label: '', path: '' },
+      { label: 'ok', path: join(home, 'Documents', 'repo') },
+    ],
+  });
+  assert.ok(mixed.length >= 2);
+  assert.ok(mixed.some((warning) => warning.includes('~/Desktop')));
+  assert.ok(mixed.some((warning) => warning.includes('~/Documents') && warning.includes('ok')));
+  assert.equal(mixed.some((warning) => warning.includes('\0')), false);
+
+  for (const badHome of [Symbol('home'), Symbol(), `${home}\0`, 'bad\0home', null, 1, Object.create(null)]) {
+    const warnings = await checkMacosTccWarnings({
+      home: badHome,
+      platform: 'darwin',
+      paths: [{ label: 'repo', path: join(homedir(), 'Desktop', 'ss-tcc-symbol') }],
+      plistPath: missing,
+    });
+    assert.ok(Array.isArray(warnings), safeLabel(badHome));
+    assert.equal(warnings.some((warning) => warning.includes('\0')), false, safeLabel(badHome));
+  }
+
+  const launchAgents = join(home, 'Library', 'LaunchAgents');
+  mkdirSync(launchAgents, { recursive: true });
+  const installed = join(launchAgents, 'io.solosteward.supervisor.plist');
+  const cellarXml = '<?xml version="1.0"?><plist><dict><key>ProgramArguments</key><array><string>/opt/homebrew/Cellar/node@24/24.20.0/bin/node</string></array></dict></plist>';
+  writeFileSync(installed, cellarXml);
+  const symbolPlist = await checkMacosTccWarnings({ home, platform: 'darwin', paths: [], plistPath: Symbol('plist') });
+  assert.ok(symbolPlist[0].includes(installed));
+  const nulPlist = await checkMacosTccWarnings({ home, platform: 'darwin', paths: [], plistPath: `${installed}\0` });
+  assert.deepEqual(nulPlist, []);
+
+  for (const thrown of [Symbol('boom'), null, undefined, 'nope', 1, Object.create(null), new TypeError('disk')]) {
+    const warnings = await checkMacosTccWarnings({
+      home,
+      platform: 'darwin',
+      paths: [],
+      plistPath: installed,
+      readPlist() { throw thrown; },
+    });
+    assert.equal(warnings.length, 1, safeLabel(thrown));
+    assert.match(warnings[0], /could not read/);
+    assert.equal(warnings[0].includes('Cannot convert a Symbol'), false);
+    assert.equal(warnings[0].includes('\0'), false);
+  }
+  const enoent = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: [],
+    plistPath: missing,
+    readPlist() {
+      const err = new Error('missing');
+      err.code = 'ENOENT';
+      throw err;
+    },
+  });
+  assert.deepEqual(enoent, []);
+  const symbolCode = await checkMacosTccWarnings({
+    home,
+    platform: 'darwin',
+    paths: [],
+    plistPath: installed,
+    readPlist() {
+      const err = Object.create(null);
+      Object.defineProperty(err, 'code', { get() { throw Symbol('code'); } });
+      throw err;
+    },
+  });
+  assert.equal(symbolCode.length, 1);
+  assert.match(symbolCode[0], /could not read/);
+
+  const hostileOptions = {};
+  Object.defineProperty(hostileOptions, 'paths', { get() { throw Symbol('paths'); } });
+  hostileOptions.home = home;
+  hostileOptions.platform = 'darwin';
+  hostileOptions.plistPath = missing;
+  assert.deepEqual(await checkMacosTccWarnings(hostileOptions), []);
 });
