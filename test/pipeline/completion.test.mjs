@@ -5,21 +5,31 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import {
+  ACTION_KIND,
   acceptFixJournalId,
+  acceptRoundActionBody,
+  acceptRoundJournalId,
+  acceptanceTestLine,
+  approveJournalId,
   completionTier,
   isCancelledOnlyRed,
+  mergeActionBody,
   mergeGatesPass,
+  mergeJournalId,
   mergeRequiredCheckNames,
+  mergeShaJournalId,
   openActions,
   parseSuiteState,
   redIncidentId,
   requiredChecksPass,
+  rerunJournalId,
   revertJournalId,
   runCompletionMerge,
   runRedDefaultBranchRevert,
   runRequirementAcceptance,
   suiteJournalId,
   suiteStateFail,
+  suiteStatePass,
 } from '../../runtime/completion.ts';
 import { openInbox } from '../../runtime/inbox.ts';
 import { issueBranchName, reviewJournalId } from '../../runtime/pipeline.ts';
@@ -646,4 +656,289 @@ test('runRequirementAcceptance/suiteRowsForRequirement ignores non-positive-safe
 
   assert.equal(outcome, 'closed');
   assert.ok(openActions(workspace).row(suiteJournalId(REQ, 1)));
+});
+
+const BAD = [
+  undefined,
+  null,
+  0,
+  1,
+  1.5,
+  Number.NaN,
+  Number.POSITIVE_INFINITY,
+  Number.MAX_SAFE_INTEGER + 2,
+  true,
+  false,
+  '',
+  '   ',
+  'a\0b',
+  Symbol('bad'),
+  1n,
+  Object.create(null),
+  [],
+  {},
+  new Date(),
+  /re/,
+  new Map(),
+  () => {},
+];
+
+function assertNotTypeOrSyntax(err) {
+  assert.equal(err instanceof TypeError, false, err);
+  assert.equal(err instanceof SyntaxError, false, err);
+  assert.doesNotMatch(String(err && err.message), /Cannot convert a Symbol|Cannot read properties of null|Cannot read properties of undefined|Invalid regular expression/);
+  return true;
+}
+
+function assertGuardedThrow(fn) {
+  assert.throws(fn, assertNotTypeOrSyntax);
+}
+
+test('ACTION_KIND is a frozen null-prototype map', () => {
+  assert.equal(Object.isFrozen(ACTION_KIND), true);
+  assert.equal(Object.getPrototypeOf(ACTION_KIND), null);
+  assert.equal(ACTION_KIND.merge, 'merge');
+  assert.equal(ACTION_KIND.acceptRound, 'accept_round');
+  assert.equal('toString' in ACTION_KIND, false);
+  assert.equal(Object.hasOwn(ACTION_KIND, 'constructor'), false);
+  assert.throws(() => {
+    ACTION_KIND.merge = 'other';
+  }, TypeError);
+});
+
+test('openActions rejects non-string, blank, NUL, and Symbol roots without an engine TypeError', () => {
+  for (const root of [undefined, null, 1, true, '', '   ', 'a\0b', Symbol('root'), Object.create(null), new Date(), /root/]) {
+    assert.throws(() => openActions(root), (err) => {
+      assert.ok(err instanceof TypeError, err);
+      assert.doesNotMatch(String(err.message), /Cannot convert a Symbol|Cannot read properties/);
+      return true;
+    });
+  }
+});
+
+test('openActions guards Symbol, non-plain, NUL, and invalid JSON journal inputs', (t) => {
+  const workspace = pinWorkspace(t);
+  writeFileSync(join(workspace, '.roundtable', 'state', 'actions.jsonl'), '{not-json}\n');
+  assert.throws(() => openActions(workspace), (err) => {
+    assert.ok(err instanceof TypeError, err);
+    assert.equal(err instanceof SyntaxError, false);
+    return true;
+  });
+
+  const actions = openActions(pinWorkspace(t));
+  for (const bad of [null, undefined, [], 'row', new Date(), /re/, Symbol('row'), Object.create(null)]) {
+    if (bad && Object.getPrototypeOf(bad) === null && !Array.isArray(bad) && typeof bad === 'object') continue;
+    assert.throws(() => actions.append(bad), TypeError);
+  }
+  const nullRow = Object.assign(Object.create(null), {
+    id: 'null:1',
+    kind: 'merge',
+    body: Object.assign(Object.create(null), { issue: 4 }),
+  });
+  assert.equal(actions.append(nullRow), true);
+  assert.deepEqual(actions.row('null:1'), { id: 'null:1', kind: 'merge', body: { issue: 4 } });
+
+  for (const bad of ['', '   ', 'a\0b', Symbol('id'), 1, null, undefined, new Date()]) {
+    assert.throws(() => actions.append({ id: bad, kind: 'merge', body: {} }), TypeError);
+    assert.throws(() => actions.append({ id: 'ok', kind: bad, body: {} }), TypeError);
+    assert.throws(() => actions.setState(bad, 'settled'), TypeError);
+    assert.throws(() => actions.setState('ok', bad), TypeError);
+    assert.throws(() => actions.row(bad), TypeError);
+    assert.throws(() => actions.state(bad), TypeError);
+  }
+  assert.throws(() => actions.append({ id: 'd', kind: 'merge', body: new Date() }), TypeError);
+  assert.throws(() => actions.append({ id: 'r', kind: 'merge', body: /re/ }), TypeError);
+  assert.equal(existsSync(join(actions.path)), true);
+});
+
+test('completion and gate helpers fail closed on malformed, Symbol, and null-prototype inputs', async () => {
+  for (const paths of BAD) {
+    assert.equal(await completionTier(paths, SETTINGS, async () => false), 'approve-first');
+  }
+  assert.equal(await completionTier(['docs/a.md'], Symbol('settings'), async () => false), 'approve-first');
+  assert.equal(await completionTier(['docs/a.md'], Object.create(null), Symbol('exists')), 'approve-first');
+  assert.equal(await completionTier(['docs/a\0.md'], SETTINGS, async () => false), 'approve-first');
+  const nullSettings = Object.assign(Object.create(null), {
+    merge: Object.assign(Object.create(null), {
+      autoPaths: ['docs/**'],
+      safetyPaths: [],
+      testGlobs: ['test/**'],
+      silentPaths: ['docs/**'],
+      requiredChecks: ['ci', '', '  ', 'a\0b'],
+    }),
+    e2e: Object.assign(Object.create(null), { checkName: 'e2e', command: 'npm test' }),
+  });
+  assert.equal(await completionTier(['docs/a.md'], nullSettings, async () => false), 'auto-silent');
+  assert.deepEqual(mergeRequiredCheckNames(nullSettings), ['ci', 'e2e']);
+  for (const settings of [null, undefined, Symbol('s'), Object.create(null), new Date(), []]) {
+    assert.deepEqual(mergeRequiredCheckNames(settings), []);
+  }
+
+  const nullCheck = Object.assign(Object.create(null), { name: 'ci', status: 'completed', conclusion: 'success' });
+  assert.equal(requiredChecksPass([nullCheck], ['ci']), true);
+  assert.equal(isCancelledOnlyRed([
+    Object.assign(Object.create(null), { name: 'ci', status: 'completed', conclusion: 'cancelled' }),
+  ], ['ci']), true);
+  const hostile = {};
+  Object.defineProperty(hostile, 'name', { get() { throw new TypeError('boom'); } });
+  for (const checks of [null, undefined, Symbol('c'), Object.create(null), 'ci', hostile, [hostile], [null]]) {
+    assert.equal(requiredChecksPass(checks, ['ci']), false);
+    assert.equal(isCancelledOnlyRed(checks, ['ci']), false);
+  }
+  assert.equal(requiredChecksPass([nullCheck], Symbol('req')), false);
+  assert.equal(isCancelledOnlyRed([nullCheck], Object.create(null)), false);
+
+  assert.equal(parseSuiteState(Symbol('state')), null);
+  assert.equal(parseSuiteState(Object.create(null)), null);
+  assert.equal(parseSuiteState(1), null);
+  assert.equal(parseSuiteState('fail:ab\0c'), null);
+  assert.equal(suiteStatePass(), 'pass');
+  assert.deepEqual(parseSuiteState(suiteStatePass()), { exitCode: 0, signature: null });
+  assert.equal(acceptanceTestLine(Symbol('body'), SETTINGS), SETTINGS.e2e.command);
+  assert.equal(acceptanceTestLine('Test: node ok.test.mjs', Symbol('settings')), 'node ok.test.mjs');
+  assert.equal(acceptanceTestLine('nope', null), '');
+  assert.equal(acceptanceTestLine('nope', Object.assign(Object.create(null), {
+    e2e: Object.assign(Object.create(null), { command: 'npm test' }),
+  })), 'npm test');
+});
+
+test('journal id helpers and action bodies reject unsafe inputs without TypeError or SyntaxError', () => {
+  assert.equal(mergeJournalId('a+b(c).*'), 'merge:a+b(c).*');
+  assert.equal(approveJournalId('head[1]'), 'approve:head[1]');
+  assert.equal(revertJournalId('sha$^'), 'revert:sha$^');
+  assert.equal(mergeShaJournalId('(unclosed'), 'merge_sha:(unclosed');
+  assert.equal(rerunJournalId('run+id'), 'rerun:run+id');
+  assert.equal(redIncidentId('sha.*'), 'red_incident:sha.*');
+  assert.equal(suiteJournalId(REQ, 2), `suite:${REQ}:2`);
+  assert.equal(acceptRoundJournalId(REQ, 2), `round:${REQ}:2`);
+  assert.equal(acceptFixJournalId(REQ, '(unclosed+.*'), `fix:${REQ}:(unclosed+.*`);
+  assert.equal(suiteStateFail('a+b(c)'), 'fail:a+b(c)');
+  assert.deepEqual(mergeActionBody(ISSUE, 55), { issue: ISSUE, pull: 55 });
+  assert.deepEqual(acceptRoundActionBody(REQ, 1), { requirement: REQ, round: 1 });
+
+  const stringIds = [mergeJournalId, approveJournalId, revertJournalId, mergeShaJournalId, rerunJournalId, redIncidentId, suiteStateFail];
+  for (const fn of stringIds) {
+    for (const bad of [undefined, null, 1, '', '   ', 'a\0b', Symbol('id'), Object.create(null), new Date(), []]) {
+      assertGuardedThrow(() => fn(bad));
+    }
+  }
+  for (const fn of [suiteJournalId, acceptRoundJournalId, mergeActionBody, acceptRoundActionBody]) {
+    for (const bad of [undefined, null, 0, -1, 1.5, Number.NaN, Symbol('n'), Object.create(null), '1']) {
+      assertGuardedThrow(() => fn(bad, 1));
+      assertGuardedThrow(() => fn(1, bad));
+    }
+  }
+  for (const bad of [undefined, null, '', 'a\0b', Symbol('sig'), Object.create(null)]) {
+    assertGuardedThrow(() => acceptFixJournalId(REQ, bad));
+    assertGuardedThrow(() => acceptFixJournalId(bad, 'sig'));
+  }
+});
+
+test('mergeGatesPass guards regex, Symbol, null-prototype, and hostile issue numbers', (t) => {
+  const workspace = pinWorkspace(t);
+  primePrInbox(workspace);
+  const reviewRow = openInbox(workspace).row(reviewJournalId(HEAD));
+  const pr = Object.assign(Object.create(null), {
+    number: 55,
+    headSha: HEAD,
+    headRef: issueBranchName(ISSUE),
+    draft: false,
+    merged: false,
+    body: `Closes #${ISSUE} (unclosed+.*`,
+  });
+  const input = Object.assign(Object.create(null), {
+    issueNumber: ISSUE,
+    branch: issueBranchName(ISSUE),
+    pr,
+    changedPaths: ['docs/a.md'],
+    checks: greenChecks().map((check) => Object.assign(Object.create(null), check)),
+    defaultGreen: true,
+    secretsClean: true,
+    reviewRow,
+    implementerId: 'imp-1',
+    fixerId: null,
+    tier: 'auto-silent',
+    requiredChecks: ['ci', E2E],
+  });
+  assert.equal(mergeGatesPass(input), true);
+  const hostile = {
+    valueOf() { throw new TypeError('Cannot convert object to primitive value'); },
+    toString() { throw new TypeError('Cannot convert object to primitive value'); },
+  };
+  for (const bad of [null, undefined, Symbol('gate'), [], new Date(), 1, 'gate']) {
+    assert.equal(mergeGatesPass(bad), false);
+  }
+  assert.equal(mergeGatesPass({ ...input, issueNumber: Symbol('n') }), false);
+  assert.equal(mergeGatesPass({ ...input, issueNumber: hostile }), false);
+  assert.equal(mergeGatesPass({ ...input, pr: Symbol('pr') }), false);
+  assert.equal(mergeGatesPass({ ...input, pr: { ...pr, body: Symbol('body') } }), false);
+  assert.equal(mergeGatesPass({ ...input, checks: Symbol('checks') }), false);
+  assert.equal(mergeGatesPass({ ...input, requiredChecks: '(unclosed' }), false);
+});
+
+test('completion runners guard malformed deps, Symbol ids, and forge/runner payloads', async (t) => {
+  const workspace = pinWorkspace(t);
+  const state = { comments: [], labels: [], defaultChecks: redChecks(), prFiles: [], squashed: 0 };
+  for (const deps of [null, undefined, 1, 'deps', Symbol('deps'), Object.create(null), new Date(), []]) {
+    assert.equal(await runCompletionMerge(deps, ISSUE), 'refused');
+    assert.equal(await runRedDefaultBranchRevert(deps), 'pending');
+    assert.equal(await runRequirementAcceptance(deps), 'idle');
+  }
+  const base = {
+    workspace,
+    settings: SETTINGS,
+    forge: makeForge(state),
+    scanSecrets: async () => true,
+    requirementIssue: REQ,
+  };
+  assert.equal(await runCompletionMerge(base, Symbol('issue')), 'refused');
+  assert.equal(await runCompletionMerge(base, 1.5), 'refused');
+  assert.equal(await runCompletionMerge({ ...base, workspace: 'a\0b' }, ISSUE), 'refused');
+  assert.equal(await runCompletionMerge({
+    ...base,
+    forge: makeForge(state, { listDefaultBranchCheckRuns: async () => Symbol('checks') }),
+  }, ISSUE), 'refused');
+  assert.equal(await runCompletionMerge({
+    ...base,
+    forge: makeForge(state, {
+      listDefaultBranchCheckRuns: async () => greenChecks(),
+      listPullRequestFiles: async () => Symbol('files'),
+    }),
+  }, ISSUE), 'refused');
+  assert.equal(await runRedDefaultBranchRevert({
+    ...base,
+    forge: makeForge(state, { listDefaultBranchCheckRuns: async () => 'not-an-array' }),
+  }), 'pending');
+  assert.equal(await runRequirementAcceptance({ ...base, requirementIssue: Symbol('req') }), 'idle');
+  assert.equal(await runRequirementAcceptance({
+    ...base,
+    forge: makeForge(state, { getIssue: async () => Symbol('issue') }),
+    suiteRunner: { run: async () => ({ exitCode: 0, failures: [] }) },
+  }), 'idle');
+  assert.equal(await runRequirementAcceptance({
+    ...base,
+    settings: { ...SETTINGS, limits: { ...SETTINGS.limits, acceptanceRounds: 3 } },
+    forge: makeForge(state, { listDefaultBranchCheckRuns: async () => greenChecks() }),
+    suiteRunner: { run: async () => Symbol('result') },
+  }), 'pending');
+  assert.equal(await runRequirementAcceptance({
+    ...base,
+    settings: { ...SETTINGS, limits: { ...SETTINGS.limits, acceptanceRounds: 3 } },
+    forge: makeForge(state, {
+      listDefaultBranchCheckRuns: async () => greenChecks(),
+      listChildIssues: async () => Object.create(null),
+    }),
+    suiteRunner: { run: async () => ({ exitCode: 1, failures: [{ name: 'n', message: 'm' }] }) },
+  }), 'pending');
+
+  const nullDeps = Object.assign(Object.create(null), {
+    workspace,
+    settings: SETTINGS,
+    forge: Object.assign(Object.create(null), makeForge(state)),
+    scanSecrets: async () => true,
+    requirementIssue: REQ,
+  });
+  const outcome = await runRedDefaultBranchRevert(nullDeps);
+  assert.equal(outcome, 'question');
+  assert.match(state.comments[0].body, /^SoloSteward:/);
 });
