@@ -13,8 +13,6 @@ export interface UsageRow {
   mode?: string;
   inputTokens: number;
   outputTokens: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
   wallMs: number;
   cost: number;
   at: number;
@@ -41,18 +39,52 @@ export interface RollupTotals extends UsageTotals {
 
 export const createLedger = (): UsageLedger => ({ rows: [] });
 
+type ReadUsageText = (file: string, encoding: 'utf8') => Promise<string>;
+
+const defaultReadUsageText: ReadUsageText = (file, encoding) => readFile(file, encoding);
+
+/**
+ * Data objects only. Built-ins (Date, RegExp, Map, Set, Error, typed arrays, Promise, boxed
+ * primitives) are rejected. `Object.create(null)` and other `[object Object]` values, including
+ * rows whose prototype carries inherited fields, stay usable.
+ */
+const isDataObject = (value: unknown): value is Record<string, unknown> => {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    return Object.prototype.toString.call(value) === '[object Object]';
+  } catch {
+    return false;
+  }
+};
+
+/** Own-property read. A throwing getter or proxy trap becomes a missing value, never a TypeError. */
+const readOwn = (record: unknown, key: string): unknown => {
+  try {
+    if (record === null || typeof record !== 'object') return undefined;
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+};
+
+const hasOwn = (record: unknown, key: string): boolean => {
+  try {
+    return record !== null && typeof record === 'object' && Object.hasOwn(record, key);
+  } catch {
+    return false;
+  }
+};
+
 /** Append one model call: { issue, role, model, inputTokens, outputTokens, wallMs, cost, at }. */
 export function recordUsage(ledger: UsageLedger, row: UsageRow): void {
-  if (ledger == null || typeof ledger !== 'object' || !Array.isArray(ledger.rows)) {
-    throw new TypeError('usage ledger must be an object with a rows array');
-  }
+  if (!isDataObject(ledger)) throw new TypeError('usage ledger must be an object with a rows array');
+  const rows = readOwn(ledger, 'rows');
+  if (!Array.isArray(rows)) throw new TypeError('usage ledger must be an object with a rows array');
   // Non-plain rows must not be coerced into `{}` or indexed objects that inflate call counts.
-  if (!isPlainObject(row)) throw new TypeError('usage row must be a plain object');
-  ledger.rows.push({ ...row });
+  if (!isDataObject(row)) throw new TypeError('usage row must be a plain object');
+  rows.push({ ...row });
 }
-
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
 
 const finiteNumber = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
 
@@ -63,43 +95,67 @@ const nonEmptyString = (v: unknown, fallback: string): string => {
 };
 
 // Event rows (e.g. a fallback switch) are kept for audit and never counted as calls.
+// Inherited `event` must not hide a call, and built-in row objects are not calls.
 const callRows = (rows: unknown): UsageRow[] =>
-  (Array.isArray(rows) ? rows : []).filter((r) => isPlainObject(r) && r.event === undefined);
+  (Array.isArray(rows) ? rows : []).filter((r): r is UsageRow => isDataObject(r) && readOwn(r, 'event') === undefined);
 
-// Nullish ledgers, non-objects, and non-array `rows` are an empty call list, not a throw.
+// Nullish ledgers, non-objects, built-ins, and non-array own `rows` are an empty call list, not a throw.
 const readCallRows = (ledger: unknown): UsageRow[] => {
-  if (ledger == null || typeof ledger !== 'object') return [];
-  return callRows((ledger as { rows?: unknown }).rows);
+  if (!isDataObject(ledger)) return [];
+  return callRows(readOwn(ledger, 'rows'));
 };
+
+const metric = (row: object, key: string): number => finiteNumber(readOwn(row, key));
 
 const totalsOf = (rows: UsageRow[]): UsageTotals => rows.reduce((sum, r) => ({
   calls: sum.calls + 1,
-  inputTokens: sum.inputTokens + finiteNumber(r.inputTokens),
-  outputTokens: sum.outputTokens + finiteNumber(r.outputTokens),
-  wallMs: sum.wallMs + finiteNumber(r.wallMs),
-  cost: sum.cost + finiteNumber(r.cost),
+  inputTokens: sum.inputTokens + metric(r, 'inputTokens'),
+  outputTokens: sum.outputTokens + metric(r, 'outputTokens'),
+  wallMs: sum.wallMs + metric(r, 'wallMs'),
+  cost: sum.cost + metric(r, 'cost'),
 }), { calls: 0, inputTokens: 0, outputTokens: 0, wallMs: 0, cost: 0 });
 
 // Session-level fields default on read, so legacy rows (no new fields) roll up as 'unknown'/0 and stored rows stay verbatim.
-const own = (r: object, key: string): unknown => (Object.hasOwn(r, key) ? (r as Record<string, unknown>)[key] : undefined);
-
 const withDefaults = (r: UsageRow) => ({
   ...r,
-  harness: nonEmptyString(own(r, 'harness'), 'unknown'),
-  mode: nonEmptyString(own(r, 'mode'), 'unknown'),
-  cacheReadTokens: finiteNumber(own(r, 'cacheReadTokens')),
-  cacheWriteTokens: finiteNumber(own(r, 'cacheWriteTokens')),
+  harness: nonEmptyString(readOwn(r, 'harness'), 'unknown'),
+  mode: nonEmptyString(readOwn(r, 'mode'), 'unknown'),
+  cacheReadTokens: finiteNumber(readOwn(r, 'cacheReadTokens')),
+  cacheWriteTokens: finiteNumber(readOwn(r, 'cacheWriteTokens')),
 });
 
 const sumRows = (rows: ReturnType<typeof withDefaults>[]): RollupTotals => rows.reduce((sum, r) => ({
   calls: sum.calls + 1,
-  inputTokens: sum.inputTokens + finiteNumber(r.inputTokens),
-  outputTokens: sum.outputTokens + finiteNumber(r.outputTokens),
-  cacheReadTokens: sum.cacheReadTokens + finiteNumber(r.cacheReadTokens),
-  cacheWriteTokens: sum.cacheWriteTokens + finiteNumber(r.cacheWriteTokens),
-  wallMs: sum.wallMs + finiteNumber(r.wallMs),
-  cost: sum.cost + finiteNumber(r.cost),
+  inputTokens: sum.inputTokens + metric(r, 'inputTokens'),
+  outputTokens: sum.outputTokens + metric(r, 'outputTokens'),
+  cacheReadTokens: sum.cacheReadTokens + metric(r, 'cacheReadTokens'),
+  cacheWriteTokens: sum.cacheWriteTokens + metric(r, 'cacheWriteTokens'),
+  wallMs: sum.wallMs + metric(r, 'wallMs'),
+  cost: sum.cost + metric(r, 'cost'),
 }), { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, wallMs: 0, cost: 0 });
+
+/**
+ * Group keys keep primitive stringification (`String(null)` is `'null'`) but never call
+ * `ToPrimitive`. Symbol, `Object.create(null)`, and throwing `toString`/`valueOf` must not throw.
+ */
+const groupKey = (value: unknown): string => {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(value);
+    } catch {
+      return 'Symbol';
+    }
+  }
+  try {
+    return Object.prototype.toString.call(value);
+  } catch {
+    return typeof value === 'object' ? '[object Object]' : typeof value;
+  }
+};
 
 /**
  * Totals `{ calls, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, wallMs, cost }` grouped by one of
@@ -115,41 +171,59 @@ export function rollup(ledger: UsageLedger, by: 'issue' | 'harness' | 'model' | 
   for (const raw of readCallRows(ledger)) {
     const r = withDefaults(raw);
     // Own properties only: inherited Object.prototype values must not leak as group keys.
-    const value = Object.hasOwn(r, by) ? r[by] : undefined;
-    (groups[String(value)] ??= []).push(r);
+    (groups[groupKey(readOwn(r, by))] ??= []).push(r);
   }
   return Object.fromEntries(Object.entries(groups).map(([key, rows]) => [key, sumRows(rows)]));
 }
 
 export const issueTotals = (ledger: UsageLedger, issue: string | number): UsageTotals =>
-  totalsOf(readCallRows(ledger).filter((r) => r.issue === issue));
+  totalsOf(readCallRows(ledger).filter((r) => readOwn(r, 'issue') === issue));
 
 export const roleTotals = (ledger: UsageLedger, issue: string | number, role: string): UsageTotals =>
-  totalsOf(readCallRows(ledger).filter((r) => r.issue === issue && r.role === role));
+  totalsOf(readCallRows(ledger).filter((r) => readOwn(r, 'issue') === issue && readOwn(r, 'role') === role));
 
 /** Input plus output tokens spent on an issue by rows recorded strictly after `afterAt`. */
 export const tokensSince = (ledger: UsageLedger, options: { issue: string | number; afterAt: number }): number => {
-  // Nullish and non-plain opts must not throw on destructuring.
-  if (!isPlainObject(options)) return 0;
-  const { issue, afterAt } = options;
+  // Nullish, built-in, and non-plain opts must not throw on destructuring.
+  if (!isDataObject(options) || !hasOwn(options, 'issue')) return 0;
+  const issue = readOwn(options, 'issue');
+  // An omitted or explicit undefined issue must not match rows that also lack issue.
+  if (issue === undefined) return 0;
+  const afterAt = readOwn(options, 'afterAt');
   // Require a real number so null and numeric strings are not coerced; keep ±Infinity.
   if (typeof afterAt !== 'number' || Number.isNaN(afterAt)) return 0;
   return readCallRows(ledger)
-    .filter((r) => r.issue === issue && typeof r.at === 'number' && Number.isFinite(r.at) && r.at > afterAt)
-    .reduce((sum, r) => sum + finiteNumber(r.inputTokens) + finiteNumber(r.outputTokens), 0);
+    .filter((r) => {
+      const at = readOwn(r, 'at');
+      return readOwn(r, 'issue') === issue && typeof at === 'number' && Number.isFinite(at) && at > afterAt;
+    })
+    .reduce((sum, r) => sum + finiteNumber(readOwn(r, 'inputTokens')) + finiteNumber(readOwn(r, 'outputTokens')), 0);
 };
 
-const usagePath = (issue: string | number): string => `state/usage/${assertSafeId(issue)}.json`;
+const usagePath = (issue: unknown): string => `state/usage/${assertSafeId(issue)}.json`;
 
 /** Rows for one issue as persisted; a missing file is an empty ledger. */
-export async function loadUsageLedger(workRoot: string, issue: string | number): Promise<UsageLedger> {
+export async function loadUsageLedger(
+  workRoot: string,
+  issue: string | number,
+  readText: ReadUsageText = defaultReadUsageText,
+): Promise<UsageLedger> {
   const confinement = await createConfinement(workRoot);
   const file = await confinement.resolve(usagePath(issue));
   let raw: string;
   try {
-    raw = await readFile(file, 'utf8');
+    raw = await readText(file, 'utf8');
   } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return createLedger();
+    // Nullish, primitive, and Symbol throws have no `.code`; reading it would hide them behind a TypeError.
+    if (err != null && typeof err === 'object') {
+      let code: unknown;
+      try {
+        code = (err as { code?: unknown }).code;
+      } catch {
+        throw err;
+      }
+      if (code === 'ENOENT') return createLedger();
+    }
     throw err;
   }
   let parsed: unknown;
@@ -160,16 +234,17 @@ export async function loadUsageLedger(workRoot: string, issue: string | number):
     throw err;
   }
   if (!Array.isArray(parsed)) return createLedger();
-  return { rows: parsed.filter((entry): entry is UsageRow => isPlainObject(entry)) };
+  return { rows: parsed.filter((entry): entry is UsageRow => isDataObject(entry)) };
 }
 
 /** Append one row to its issue's persisted ledger. */
 export async function recordUsageRow(workRoot: string, row: UsageRow & { issue: string | number }): Promise<void> {
-  if (!isPlainObject(row)) throw new TypeError('usage row must be a plain object');
+  if (!isDataObject(row)) throw new TypeError('usage row must be a plain object');
+  const issue = readOwn(row, 'issue');
   const confinement = await createConfinement(workRoot);
-  const { rows } = await loadUsageLedger(workRoot, row.issue);
+  const { rows } = await loadUsageLedger(workRoot, issue as string | number);
   rows.push({ ...row });
-  await confinement.withParent(usagePath(row.issue), async (dir, base) => {
+  await confinement.withParent(usagePath(issue), async (dir, base) => {
     const tmpPath = `${dir}/.${base}.${process.pid}.${randomUUID()}.tmp`;
     try {
       await writeFile(tmpPath, JSON.stringify(rows));
