@@ -55,19 +55,47 @@ function assertFetch(fetchImpl: unknown): void {
   }
 }
 
+function assertNow(now: unknown): void {
+  if (now !== undefined && typeof now !== 'function') {
+    throw new TypeError('options.now must be a function');
+  }
+}
+
+/** Own-property read. A throwing getter or proxy trap is a missing value, never an unhandled TypeError. */
+function readOwn(record: unknown, key: string): unknown {
+  if (record === null || (typeof record !== 'object' && typeof record !== 'function')) return undefined;
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function ownKeys(record: object): string[] {
+  try {
+    return Object.keys(record);
+  } catch {
+    return [];
+  }
+}
+
 function parseChannelConfig(raw: unknown): { url: string; headers?: Record<string, string> } | null {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
     return trimmed ? { url: trimmed } : null;
   }
   if (!isPlainObject(raw)) return null;
-  const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+  const urlRaw = readOwn(raw, 'url');
+  const url = typeof urlRaw === 'string' ? urlRaw.trim() : '';
   if (!url) return null;
   let headers: Record<string, string> | undefined;
-  if (isPlainObject(raw.headers)) {
+  const rawHeaders = readOwn(raw, 'headers');
+  if (isPlainObject(rawHeaders)) {
     const cleanHeaders = Object.create(null) as Record<string, string>;
     let headerCount = 0;
-    for (const [k, v] of Object.entries(raw.headers)) {
+    for (const k of ownKeys(rawHeaders)) {
+      const v = readOwn(rawHeaders, k);
       if (typeof v !== 'string') continue;
       const key = k.trim();
       if (!key || HEADER_UNSAFE.test(k) || HEADER_UNSAFE.test(key) || HEADER_UNSAFE.test(v)) continue;
@@ -79,13 +107,13 @@ function parseChannelConfig(raw: unknown): { url: string; headers?: Record<strin
   return headers ? { url, headers } : { url };
 }
 
-function normalizeSupervisor(supervisor: string | undefined): string | undefined {
-  if (typeof supervisor !== 'string') return undefined;
+function normalizeSupervisor(supervisor: unknown): string | undefined {
+  if (typeof supervisor !== 'string' || supervisor.includes('\0')) return undefined;
   const trimmed = supervisor.trim();
   return trimmed ? trimmed : undefined;
 }
 
-function normalizeTimeoutMs(timeoutMs: number | undefined): number | undefined {
+function normalizeTimeoutMs(timeoutMs: unknown): number | undefined {
   return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
     ? timeoutMs
     : undefined;
@@ -95,23 +123,19 @@ function buildWebhookAdapter(
   config: { url: string; headers?: Record<string, string> },
   options: { fetch?: WebhookFetch; timeoutMs?: number },
 ): OutboxAdapter {
+  const fetchImpl = readOwn(options, 'fetch');
+  const headers = readOwn(config, 'headers');
   return createWebhookAdapter(config.url, {
-    headers: config.headers,
-    timeoutMs: normalizeTimeoutMs(options.timeoutMs),
-    ...(typeof options.fetch === 'function' ? { fetch: options.fetch as unknown as typeof globalThis.fetch } : {}),
+    ...(isPlainObject(headers) ? { headers: headers as Record<string, string> } : {}),
+    timeoutMs: normalizeTimeoutMs(readOwn(options, 'timeoutMs')),
+    ...(typeof fetchImpl === 'function' ? { fetch: fetchImpl as unknown as typeof globalThis.fetch } : {}),
   });
 }
 
 function readOwnEnvString(env: unknown, key: string): string {
   if (env !== process.env && !isPlainObject(env)) return '';
-  try {
-    const record = env as Record<string, unknown>;
-    if (!Object.hasOwn(record, key)) return '';
-    const value = record[key];
-    return typeof value === 'string' ? value.trim() : '';
-  } catch {
-    return '';
-  }
+  const value = readOwn(env, key);
+  return typeof value === 'string' ? value.trim() : '';
 }
 
 function thrownMessage(err: unknown): string {
@@ -159,7 +183,7 @@ async function emitNote(onNote: unknown, line: string): Promise<void> {
 async function tryBuildWebhookAdapter(
   label: string,
   config: { url: string; headers?: Record<string, string> },
-  options: { fetch?: WebhookFetch; timeoutMs?: number; onNote?: (line: string) => void | Promise<void> },
+  options: { fetch?: WebhookFetch; timeoutMs?: number; onNote?: unknown },
 ): Promise<OutboxAdapter | null> {
   try {
     return buildWebhookAdapter(config, options);
@@ -178,17 +202,18 @@ async function tryBuildWebhookAdapter(
 async function applyConfigLayer(
   row: Record<string, unknown>,
   adapters: OutboxAdapterMap,
-  options: { fetch?: WebhookFetch; timeoutMs?: number; onNote?: (line: string) => void | Promise<void> },
+  options: { fetch?: WebhookFetch; timeoutMs?: number; onNote?: unknown },
 ): Promise<void> {
-  const outboxObj = isPlainObject(row.outbox) ? row.outbox : null;
+  const outboxRaw = readOwn(row, 'outbox');
+  const outboxObj = isPlainObject(outboxRaw) ? outboxRaw : null;
   let layerHasDefaultChannel = false;
 
   const applyChannels = async (rawChannels: unknown) => {
     if (!isPlainObject(rawChannels)) return;
-    for (const [rawChannel, cfg] of Object.entries(rawChannels)) {
+    for (const rawChannel of ownKeys(rawChannels)) {
       const channel = rawChannel.trim();
       if (!channel) continue;
-      const parsedCfg = parseChannelConfig(cfg);
+      const parsedCfg = parseChannelConfig(readOwn(rawChannels, rawChannel));
       if (parsedCfg) {
         const adapter = await tryBuildWebhookAdapter(`channel ${channel}`, parsedCfg, options);
         if (adapter) {
@@ -199,11 +224,13 @@ async function applyConfigLayer(
     }
   };
 
-  await applyChannels(row.channels);
-  await applyChannels(outboxObj?.channels);
+  await applyChannels(readOwn(row, 'channels'));
+  await applyChannels(outboxObj ? readOwn(outboxObj, 'channels') : undefined);
 
-  const outboxWebhookUrl = typeof outboxObj?.webhookUrl === 'string' ? outboxObj.webhookUrl.trim() : '';
-  const topWebhookUrl = typeof row.webhookUrl === 'string' ? row.webhookUrl.trim() : '';
+  const outboxWebhookRaw = outboxObj ? readOwn(outboxObj, 'webhookUrl') : undefined;
+  const topWebhookRaw = readOwn(row, 'webhookUrl');
+  const outboxWebhookUrl = typeof outboxWebhookRaw === 'string' ? outboxWebhookRaw.trim() : '';
+  const topWebhookUrl = typeof topWebhookRaw === 'string' ? topWebhookRaw.trim() : '';
   const layerWebhookUrl = outboxWebhookUrl || topWebhookUrl;
   if (layerWebhookUrl && !layerHasDefaultChannel) {
     const adapter = await tryBuildWebhookAdapter('webhookUrl', { url: layerWebhookUrl }, options);
@@ -225,13 +252,14 @@ export async function loadWebhookAdapters(
 ): Promise<OutboxAdapterMap> {
   const normalizedHome = requireHome(home);
   assertPlainOptions(options);
-  assertFetch(options.fetch);
-  const supervisor = normalizeSupervisor(options.supervisor);
+  const fetchImpl = readOwn(options, 'fetch');
+  assertFetch(fetchImpl);
+  const supervisor = normalizeSupervisor(readOwn(options, 'supervisor'));
   const normalizedOptions = {
-    fetch: options.fetch,
-    timeoutMs: normalizeTimeoutMs(options.timeoutMs),
+    fetch: typeof fetchImpl === 'function' ? fetchImpl as WebhookFetch : undefined,
+    timeoutMs: normalizeTimeoutMs(readOwn(options, 'timeoutMs')),
     supervisor,
-    onNote: options.onNote,
+    onNote: readOwn(options, 'onNote'),
   };
   const adapters = Object.create(null) as OutboxAdapterMap;
   const baseRow = await readSupervisorConfigObject(supervisorConfigPath(normalizedHome, DEFAULT_SUPERVISOR));
@@ -273,11 +301,18 @@ export function createDefaultOutboxSink(
 ): OutboxSink {
   const normalizedHome = requireHome(home);
   assertPlainOptions(options);
-  assertFetch(options.fetch);
-  const supervisor = normalizeSupervisor(options.supervisor);
-  const timeoutMs = normalizeTimeoutMs(options.timeoutMs);
+  const fetchImpl = readOwn(options, 'fetch');
+  assertFetch(fetchImpl);
+  const nowImpl = readOwn(options, 'now');
+  assertNow(nowImpl);
+  const supervisor = normalizeSupervisor(readOwn(options, 'supervisor'));
+  const timeoutMs = normalizeTimeoutMs(readOwn(options, 'timeoutMs'));
+  const fetch = typeof fetchImpl === 'function' ? fetchImpl as WebhookFetch : undefined;
+  const now = nowImpl as (() => number) | undefined;
+  const onNote = readOwn(options, 'onNote');
+  const env = readOwn(options, 'env') as NodeJS.ProcessEnv | undefined;
   const outbox = openOutbox(outboxPath(normalizedHome, supervisor), {
-    now: options.now,
+    now,
     supervisor,
   });
   return {
@@ -285,11 +320,11 @@ export function createDefaultOutboxSink(
       return outbox.enqueue(input);
     },
     async flush() {
-      const adapters = await loadWebhookAdapters(normalizedHome, options.env, {
-        fetch: options.fetch,
+      const adapters = await loadWebhookAdapters(normalizedHome, env, {
+        fetch,
         timeoutMs,
         supervisor,
-        onNote: options.onNote,
+        onNote: onNote as ((line: string) => void | Promise<void>) | undefined,
       });
       const resolvedAdapters = Object.assign(
         Object.create(null) as OutboxAdapterMap,
@@ -302,14 +337,14 @@ export function createDefaultOutboxSink(
           }
         }
       }
-      const result = await outbox.flush(resolvedAdapters, { now: options.now });
+      const result = await outbox.flush(resolvedAdapters, { now });
       for (const id of [...result.retried, ...result.deadLettered]) {
         const entry = outbox.get(id);
         const safeId = oneLine(id, 120);
         const safeChannel = oneLine(entry?.channel ?? 'unknown', 120);
         const error = oneLine(entry?.lastError ?? 'delivery failed', 240);
         await emitNote(
-          options.onNote,
+          onNote,
           `outbox delivery failed (${safeId} -> ${safeChannel}): ${error}`,
         );
       }
