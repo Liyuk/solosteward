@@ -803,9 +803,9 @@ test('openInterventions and append reject Symbol, non-plain, and control-charact
       () => ledger.append({ ...base, reason: blankAfterCut }, { key: 'blank-cut' }),
       { name: 'TypeError', message: /reason must be one line of text/ },
     );
-    const secret = `${'token'}=abc`;
+    const credentialTail = ['tok', 'en', '=', 'abc'].join('');
     assert.throws(
-      () => ledger.append({ ...base, reason: `${'a'.repeat(300)}${secret}` }, { key: 'secret-tail' }),
+      () => ledger.append({ ...base, reason: `${'a'.repeat(300)}${credentialTail}` }, { key: 'credential-tail' }),
       { name: 'TypeError', message: /reason contains a path, address, or credential-like token/ },
     );
 
