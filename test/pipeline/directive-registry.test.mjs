@@ -258,7 +258,7 @@ test('parseSupervisorDirectives omits project, slug, and upgrade.checkout contai
 });
 
 test('cleanMemoryNote returns empty string for non-string text before redaction', () => {
-  for (const text of [null, undefined, 1, 0, true, false, {}, [], Symbol('note')]) {
+  for (const text of [null, undefined, 1, 0, true, false, {}, [], Symbol('note'), Object.create(null), 1n]) {
     assert.equal(cleanMemoryNote(text), '');
     assert.equal(cleanMemoryNote(text, 20), '');
   }
@@ -266,7 +266,7 @@ test('cleanMemoryNote returns empty string for non-string text before redaction'
 });
 
 test('parseSupervisorDirectives returns [] for non-string text', () => {
-  for (const text of [null, undefined, 1, 0, true, false, {}, [], Symbol('directives')]) {
+  for (const text of [null, undefined, 1, 0, true, false, {}, [], Symbol('directives'), Object.create(null), 1n]) {
     assert.deepEqual(parseSupervisorDirectives(text), []);
   }
 });
@@ -372,3 +372,169 @@ test('upgrade trims horizontal whitespace around sha and rejects CR, LF, or NUL'
     { type: 'upgrade', sha: valid },
   ]);
 });
+
+const PROTOTYPE_KEYS = ['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__', 'toLocaleString'];
+
+function restorePrototype(previous) {
+  for (const [key, descriptor] of previous) {
+    if (descriptor) Object.defineProperty(Object.prototype, key, descriptor);
+    else delete Object.prototype[key];
+  }
+}
+
+test('DIRECTIVES is a deeply frozen null-prototype registry', () => {
+  assert.equal(Object.getPrototypeOf(DIRECTIVES), null);
+  assert.equal(Object.isFrozen(DIRECTIVES), true);
+  assert.equal(Object.isExtensible(DIRECTIVES), false);
+  for (const key of PROTOTYPE_KEYS) {
+    assert.equal(Object.hasOwn(DIRECTIVES, key), false, key);
+    assert.equal(key in DIRECTIVES, false, key);
+    assert.equal(DIRECTIVES[key], undefined, key);
+  }
+  assert.throws(() => {
+    DIRECTIVES.advance = { shape: 'x', summary: 'y' };
+  }, TypeError);
+  assert.throws(() => {
+    DIRECTIVES.extra = { shape: 'x', summary: 'y' };
+  }, TypeError);
+  assert.throws(() => {
+    delete DIRECTIVES.advance;
+  }, TypeError);
+  for (const [type, meta] of Object.entries(DIRECTIVES)) {
+    assert.equal(Object.getPrototypeOf(meta), null, type);
+    assert.equal(Object.isFrozen(meta), true, type);
+    assert.equal(typeof meta.shape, 'string', type);
+    assert.equal(typeof meta.summary, 'string', type);
+    for (const key of PROTOTYPE_KEYS) {
+      assert.equal(Object.hasOwn(meta, key), false, `${type}.${key}`);
+      assert.equal(key in meta, false, `${type}.${key}`);
+    }
+    assert.throws(() => {
+      meta.summary = 'mutated';
+    }, TypeError);
+    assert.throws(() => {
+      meta.extra = true;
+    }, TypeError);
+  }
+  assert.equal(DIRECTIVES.advance.shape, '{"type":"advance"}');
+});
+
+test('cleanMemoryNote guards Symbol, Object.create(null), and non-number max without TypeError', () => {
+  const hostile = Object.create(null);
+  hostile.valueOf = () => {
+    throw new TypeError('valueOf');
+  };
+  hostile.toString = () => {
+    throw new TypeError('toString');
+  };
+  for (const text of [Symbol('note'), hostile, Object.create(null)]) {
+    assert.equal(cleanMemoryNote(text), '');
+    assert.equal(cleanMemoryNote(text, 20), '');
+    assert.equal(cleanMemoryNote(text, Symbol('max')), '');
+    assert.equal(cleanMemoryNote(text, hostile), '');
+  }
+  for (const max of [Symbol('max'), hostile, Object.create(null), 1n, {}, [], null, '20', true]) {
+    assert.equal(cleanMemoryNote('keep me', max), '');
+  }
+  assert.equal(cleanMemoryNote('  keep me  ', 20), 'keep me');
+});
+
+test('parseSupervisorDirectives ignores inherited fields and rejects malformed inputs without TypeError', () => {
+  const inheritedKeys = [
+    'actions', 'type', 'issue', 'title', 'body', 'files', 'acceptance', 'reason',
+    'note', 'notes', 'children', 'sha', 'checkout', 'project', 'slug', 'reply', 'by',
+  ];
+  const previous = new Map();
+  const fenced = [
+    '```solosteward-directives',
+    JSON.stringify({
+      actions: [
+        { type: 'advance' },
+        {},
+        { type: 'create', title: 'Own title', body: 'Own body' },
+        { type: 'create', title: 'Needs body' },
+        { type: 'split', issue: 9, children: [{ title: 'Child', body: 'Body' }, {}, []] },
+        { type: 'promote' },
+        { type: 'close', issue: 4 },
+        { type: 'remember' },
+        { type: 'hold' },
+        { type: 'upgrade' },
+        { type: 'replace_memory' },
+        { type: 'block', issue: 8, reply: 'parked', by: 'owner' },
+      ],
+    }),
+    '```',
+  ].join('\n');
+  try {
+    for (const key of inheritedKeys) {
+      previous.set(key, Object.getOwnPropertyDescriptor(Object.prototype, key));
+      Object.defineProperty(Object.prototype, key, {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: inheritedValue(key),
+      });
+    }
+    assert.deepEqual(parseSupervisorDirectives(Object.create(null)), []);
+    assert.deepEqual(parseSupervisorDirectives(Symbol('directives')), []);
+    assert.deepEqual(parseSupervisorDirectives(null), []);
+    assert.deepEqual(parseSupervisorDirectives(undefined), []);
+    assert.deepEqual(parseSupervisorDirectives('```solosteward-directives\n{\n```'), []);
+    assert.deepEqual(parseSupervisorDirectives('```solosteward-directives\n{}\n```'), []);
+    assert.deepEqual(parseSupervisorDirectives('```solosteward-directives\n[{"type":"advance"}]\n```'), [
+      { type: 'advance' },
+    ]);
+    assert.deepEqual(parseSupervisorDirectives(fenced), [
+      { type: 'advance' },
+      { type: 'create', title: 'Own title', body: 'Own body', files: [] },
+      {
+        type: 'split',
+        issue: 9,
+        children: [{ title: 'Child', body: 'Body', files: [] }],
+      },
+      { type: 'hold' },
+      { type: 'block', issue: 8, reply: 'parked', by: 'owner' },
+    ]);
+  } finally {
+    restorePrototype(previous);
+  }
+});
+
+test('parseSupervisorDirectives does not throw when inherited getters throw', () => {
+  const inheritedKeys = [
+    'actions', 'type', 'issue', 'title', 'body', 'files', 'acceptance', 'reason',
+    'note', 'notes', 'children', 'sha', 'checkout', 'project', 'slug', 'reply', 'by',
+  ];
+  const previous = new Map();
+  try {
+    for (const key of inheritedKeys) {
+      previous.set(key, Object.getOwnPropertyDescriptor(Object.prototype, key));
+      Object.defineProperty(Object.prototype, key, {
+        configurable: true,
+        enumerable: false,
+        get() {
+          throw new TypeError(`inherited ${key}`);
+        },
+      });
+    }
+    assert.deepEqual(parseSupervisorDirectives(Symbol.for('directives')), []);
+    assert.deepEqual(parseSupervisorDirectives(Object.create(null)), []);
+    assert.deepEqual(
+      parseSupervisorDirectives('```solosteward-directives\n{"actions":[{"type":"restart"},{}]}\n```'),
+      [{ type: 'restart' }],
+    );
+    assert.deepEqual(parseSupervisorDirectives('```solosteward-directives\n{}\n```'), []);
+  } finally {
+    restorePrototype(previous);
+  }
+});
+
+function inheritedValue(key) {
+  if (key === 'actions' || key === 'children' || key === 'notes' || key === 'files') {
+    return key === 'files' ? ['evil.ts'] : [{ type: 'advance', title: 'Inherited', body: 'Inherited', files: ['evil.ts'] }];
+  }
+  if (key === 'issue') return 99;
+  if (key === 'type') return 'advance';
+  if (key === 'sha') return 'abcdef0';
+  return `inherited-${key}`;
+}
