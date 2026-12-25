@@ -62,6 +62,80 @@ type RawCheckRun = {
 };
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/i;
+const RUN_ID = /^\d+$/;
+
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
+function describe(value: unknown): string {
+  try {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'number') {
+      if (Number.isNaN(value)) return 'NaN';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '-Infinity';
+      return String(value);
+    }
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+function isDataObject(value: unknown): value is object {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!isDataObject(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+/** `process.env` is object-like but not a plain object. Arrays and collections are not env maps. */
+function isEnvRecord(value: unknown): value is NodeJS.ProcessEnv {
+  if (!isDataObject(value)) return false;
+  if (ArrayBuffer.isView(value)) return false;
+  if (
+    value instanceof Map
+    || value instanceof Set
+    || value instanceof WeakMap
+    || value instanceof WeakSet
+    || value instanceof Date
+    || value instanceof RegExp
+  ) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null || proto === Object.getPrototypeOf(process.env);
+  } catch {
+    return false;
+  }
+}
+
+function readOwn(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function readOption(record: object, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return (record as Record<string, unknown>)[key];
+  } catch (err) {
+    throw new TypeError(`opts.${key} is malformed (${describe(err)})`);
+  }
+}
 
 function fortyHex(value: unknown): string | null {
   return typeof value === 'string' && COMMIT_SHA.test(value) ? value : null;
@@ -69,6 +143,124 @@ function fortyHex(value: unknown): string | null {
 
 function isPositiveInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function assertPositiveId(value: unknown, label: string): string {
+  if (!isPositiveInt(value)) {
+    throw new TypeError(`${label} must be a positive safe integer (${describe(value)})`);
+  }
+  return String(value);
+}
+
+function assertWorkspace(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.includes('\0')) {
+    throw new TypeError(`workspace must be a non-blank string without NUL bytes (${describe(value)})`);
+  }
+  return value;
+}
+
+function assertGhBinary(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.includes('\0')) {
+    throw new TypeError(`gh must be a non-blank string without NUL bytes (${describe(value)})`);
+  }
+  return value;
+}
+
+function assertEnv(value: unknown): NodeJS.ProcessEnv {
+  if (!isEnvRecord(value)) {
+    throw new TypeError(`env must be a plain object (${describe(value)})`);
+  }
+  let keys: string[];
+  try {
+    keys = Object.keys(value);
+  } catch (err) {
+    throw new TypeError(`env is malformed (${describe(err)})`);
+  }
+  for (const key of keys) {
+    if (key.includes('\0')) throw new TypeError('env keys must not contain NUL bytes');
+    let entry: unknown;
+    try {
+      entry = value[key];
+    } catch (err) {
+      throw new TypeError(`env is malformed (${describe(err)})`);
+    }
+    if (entry === undefined) continue;
+    if (typeof entry !== 'string' || entry.includes('\0')) {
+      throw new TypeError(`env.${key} must be a string without NUL bytes (${describe(entry)})`);
+    }
+  }
+  return value;
+}
+
+function normalizeForgeOptions(raw: unknown): ForgeGitHubOptions {
+  if (!isPlainRecord(raw)) {
+    throw new TypeError(`opts must be a plain object (${describe(raw)})`);
+  }
+  const workspace = assertWorkspace(readOption(raw, 'workspace'));
+  const ghValue = readOption(raw, 'gh');
+  const gh = ghValue === undefined ? undefined : assertGhBinary(ghValue);
+  const envValue = readOption(raw, 'env');
+  const env = envValue === undefined ? undefined : assertEnv(envValue);
+  return {
+    workspace,
+    ...(gh !== undefined ? { gh } : {}),
+    ...(env !== undefined ? { env } : {}),
+  };
+}
+
+/** CLI values that must not become flags, blank args, or NUL-bearing argv. */
+function assertCliString(
+  value: unknown,
+  label: string,
+  flags: { allowBlank?: boolean } = {},
+): string {
+  if (typeof value !== 'string') {
+    throw new TypeError(`${label} must be a string (${describe(value)})`);
+  }
+  if (value.includes('\0')) {
+    throw new TypeError(`${label} must not contain NUL bytes (${describe(value)})`);
+  }
+  if (!flags.allowBlank && value.trim() === '') {
+    throw new TypeError(`${label} must be a non-blank string (${describe(value)})`);
+  }
+  if (value.startsWith('-')) {
+    throw new TypeError(`${label} must not start with a dash (${describe(value)})`);
+  }
+  return value;
+}
+
+function assertBranchName(value: unknown, label = 'branch'): string {
+  const name = assertCliString(value, label);
+  if (/\s/.test(name)) {
+    throw new TypeError(`${label} must not contain whitespace (${describe(value)})`);
+  }
+  return name;
+}
+
+function assertRunId(value: unknown): string {
+  if (typeof value !== 'string' || !RUN_ID.test(value)) {
+    throw new TypeError(`runId must be a numeric string (${describe(value)})`);
+  }
+  return value;
+}
+
+function assertLabels(value: unknown, label = 'labels'): string[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array of non-blank strings (${describe(value)})`);
+  }
+  return value.map((item, index) => assertCliString(item, `${label}[${index}]`));
+}
+
+function assertPlainInput(value: unknown, label: string): object {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object (${describe(value)})`);
+  }
+  return value;
+}
+
+function stringField(record: object, key: string): string {
+  const value = readOwn(record, key);
+  return typeof value === 'string' ? value : '';
 }
 
 function parseRepoView(row: unknown): RepoView {
@@ -97,13 +289,30 @@ function parseRepoView(row: unknown): RepoView {
   };
 }
 
+function chunkText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Buffer.isBuffer(value)) return value.toString('utf8');
+  if (value instanceof Uint8Array) {
+    try {
+      return Buffer.from(value).toString('utf8');
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 function ghErrText(err: unknown): string {
-  if (!err || typeof err !== 'object') return String(err);
-  const e = err as { stderr?: string | Buffer; stdout?: string | Buffer; message?: string };
-  return [e.stderr, e.stdout, e.message]
-    .filter((v) => v != null && String(v).length > 0)
-    .map(String)
-    .join('\n') || String(err);
+  try {
+    if (err == null || typeof err !== 'object') return describe(err);
+    const text = [readOwn(err, 'stderr'), readOwn(err, 'stdout'), readOwn(err, 'message')]
+      .map(chunkText)
+      .filter((part) => part.length > 0)
+      .join('\n');
+    return text || describe(err);
+  } catch {
+    return 'unknown error';
+  }
 }
 
 function parseExistingPullNumber(errText: string): number | null {
@@ -133,53 +342,95 @@ function issueMatchesParent(body: string, requirement: number): boolean {
   return parseRequirementNumber(text) === requirement || parseParentNumber(text) === requirement;
 }
 
-function newerCheckRun(a: RawCheckRun, b: RawCheckRun): boolean {
-  if (a.started_at && b.started_at) {
-    const ta = Date.parse(a.started_at);
-    const tb = Date.parse(b.started_at);
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
-      return ta > tb;
-    }
-  }
-  return a.id > b.id;
+function startedAtMillis(run: object): number | null {
+  const raw = readOwn(run, 'started_at');
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
-function parseActionsIds(run: Pick<RawCheckRun, 'id' | 'details_url' | 'html_url'>): {
+function finiteId(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function positiveIdString(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) return value;
+  return null;
+}
+
+function newerCheckRun(a: object, b: object): boolean {
+  const ta = startedAtMillis(a);
+  const tb = startedAtMillis(b);
+  if (ta != null && tb != null && ta !== tb) return ta > tb;
+  const ida = finiteId(readOwn(a, 'id'));
+  const idb = finiteId(readOwn(b, 'id'));
+  if (ida == null || idb == null) return ida != null && idb == null;
+  return ida > idb;
+}
+
+function actionUrl(run: object): string {
+  const details = readOwn(run, 'details_url');
+  if (typeof details === 'string' && details.length > 0) return details;
+  const html = readOwn(run, 'html_url');
+  return typeof html === 'string' ? html : '';
+}
+
+function parseActionsIds(run: object): {
   workflowRunId?: string;
   jobId: string;
 } {
-  const url = run.details_url ?? run.html_url ?? '';
+  const url = actionUrl(run);
   const workflowRunId = url.match(/\/actions\/runs\/(\d+)/)?.[1];
-  const jobId = url.match(/\/job\/(\d+)/)?.[1] ?? String(run.id);
+  const jobId = url.match(/\/job\/(\d+)/)?.[1] ?? positiveIdString(readOwn(run, 'id')) ?? '';
   return {
     ...(workflowRunId ? { workflowRunId } : {}),
     jobId,
   };
 }
 
-function dedupeCheckRuns(runs: readonly unknown[]): ForgeCheckRun[] {
-  const byName = new Map<string, RawCheckRun>();
-  for (const run of runs) {
-    if (!run || typeof run !== 'object') continue;
-    const raw = run as RawCheckRun;
-    const prev = byName.get(raw.name);
-    if (!prev || newerCheckRun(raw, prev)) byName.set(raw.name, run as RawCheckRun);
+function stepsCountOf(run: object): number | undefined {
+  const count = readOwn(run, 'steps_count');
+  if (typeof count === 'number' && Number.isFinite(count) && count >= 0) return count;
+  const steps = readOwn(run, 'steps');
+  return Array.isArray(steps) ? steps.length : undefined;
+}
+
+function runnerNameOf(run: object): string | null | undefined {
+  try {
+    if (!Object.hasOwn(run, 'runner_name')) return undefined;
+  } catch {
+    return undefined;
   }
-  return [...byName.values()].map((r) => {
-    const { workflowRunId, jobId } = parseActionsIds(r);
-    const stepsCount = typeof r.steps_count === 'number'
-      ? r.steps_count
-      : Array.isArray(r.steps)
-        ? r.steps.length
-        : undefined;
+  const value = readOwn(run, 'runner_name');
+  if (value === null || typeof value === 'string') return value;
+  return undefined;
+}
+
+function dedupeCheckRuns(runs: readonly unknown[]): ForgeCheckRun[] {
+  const byName = new Map<string, object>();
+  if (!Array.isArray(runs)) return [];
+  for (const run of runs) {
+    if (!isDataObject(run)) continue;
+    const name = readOwn(run, 'name');
+    if (typeof name !== 'string' || name.length === 0) continue;
+    const prev = byName.get(name);
+    if (!prev || newerCheckRun(run, prev)) byName.set(name, run);
+  }
+  return [...byName.entries()].map(([name, run]) => {
+    const { workflowRunId, jobId } = parseActionsIds(run);
+    const stepsCount = stepsCountOf(run);
+    const runnerName = runnerNameOf(run);
+    const status = readOwn(run, 'status');
+    const conclusion = readOwn(run, 'conclusion');
     return {
-      name: r.name,
-      status: r.status as ForgeCheckRun['status'],
-      conclusion: r.conclusion as ForgeCheckRun['conclusion'],
-      runId: String(r.id),
+      name,
+      status: (typeof status === 'string' ? status : 'queued') as ForgeCheckRun['status'],
+      conclusion: (typeof conclusion === 'string' || conclusion === null ? conclusion : null) as ForgeCheckRun['conclusion'],
+      runId: positiveIdString(readOwn(run, 'id')) ?? '',
       jobId,
       ...(workflowRunId ? { workflowRunId } : {}),
-      ...(r.runner_name !== undefined ? { runnerName: r.runner_name } : {}),
+      ...(runnerName !== undefined ? { runnerName } : {}),
       ...(stepsCount !== undefined ? { stepsCount } : {}),
     };
   });
@@ -218,8 +469,13 @@ function labelNames(labels: unknown): string[] {
   return names;
 }
 
-function mapIssue(raw: GhIssue): ForgeIssue {
-  return { number: raw.number, body: raw.body, labels: labelNames(raw.labels) };
+function mapIssue(raw: object): ForgeIssue {
+  const number = readOwn(raw, 'number');
+  return {
+    number: isPositiveInt(number) ? number : 0,
+    body: stringField(raw, 'body'),
+    labels: labelNames(readOwn(raw, 'labels')),
+  };
 }
 
 function assertIssueList(rows: unknown): unknown[] {
@@ -228,24 +484,28 @@ function assertIssueList(rows: unknown): unknown[] {
 }
 
 function isUsableIssue(row: unknown): row is GhIssue {
-  if (row == null || typeof row !== 'object') return false;
-  return isPositiveInt((row as { number?: unknown }).number);
+  if (!isDataObject(row)) return false;
+  return isPositiveInt(readOwn(row, 'number'));
 }
 
-function mapPr(raw: GhPr): ForgePullRequest {
+function mapPr(raw: object): ForgePullRequest {
+  const number = readOwn(raw, 'number');
+  const mergeable = readOwn(raw, 'mergeable');
+  const mergeStateStatus = readOwn(raw, 'mergeStateStatus');
   return {
-    number: raw.number,
-    headSha: raw.headRefOid,
-    headRef: raw.headRefName,
-    draft: raw.isDraft,
-    merged: raw.mergedAt != null,
-    body: raw.body,
-    ...(raw.mergeable != null ? { mergeable: raw.mergeable } : {}),
-    ...(raw.mergeStateStatus != null ? { mergeStateStatus: raw.mergeStateStatus } : {}),
+    number: isPositiveInt(number) ? number : 0,
+    headSha: stringField(raw, 'headRefOid'),
+    headRef: stringField(raw, 'headRefName'),
+    draft: readOwn(raw, 'isDraft') === true,
+    merged: readOwn(raw, 'mergedAt') != null,
+    body: stringField(raw, 'body'),
+    ...(typeof mergeable === 'string' ? { mergeable } : {}),
+    ...(typeof mergeStateStatus === 'string' ? { mergeStateStatus } : {}),
   };
 }
 
-export async function createForgeClient(opts: ForgeGitHubOptions) {
+export async function createForgeClient(rawOpts: ForgeGitHubOptions) {
+  const opts = normalizeForgeOptions(rawOpts);
   let repoView: RepoView | null = null;
   const repo = async (): Promise<RepoView> => {
     if (repoView) return repoView;
@@ -269,7 +529,10 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
       ['api', `repos/${r.owner}/${r.repo}/git/ref/heads/${encodeRepoPath(r.defaultBranch)}`, '--method', 'GET'],
       opts,
     );
-    const sha = fortyHex(ref.object?.sha) ?? fortyHex(ref.object?.oid);
+    const object = ref && typeof ref === 'object' ? (ref as { object?: unknown }).object : undefined;
+    const sha = object && typeof object === 'object'
+      ? fortyHex((object as { sha?: unknown }).sha) ?? fortyHex((object as { oid?: unknown }).oid)
+      : null;
     if (!sha) {
       throw new Error(`default branch ${r.defaultBranch} ref has no 40-hex object.sha or object.oid`);
     }
@@ -297,8 +560,8 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     for (let page = 1; page <= pageCap; page += 1) {
       const path = `${base}?per_page=100&page=${page}`;
       const raw = await ghJson<unknown>(['api', path, '--method', 'GET'], opts);
-      const pageRuns = raw && typeof raw === 'object' && Array.isArray((raw as { check_runs?: unknown }).check_runs)
-        ? (raw as { check_runs: RawCheckRun[] }).check_runs
+      const pageRuns = isDataObject(raw) && Array.isArray(readOwn(raw, 'check_runs'))
+        ? readOwn(raw, 'check_runs') as RawCheckRun[]
         : [];
       runs.push(...pageRuns);
       if (pageRuns.length < 100) break;
@@ -321,9 +584,9 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     );
     if (!Array.isArray(rows)) return null;
     for (const hit of rows) {
-      if (!hit || typeof hit !== 'object') continue;
-      const number = (hit as { number?: unknown }).number;
-      const headSha = fortyHex((hit as { headRefOid?: unknown }).headRefOid);
+      if (!isDataObject(hit)) continue;
+      const number = readOwn(hit, 'number');
+      const headSha = fortyHex(readOwn(hit, 'headRefOid'));
       if (!isPositiveInt(number) || !headSha) continue;
       return { number, headSha };
     }
@@ -331,7 +594,7 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
   };
 
   const findPullRequestForBranch = async (branch: string): Promise<{ number: number; headSha: string } | null> => {
-    if (typeof branch !== 'string' || branch.trim() === '') return null;
+    if (typeof branch !== 'string' || branch.trim() === '' || branch.includes('\0') || branch.startsWith('-')) return null;
     const bare = await findPullByHead(branch);
     if (bare) return bare;
     const head = await headQualifier(branch);
@@ -349,8 +612,10 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async getIssue(number: number) {
+      const id = assertPositiveId(number, 'issue');
       try {
-        const row = await ghJson<GhIssue>(['issue', 'view', String(number), '--json', 'number,body,labels,state'], opts);
+        const row = await ghJson<unknown>(['issue', 'view', id, '--json', 'number,body,labels,state'], opts);
+        if (!isUsableIssue(row)) return null;
         return mapIssue(row);
       } catch {
         return null;
@@ -358,20 +623,28 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async addComment(number: number, body: string) {
-      await gh(['issue', 'comment', String(number), '--body', body], opts);
+      const id = assertPositiveId(number, 'issue');
+      const text = assertCliString(body, 'body');
+      await gh(['issue', 'comment', id, '--body', text], opts);
     },
 
     async updateIssueBody(number: number, body: string) {
-      await gh(['issue', 'edit', String(number), '--body', body], opts);
+      const id = assertPositiveId(number, 'issue');
+      const text = assertCliString(body, 'body');
+      await gh(['issue', 'edit', id, '--body', text], opts);
     },
 
     findPullRequestForBranch,
 
     async createPullRequest(input: { branch: string; title: string; body: string }) {
+      const row = assertPlainInput(input, 'createPullRequest input');
+      const branch = assertBranchName(readOption(row, 'branch'), 'branch');
+      const title = assertCliString(readOption(row, 'title'), 'title');
+      const body = assertCliString(readOption(row, 'body'), 'body');
       let url: string;
       try {
         url = await gh(
-          ['pr', 'create', '--head', input.branch, '--title', input.title, '--body', input.body],
+          ['pr', 'create', '--head', branch, '--title', title, '--body', body],
           opts,
         );
       } catch (err) {
@@ -379,7 +652,7 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
         if (/already exists/i.test(text)) {
           const parsed = parseExistingPullNumber(text);
           if (parsed != null) return { number: parsed };
-          const existing = await findPullRequestForBranch(input.branch);
+          const existing = await findPullRequestForBranch(branch);
           if (existing) return { number: existing.number };
         }
         throw err;
@@ -390,11 +663,13 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async getPullRequest(number: number) {
+      const id = assertPositiveId(number, 'pull request');
       try {
-        const row = await ghJson<GhPr>(
-          ['pr', 'view', String(number), '--json', 'number,body,headRefName,headRefOid,isDraft,mergedAt,mergeable,mergeStateStatus'],
+        const row = await ghJson<unknown>(
+          ['pr', 'view', id, '--json', 'number,body,headRefName,headRefOid,isDraft,mergedAt,mergeable,mergeStateStatus'],
           opts,
         );
+        if (!isDataObject(row) || !isPositiveInt(readOwn(row, 'number'))) return null;
         return mapPr(row);
       } catch {
         return null;
@@ -402,26 +677,29 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async getPullRequestDiff(number: number) {
-      return gh(['pr', 'diff', String(number)], opts);
+      const id = assertPositiveId(number, 'pull request');
+      return gh(['pr', 'diff', id], opts);
     },
 
     async listPullRequestFiles(number: number) {
+      const id = assertPositiveId(number, 'pull request');
       const row = await ghJson<unknown>(
-        ['pr', 'view', String(number), '--json', 'files'],
+        ['pr', 'view', id, '--json', 'files'],
         opts,
       );
-      const files = row && typeof row === 'object' ? (row as { files?: unknown }).files : undefined;
+      const files = isDataObject(row) ? readOwn(row, 'files') : undefined;
       if (!Array.isArray(files)) return [];
       const paths: string[] = [];
       for (const file of files) {
-        const path = file && typeof file === 'object' ? (file as { path?: unknown }).path : undefined;
-        if (typeof path === 'string' && path.length > 0) paths.push(path);
+        const path = isDataObject(file) ? readOwn(file, 'path') : undefined;
+        if (typeof path === 'string' && path.length > 0 && !path.includes('\0')) paths.push(path);
       }
       return paths;
     },
 
     async listCheckRuns(headSha: string) {
-      const deduped = dedupeCheckRuns(await fetchAllCheckRuns(headSha));
+      const sha = assertCliString(headSha, 'headSha');
+      const deduped = dedupeCheckRuns(await fetchAllCheckRuns(sha));
       for (const run of deduped) {
         if (
           run.status === 'completed'
@@ -432,14 +710,14 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
           && /^\d+$/.test(run.jobId)
         ) {
           try {
-            const job = await ghJson<{
-              run_id?: number;
-              runner_name?: string | null;
-              steps?: unknown[] | null;
-            }>(['api', await apiPath(`actions/jobs/${run.jobId}`), '--method', 'GET'], opts);
-            if (job.run_id != null && !run.workflowRunId) run.workflowRunId = String(job.run_id);
-            if (job.runner_name !== undefined) run.runnerName = job.runner_name;
-            if (Array.isArray(job.steps)) run.stepsCount = job.steps.length;
+            const job = await ghJson<unknown>(['api', await apiPath(`actions/jobs/${run.jobId}`), '--method', 'GET'], opts);
+            if (!isDataObject(job)) continue;
+            const workflowRunId = positiveIdString(readOwn(job, 'run_id'));
+            if (workflowRunId && !run.workflowRunId) run.workflowRunId = workflowRunId;
+            const runnerName = runnerNameOf(job);
+            if (runnerName !== undefined) run.runnerName = runnerName;
+            const steps = readOwn(job, 'steps');
+            if (Array.isArray(steps)) run.stepsCount = steps.length;
           } catch {
             // Non-Actions check run or unavailable job metadata; leave fields undefined.
           }
@@ -474,15 +752,27 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async isPullRequestMerged(number: number) {
-      const pr = await this.getPullRequest(number);
+      const id = assertPositiveId(number, 'pull request');
+      const pr = await this.getPullRequest(Number(id));
       return pr?.merged ?? false;
     },
 
     async squashMerge(number: number, expectedHead: string) {
-      await gh(['pr', 'merge', String(number), '--squash', '--match-head-commit', expectedHead], opts);
+      const id = assertPositiveId(number, 'pull request');
+      const head = assertCliString(expectedHead, 'expectedHead');
+      await gh(['pr', 'merge', id, '--squash', '--match-head-commit', head], opts);
     },
 
     async fileExistsOnDefaultBranch(path: string) {
+      if (typeof path !== 'string') {
+        throw new TypeError(`path must be a string (${describe(path)})`);
+      }
+      if (path.includes('\0')) {
+        throw new TypeError(`path must not contain NUL bytes (${describe(path)})`);
+      }
+      if (path.startsWith('-')) {
+        throw new TypeError(`path must not start with a dash (${describe(path)})`);
+      }
       const encoded = encodeRepoPath(path);
       if (!encoded) return false;
       const r = await repo();
@@ -509,17 +799,20 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async getSquashCommitSha(pull: number, _head: string) {
+      const id = assertPositiveId(pull, 'pull request');
       const row = await ghJson<unknown>(
-        ['pr', 'view', String(pull), '--json', 'mergeCommit'],
+        ['pr', 'view', id, '--json', 'mergeCommit'],
         opts,
       );
-      if (!row || typeof row !== 'object') return null;
-      return fortyHex((row as { mergeCommit?: { oid?: unknown } | null }).mergeCommit?.oid);
+      if (!isDataObject(row)) return null;
+      const mergeCommit = readOwn(row, 'mergeCommit');
+      if (!isDataObject(mergeCommit)) return null;
+      return fortyHex(readOwn(mergeCommit, 'oid'));
     },
 
     async prepareRevertBranch(mergeSha: string) {
       if (!fortyHex(mergeSha)) {
-        throw new TypeError(`prepareRevertBranch: mergeSha must be a 40-hex commit SHA, got ${String(mergeSha)}`);
+        throw new TypeError(`prepareRevertBranch: mergeSha must be a 40-hex commit SHA, got ${describe(mergeSha)}`);
       }
       const r = await repo();
       const branch = `ss/revert-${mergeSha.slice(0, 7)}`;
@@ -555,18 +848,15 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async rerunWorkflowRun(runId: string) {
-      await gh(['run', 'rerun', runId], opts);
+      const id = assertRunId(runId);
+      await gh(['run', 'rerun', id], opts);
     },
 
     async getFailedCheckLog(runId: string) {
-      if (!/^\d+$/.test(runId)) return '';
-      const run = await ghJson<unknown>(['api', await apiPath(`check-runs/${runId}`), '--method', 'GET'], opts);
-      if (!run || typeof run !== 'object') return '';
-      const checkRun = run as {
-        details_url?: string;
-        output?: { title?: string | null; summary?: string | null; text?: string | null };
-      };
-      const jobId = String(checkRun.details_url ?? '').match(/\/job\/(\d+)/)?.[1];
+      const id = assertRunId(runId);
+      const run = await ghJson<unknown>(['api', await apiPath(`check-runs/${id}`), '--method', 'GET'], opts);
+      if (!isDataObject(run)) return '';
+      const jobId = actionUrl(run).match(/\/job\/(\d+)/)?.[1];
       if (jobId) {
         try {
           return await gh(['api', await apiPath(`actions/jobs/${jobId}/logs`), '--method', 'GET'], opts);
@@ -575,45 +865,56 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
         }
       }
       try {
-        const notes = await ghJson<Array<{ message?: string }>>(
-          ['api', await apiPath(`check-runs/${runId}/annotations`), '--method', 'GET'],
+        const notes = await ghJson<unknown>(
+          ['api', await apiPath(`check-runs/${id}/annotations`), '--method', 'GET'],
           opts,
         );
-        const text = notes.map((note) => note.message ?? '').filter(Boolean).join('\n');
-        if (text) return text;
+        if (Array.isArray(notes)) {
+          const text = notes.map((note) => (isDataObject(note) ? stringField(note, 'message') : '')).filter((line) => line.length > 0).join('\n');
+          if (text) return text;
+        }
       } catch {
         // The output fields are the last excerpt source.
       }
-      return [checkRun.output?.title, checkRun.output?.summary, checkRun.output?.text].filter(Boolean).join('\n');
+      const output = readOwn(run, 'output');
+      if (!isDataObject(output)) return '';
+      return ['title', 'summary', 'text'].map((key) => stringField(output, key)).filter((line) => line.length > 0).join('\n');
     },
 
     async listChildIssues(requirement: number) {
+      const id = assertPositiveId(requirement, 'requirement');
+      const requirementNumber = Number(id);
       const queries = [
-        `"Requirement: #${requirement}" in:body`,
-        `"Parent: #${requirement}" in:body`,
+        `"Requirement: #${id}" in:body`,
+        `"Parent: #${id}" in:body`,
       ];
       const byNumber = new Map<number, { number: number; open: boolean }>();
       for (const search of queries) {
         const rows = await searchIssues(search);
         for (const row of rows) {
-          if (!row || typeof row !== 'object') continue;
-          const body = (row as { body?: unknown }).body;
-          const number = (row as { number?: unknown }).number;
+          if (!isDataObject(row)) continue;
+          const body = readOwn(row, 'body');
+          const number = readOwn(row, 'number');
           if (typeof body !== 'string' || !isPositiveInt(number)) continue;
-          if (!issueMatchesParent(body, requirement)) continue;
-          byNumber.set(number, { number, open: (row as { state?: unknown }).state === 'OPEN' });
+          if (!issueMatchesParent(body, requirementNumber)) continue;
+          byNumber.set(number, { number, open: readOwn(row, 'state') === 'OPEN' });
         }
       }
       return [...byNumber.values()];
     },
 
     async closeIssue(number: number) {
-      await gh(['issue', 'close', String(number)], opts);
+      const id = assertPositiveId(number, 'issue');
+      await gh(['issue', 'close', id], opts);
     },
 
     async createIssue(input: { title: string; body: string; labels: readonly string[] }) {
-      const args = ['issue', 'create', '--title', input.title, '--body', input.body];
-      for (const label of input.labels) args.push('--label', label);
+      const row = assertPlainInput(input, 'createIssue input');
+      const title = assertCliString(readOption(row, 'title'), 'title');
+      const body = assertCliString(readOption(row, 'body'), 'body');
+      const labels = assertLabels(readOption(row, 'labels'));
+      const args = ['issue', 'create', '--title', title, '--body', body];
+      for (const label of labels) args.push('--label', label);
       const url = await gh(args, opts);
       const num = Number((url.match(/\/(\d+)\s*$/) ?? [])[1]);
       if (!Number.isSafeInteger(num) || num <= 0) throw new Error('issue create did not return a number');
@@ -621,16 +922,20 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
     },
 
     async addLabels(number: number, labels: readonly string[]) {
-      if (!labels.length) return;
-      const args = ['issue', 'edit', String(number)];
-      for (const label of labels) args.push('--add-label', label);
+      const id = assertPositiveId(number, 'issue');
+      const names = assertLabels(labels);
+      if (!names.length) return;
+      const args = ['issue', 'edit', id];
+      for (const label of names) args.push('--add-label', label);
       await gh(args, opts);
     },
 
     async removeLabels(number: number, labels: readonly string[]) {
-      if (!labels.length) return;
-      const args = ['issue', 'edit', String(number)];
-      for (const label of labels) args.push('--remove-label', label);
+      const id = assertPositiveId(number, 'issue');
+      const names = assertLabels(labels);
+      if (!names.length) return;
+      const args = ['issue', 'edit', id];
+      for (const label of names) args.push('--remove-label', label);
       await gh(args, opts);
     },
 
@@ -640,34 +945,36 @@ export async function createForgeClient(opts: ForgeGitHubOptions) {
         opts,
       ));
       return rows.filter(isUsableIssue).map((row) => {
-        const card = row as GhIssue & { title?: string; createdAt?: string; state?: string };
+        const state = readOwn(row, 'state');
         return {
-          number: card.number,
-          title: card.title ?? '',
-          body: card.body ?? '',
-          labels: labelNames(card.labels),
-          state: card.state?.toLowerCase() === 'closed' ? 'closed' as const : 'open' as const,
-          createdAt: card.createdAt ?? '',
+          number: row.number,
+          title: stringField(row, 'title'),
+          body: stringField(row, 'body'),
+          labels: labelNames(readOwn(row, 'labels')),
+          state: typeof state === 'string' && state.toLowerCase() === 'closed' ? 'closed' as const : 'open' as const,
+          createdAt: stringField(row, 'createdAt'),
         };
       });
     },
 
     async listComments(number: number) {
+      const id = assertPositiveId(number, 'issue');
       const row = await ghJson<unknown>(
-        ['issue', 'view', String(number), '--json', 'comments'],
+        ['issue', 'view', id, '--json', 'comments'],
         opts,
       );
-      const comments = row && typeof row === 'object' && Array.isArray((row as { comments?: unknown }).comments)
-        ? (row as { comments: Array<{ body?: string; createdAt?: string }> }).comments
+      const comments = isDataObject(row) && Array.isArray(readOwn(row, 'comments'))
+        ? readOwn(row, 'comments') as unknown[]
         : [];
       return comments.map((comment) => ({
-        body: comment?.body ?? '',
-        createdAt: comment?.createdAt ?? '',
+        body: isDataObject(comment) ? stringField(comment, 'body') : '',
+        createdAt: isDataObject(comment) ? stringField(comment, 'createdAt') : '',
       }));
     },
 
     async squashMergeEmpty(number: number) {
-      await gh(['pr', 'merge', String(number), '--squash', '--body', ''], opts);
+      const id = assertPositiveId(number, 'pull request');
+      await gh(['pr', 'merge', id, '--squash', '--body', ''], opts);
     },
   };
 }
