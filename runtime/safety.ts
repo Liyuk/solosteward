@@ -24,13 +24,19 @@ function normalizeSafetyPath(path: string): string {
 export function safetyFiles(paths: unknown): string[] {
   if (!Array.isArray(paths)) throw new TypeError('Changed file paths must be an array');
   const matched = new Set<string>();
-  for (const path of paths) {
-    if (typeof path !== 'string') continue;
-    const normalized = normalizeSafetyPath(path);
-    if (!normalized) continue;
-    if (SAFETY_FILE.test(normalized)) {
-      matched.add(normalized);
+  try {
+    for (const path of paths) {
+      try {
+        if (typeof path !== 'string') continue;
+        const normalized = normalizeSafetyPath(path);
+        if (!normalized) continue;
+        if (SAFETY_FILE.test(normalized)) matched.add(normalized);
+      } catch {
+        // Skip hostile entries; a bad path must not hide the rest of the diff.
+      }
     }
+  } catch {
+    return [...matched].sort();
   }
   return [...matched].sort();
 }
@@ -49,8 +55,23 @@ const FALLBACK_BUDGET_LIMITS: BudgetLimits = {
   maxDailyTokens: 10_000_000,
 };
 
+/** Plain data records only. Dates, maps, regexes, and class instances are not config or state. */
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function readField(record: object, key: string): unknown {
+  try {
+    return (record as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
 }
 
 function positiveIntOr(value: unknown, fallback: number): number {
@@ -60,15 +81,73 @@ function positiveIntOr(value: unknown, fallback: number): number {
   return fallback;
 }
 
+function positiveToken(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Format a lane id for a tripped-budget reason.
+ * Symbol and null-prototype objects must not throw, and a missing id must not render as `undefined`.
+ */
+function formatLaneId(id: unknown): string {
+  if (typeof id === 'string') return id;
+  if (id === undefined) return 'unknown';
+  if (typeof id === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(id);
+    } catch {
+      return 'unknown';
+    }
+  }
+  try {
+    const text = String(id);
+    return text === 'undefined' ? 'unknown' : text;
+  } catch {
+    try {
+      const text = Object.prototype.toString.call(id);
+      return text === 'undefined' ? 'unknown' : text;
+    } catch {
+      return 'unknown';
+    }
+  }
+}
+
+/** Error messages must be strings. Symbol and null-prototype values throw inside `Error`. */
+function coerceErrorMessage(reason: unknown): string {
+  if (typeof reason === 'string') return reason;
+  if (reason === undefined) return '';
+  if (typeof reason === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(reason);
+    } catch {
+      return 'unknown';
+    }
+  }
+  try {
+    return String(reason);
+  } catch {
+    try {
+      return Object.prototype.toString.call(reason);
+    } catch {
+      return 'unknown';
+    }
+  }
+}
+
+function budgetLimitsFromPayload(raw: unknown, fallback: BudgetLimits): BudgetLimits {
+  if (!isRecord(raw)) return { ...fallback };
+  return {
+    maxLaneInvocations: positiveIntOr(readField(raw, 'maxLaneInvocations'), fallback.maxLaneInvocations),
+    maxLaneTokens: positiveIntOr(readField(raw, 'maxLaneTokens'), fallback.maxLaneTokens),
+    maxDailyInvocations: positiveIntOr(readField(raw, 'maxDailyInvocations'), fallback.maxDailyInvocations),
+    maxDailyTokens: positiveIntOr(readField(raw, 'maxDailyTokens'), fallback.maxDailyTokens),
+  };
+}
+
 export function defaultBudgetLimits(): BudgetLimits {
   try {
-    const raw = JSON.parse(readFileSync(new URL('./defaults/limits.json', import.meta.url), 'utf8')) as Record<string, unknown>;
-    return {
-      maxLaneInvocations: positiveIntOr(raw.maxLaneInvocations, FALLBACK_BUDGET_LIMITS.maxLaneInvocations),
-      maxLaneTokens: positiveIntOr(raw.maxLaneTokens, FALLBACK_BUDGET_LIMITS.maxLaneTokens),
-      maxDailyInvocations: positiveIntOr(raw.maxDailyInvocations, FALLBACK_BUDGET_LIMITS.maxDailyInvocations),
-      maxDailyTokens: positiveIntOr(raw.maxDailyTokens, FALLBACK_BUDGET_LIMITS.maxDailyTokens),
-    };
+    const raw: unknown = JSON.parse(readFileSync(new URL('./defaults/limits.json', import.meta.url), 'utf8'));
+    return budgetLimitsFromPayload(raw, FALLBACK_BUDGET_LIMITS);
   } catch {
     return { ...FALLBACK_BUDGET_LIMITS };
   }
@@ -76,14 +155,8 @@ export function defaultBudgetLimits(): BudgetLimits {
 
 export function resolveBudgetLimits(config?: Partial<Pick<ProjectConfig, keyof BudgetLimits>>): BudgetLimits {
   const base = defaultBudgetLimits();
-  // Arrays and other non-objects must not be read as config (an array is truthy).
-  if (!isRecord(config)) return base;
-  return {
-    maxLaneInvocations: positiveIntOr(config.maxLaneInvocations, base.maxLaneInvocations),
-    maxLaneTokens: positiveIntOr(config.maxLaneTokens, base.maxLaneTokens),
-    maxDailyInvocations: positiveIntOr(config.maxDailyInvocations, base.maxDailyInvocations),
-    maxDailyTokens: positiveIntOr(config.maxDailyTokens, base.maxDailyTokens),
-  };
+  // Arrays, primitives, and non-plain objects must not be read as config.
+  return budgetLimitsFromPayload(config, base);
 }
 
 export class BudgetCircuitBreakerError extends Error {
@@ -93,13 +166,13 @@ export class BudgetCircuitBreakerError extends Error {
   readonly limit: number;
 
   constructor(
-    reason: string,
+    reason: unknown,
     scope: 'lane' | 'daily',
     metric: 'invocations' | 'tokens',
     used: number,
     limit: number,
   ) {
-    super(reason);
+    super(coerceErrorMessage(reason));
     this.name = 'BudgetCircuitBreakerError';
     this.scope = scope;
     this.metric = metric;
@@ -111,22 +184,24 @@ export class BudgetCircuitBreakerError extends Error {
 export function tokenCount(
   tokens: Pick<TokenUse, 'input' | 'output' | 'thinking' | 'cacheRead' | 'total'> | null | undefined,
 ): number {
-  // Arrays are objects but not token records; a stray `total` index must not count.
+  // Arrays and non-plain objects are not token records; a stray `total` index must not count.
   if (!isRecord(tokens)) return 0;
-  if (typeof tokens.total === 'number' && Number.isFinite(tokens.total) && tokens.total > 0) {
-    return tokens.total;
-  }
-  const input = typeof tokens.input === 'number' && Number.isFinite(tokens.input) && tokens.input > 0 ? tokens.input : 0;
-  const output = typeof tokens.output === 'number' && Number.isFinite(tokens.output) && tokens.output > 0 ? tokens.output : 0;
-  const thinking = typeof tokens.thinking === 'number' && Number.isFinite(tokens.thinking) && tokens.thinking > 0 ? tokens.thinking : 0;
-  const cacheRead = typeof tokens.cacheRead === 'number' && Number.isFinite(tokens.cacheRead) && tokens.cacheRead > 0 ? tokens.cacheRead : 0;
-  return input + output + thinking + cacheRead;
+  const total = readField(tokens, 'total');
+  if (typeof total === 'number' && Number.isFinite(total) && total > 0) return total;
+  return positiveToken(readField(tokens, 'input'))
+    + positiveToken(readField(tokens, 'output'))
+    + positiveToken(readField(tokens, 'thinking'))
+    + positiveToken(readField(tokens, 'cacheRead'));
 }
 
 export function sumLaneTokens(tokens: readonly TokenUse[]): number {
   if (!Array.isArray(tokens)) return 0;
   let sum = 0;
-  for (const entry of tokens) sum += tokenCount(entry);
+  try {
+    for (const entry of tokens) sum += tokenCount(entry);
+  } catch {
+    return sum;
+  }
   return sum;
 }
 
@@ -142,27 +217,39 @@ function nextUtcMidnightDate(date: Date): Date {
 }
 
 /** Finite timestamps can still be unusable: Date#toISOString throws, or the next UTC midnight does. */
-function finiteTimestampMs(nowMs: number): number {
+function finiteTimestampMs(nowMs: unknown): number {
   if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return Date.now();
-  const date = new Date(nowMs);
-  if (Number.isNaN(date.getTime())) return Date.now();
-  const next = nextUtcMidnightDate(date);
-  if (Number.isNaN(next.getTime())) return Date.now();
-  // Expanded-year ISO (±8.64e15) is a valid Date but not a daily-budget key.
-  const iso = date.toISOString();
-  const nextIso = next.toISOString();
-  if (!/^\d{4}-\d{2}-\d{2}T/.test(iso) || !/^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/.test(nextIso)) {
+  try {
+    const date = new Date(nowMs);
+    if (Number.isNaN(date.getTime())) return Date.now();
+    const next = nextUtcMidnightDate(date);
+    if (Number.isNaN(next.getTime())) return Date.now();
+    // Expanded-year ISO (±8.64e15) is a valid Date but not a daily-budget key.
+    const iso = date.toISOString();
+    const nextIso = next.toISOString();
+    if (!/^\d{4}-\d{2}-\d{2}T/.test(iso) || !/^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/.test(nextIso)) {
+      return Date.now();
+    }
+    return nowMs;
+  } catch {
     return Date.now();
   }
-  return nowMs;
 }
 
 export function utcDateString(nowMs: number): string {
-  return new Date(finiteTimestampMs(nowMs)).toISOString().slice(0, 10);
+  try {
+    return new Date(finiteTimestampMs(nowMs)).toISOString().slice(0, 10);
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
 }
 
 export function nextUtcMidnightIso(nowMs: number): string {
-  return nextUtcMidnightDate(new Date(finiteTimestampMs(nowMs))).toISOString();
+  try {
+    return nextUtcMidnightDate(new Date(finiteTimestampMs(nowMs))).toISOString();
+  } catch {
+    return nextUtcMidnightDate(new Date()).toISOString();
+  }
 }
 
 export type BudgetCheckResult =
@@ -176,10 +263,10 @@ export type BudgetCheckResult =
       reason: string;
     };
 
-function dailyBudgetForToday(state: unknown, today: string): { invocations?: unknown; tokens?: unknown } | null {
+function dailyBudgetForToday(state: unknown, today: string): Record<string, unknown> | null {
   if (!isRecord(state)) return null;
-  const daily = state.dailyBudget;
-  if (!isRecord(daily) || daily.date !== today) return null;
+  const daily = readField(state, 'dailyBudget');
+  if (!isRecord(daily) || readField(daily, 'date') !== today) return null;
   return daily;
 }
 
@@ -191,8 +278,8 @@ export function checkDailyBudgetExhausted(
   const limits = resolveBudgetLimits(config);
   const today = utcDateString(nowMs);
   const daily = dailyBudgetForToday(state, today);
-  const invocations = nonNegativeFinite(daily?.invocations);
-  const tokens = nonNegativeFinite(daily?.tokens);
+  const invocations = nonNegativeFinite(daily ? readField(daily, 'invocations') : undefined);
+  const tokens = nonNegativeFinite(daily ? readField(daily, 'tokens') : undefined);
   if (invocations >= limits.maxDailyInvocations) {
     return `budget circuit breaker tripped (daily invocations ${invocations}/${limits.maxDailyInvocations} on ${today})`;
   }
@@ -209,10 +296,19 @@ export function checkBudgetLimits(input: {
   nowMs: number;
 }): BudgetCheckResult {
   const record: Record<string, unknown> = isRecord(input) ? input : {};
-  const limits = resolveBudgetLimits(record.config as Partial<Pick<ProjectConfig, keyof BudgetLimits>>);
-  const lane: Record<string, unknown> = isRecord(record.lane) ? record.lane : {};
-  const tokens = Array.isArray(lane.tokens) ? lane.tokens : [];
-  const laneInvocations = tokens.length;
+  const limits = resolveBudgetLimits(readField(record, 'config') as Partial<Pick<ProjectConfig, keyof BudgetLimits>>);
+  const laneValue = readField(record, 'lane');
+  const lane: Record<string, unknown> = isRecord(laneValue) ? laneValue : {};
+  const tokenValue = readField(lane, 'tokens');
+  const tokens = Array.isArray(tokenValue) ? tokenValue : [];
+  let laneInvocations = 0;
+  try {
+    const length = tokens.length;
+    laneInvocations = typeof length === 'number' && Number.isFinite(length) && length >= 0 ? length : 0;
+  } catch {
+    laneInvocations = 0;
+  }
+  const laneId = formatLaneId(readField(lane, 'id'));
   if (laneInvocations >= limits.maxLaneInvocations) {
     return {
       tripped: true,
@@ -220,7 +316,7 @@ export function checkBudgetLimits(input: {
       metric: 'invocations',
       used: laneInvocations,
       limit: limits.maxLaneInvocations,
-      reason: `budget circuit breaker tripped for lane ${lane.id} (invocations ${laneInvocations}/${limits.maxLaneInvocations})`,
+      reason: `budget circuit breaker tripped for lane ${laneId} (invocations ${laneInvocations}/${limits.maxLaneInvocations})`,
     };
   }
   const laneTokens = sumLaneTokens(tokens);
@@ -231,13 +327,13 @@ export function checkBudgetLimits(input: {
       metric: 'tokens',
       used: laneTokens,
       limit: limits.maxLaneTokens,
-      reason: `budget circuit breaker tripped for lane ${lane.id} (tokens ${laneTokens}/${limits.maxLaneTokens})`,
+      reason: `budget circuit breaker tripped for lane ${laneId} (tokens ${laneTokens}/${limits.maxLaneTokens})`,
     };
   }
-  const today = utcDateString(record.nowMs as number);
-  const daily = dailyBudgetForToday(record.state, today);
-  const dailyInvocations = nonNegativeFinite(daily?.invocations);
-  const dailyTokens = nonNegativeFinite(daily?.tokens);
+  const today = utcDateString(readField(record, 'nowMs') as number);
+  const daily = dailyBudgetForToday(readField(record, 'state'), today);
+  const dailyInvocations = nonNegativeFinite(daily ? readField(daily, 'invocations') : undefined);
+  const dailyTokens = nonNegativeFinite(daily ? readField(daily, 'tokens') : undefined);
   if (dailyInvocations >= limits.maxDailyInvocations) {
     return {
       tripped: true,
@@ -266,13 +362,20 @@ export function recordDailyBudgetUsage(
   tokens: Pick<TokenUse, 'input' | 'output' | 'thinking' | 'cacheRead' | 'total'> | null | undefined,
   nowMs: number,
 ): void {
+  // Nullish, primitive, array, and non-plain state cannot be updated. Null-prototype records can.
+  if (!isRecord(state)) return;
   const today = utcDateString(nowMs);
   const prev = dailyBudgetForToday(state, today);
-  state.dailyBudget = {
+  const next = {
     date: today,
-    invocations: nonNegativeFinite(prev?.invocations) + 1,
-    tokens: nonNegativeFinite(prev?.tokens) + tokenCount(tokens),
+    invocations: nonNegativeFinite(prev ? readField(prev, 'invocations') : undefined) + 1,
+    tokens: nonNegativeFinite(prev ? readField(prev, 'tokens') : undefined) + tokenCount(tokens),
   };
+  try {
+    state.dailyBudget = next;
+  } catch {
+    // Frozen records and throwing setters must not surface TypeError.
+  }
 }
 
 export type WorktreeSnapshot = {
@@ -287,12 +390,19 @@ export type WorktreeMutation = {
   summary: string;
 };
 
-function normalizeStatusLines(lines: readonly string[]): string[] {
+function normalizeStatusLines(lines: unknown): string[] {
   if (!Array.isArray(lines)) return [];
-  return lines
-    .filter((line): line is string => typeof line === 'string')
-    .map((line) => line.trimEnd())
-    .filter(Boolean);
+  const out: string[] = [];
+  try {
+    for (const line of lines) {
+      if (typeof line !== 'string') continue;
+      const trimmed = line.trimEnd();
+      if (trimmed) out.push(trimmed);
+    }
+  } catch {
+    return out;
+  }
+  return out;
 }
 
 function extractPorcelainPath(line: string): string {
@@ -312,11 +422,11 @@ function normalizeHead(head: unknown): string | null {
 export function detectWorktreeMutation(before: WorktreeSnapshot, after: WorktreeSnapshot): WorktreeMutation {
   const beforeSnap: Record<string, unknown> = isRecord(before) ? before : {};
   const afterSnap: Record<string, unknown> = isRecord(after) ? after : {};
-  const beforeHead = normalizeHead(beforeSnap.head);
-  const afterHead = normalizeHead(afterSnap.head);
+  const beforeHead = normalizeHead(readField(beforeSnap, 'head'));
+  const afterHead = normalizeHead(readField(afterSnap, 'head'));
   const headChanged = beforeHead !== afterHead;
-  const beforeLines = normalizeStatusLines(beforeSnap.status as readonly string[]);
-  const afterLines = normalizeStatusLines(afterSnap.status as readonly string[]);
+  const beforeLines = normalizeStatusLines(readField(beforeSnap, 'status'));
+  const afterLines = normalizeStatusLines(readField(afterSnap, 'status'));
   const beforeSet = new Set(beforeLines);
   const afterSet = new Set(afterLines);
   const statusChanged =
