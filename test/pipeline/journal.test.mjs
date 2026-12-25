@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +21,20 @@ import {
   openInbox,
   readJsonlJournal,
 } from '../../runtime/inbox.ts';
+import { INBOX_KIND } from '../../runtime/intake.ts';
+import {
+  blockLabeled,
+  implementerFailBody,
+  implementerRunBody,
+  implementerRunId,
+  issueBranchName,
+  reviewFailCount,
+  reviewIsTerminal,
+  reviewJournalBody,
+  reviewJournalId,
+  reviewPassesMergeGate,
+  runJournalStep,
+} from '../../runtime/pipeline/journal.ts';
 
 test('exports the D1 module marker', () => {
   assert.equal(INBOX_MODULE, 'inbox');
@@ -767,4 +782,500 @@ test('hasActiveClaim guards throwing getters, non-Error throws, non-string ids, 
       );
     },
   );
+});
+
+const JOURNAL_BAD_ISSUES = [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '1', null, undefined, true, false, 1n, Symbol('issue'), Object.create(null), {}, [], () => {}];
+
+function throwingGetter(key, thrown) {
+  const record = {};
+  Object.defineProperty(record, key, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw thrown;
+    },
+  });
+  return record;
+}
+
+function nullProto(props) {
+  const record = Object.create(null);
+  Object.assign(record, props);
+  return record;
+}
+
+function journalStepInbox() {
+  const rows = new Map();
+  const applied = new Set();
+  const calls = [];
+  return {
+    calls,
+    applied(id) {
+      calls.push(['applied', id]);
+      return applied.has(id);
+    },
+    row(id) {
+      calls.push(['row', id]);
+      return rows.get(id);
+    },
+    append(row) {
+      calls.push(['append', row.id]);
+      rows.set(row.id, row);
+      return true;
+    },
+    markApplied(id) {
+      calls.push(['markApplied', id]);
+      applied.add(id);
+    },
+    rows() {
+      return [...rows.values()];
+    },
+  };
+}
+
+test('journal exports guard Symbol and Object.create(null) without template TypeError', () => {
+  for (const bad of [Symbol('issue'), Symbol(), Object.create(null), 1n, null, undefined, '7', 0, -1, 1.5, Number.NaN, {}, []]) {
+    assertTypeError(() => issueBranchName(bad), `issueBranchName ${typeof bad}`);
+  }
+  for (const bad of [Symbol('head'), Symbol(), Object.create(null), 1n, null, undefined, 0, {}, []]) {
+    assertTypeError(() => reviewJournalId(bad), `reviewJournalId ${typeof bad}`);
+  }
+  assert.equal(issueBranchName(1880), 'ss/1880');
+  assert.equal(reviewJournalId('  abc123  '), 'review:abc123');
+  for (const bad of ['', '   ', '\t', 'abc\ndef', 'abc\rdef', 'abc\x00def', 'abc\x7fdef', ' \n abc']) {
+    assertTypeError(() => reviewJournalId(bad), `reviewJournalId ${JSON.stringify(bad)}`);
+  }
+});
+
+test('runJournalStep reads row.id once and rejects malformed inbox, row, and effect', async () => {
+  const applied = journalStepInbox();
+  applied.markApplied('done');
+  applied.calls.length = 0;
+  await assert.rejects(runJournalStep(applied, { id: 'done', kind: 'merge', body: {} }, 'nope'), TypeError);
+  assert.deepEqual(applied.calls, []);
+
+  for (const bad of [null, undefined, 1, 'inbox', true, Symbol('inbox')]) {
+    await assert.rejects(runJournalStep(bad, { id: 'x', kind: 'merge', body: {} }, () => {}), TypeError);
+  }
+  const nullInbox = Object.create(null);
+  nullInbox.applied = () => false;
+  nullInbox.row = () => undefined;
+  nullInbox.append = () => true;
+  await assert.rejects(runJournalStep(nullInbox, { id: 'x', kind: 'merge', body: {} }, () => {}), /markApplied/);
+
+  for (const name of ['applied', 'row', 'append', 'markApplied']) {
+    const inbox = journalStepInbox();
+    Object.defineProperty(inbox, name, {
+      configurable: true,
+      get() {
+        throw Symbol(name);
+      },
+    });
+    await assert.rejects(runJournalStep(inbox, { id: 'x', kind: 'merge', body: {} }, () => {}), TypeError);
+    assert.deepEqual(inbox.calls, []);
+  }
+
+  class MethodInbox {
+    constructor() {
+      this.calls = [];
+      this.rowsMap = new Map();
+      this.done = new Set();
+    }
+    applied(id) {
+      this.calls.push(['applied', id]);
+      return this.done.has(id);
+    }
+    row(id) {
+      this.calls.push(['row', id]);
+      return this.rowsMap.get(id);
+    }
+    append(row) {
+      this.calls.push(['append', row.id]);
+      this.rowsMap.set(row.id, row);
+    }
+    markApplied(id) {
+      this.calls.push(['markApplied', id]);
+      this.done.add(id);
+    }
+  }
+  const classInbox = new MethodInbox();
+  await runJournalStep(classInbox, { id: 'class-1', kind: 'merge', body: { n: 1 } }, () => {});
+  assert.deepEqual(classInbox.calls.map((call) => call[1]), ['class-1', 'class-1', 'class-1', 'class-1', 'class-1']);
+
+  let reads = 0;
+  const mutating = { kind: 'merge', body: { n: 1 } };
+  Object.defineProperty(mutating, 'id', {
+    enumerable: true,
+    get() {
+      reads += 1;
+      return reads === 1 ? 'stable-id' : `split-${reads}`;
+    },
+  });
+  const inbox = journalStepInbox();
+  let ran = 0;
+  await runJournalStep(inbox, mutating, async () => {
+    ran += 1;
+  });
+  assert.equal(ran, 1);
+  assert.equal(reads, 1);
+  assert.deepEqual(inbox.calls.map((call) => call[1]), ['stable-id', 'stable-id', 'stable-id', 'stable-id', 'stable-id']);
+  await runJournalStep(inbox, { id: 'stable-id', kind: 'merge', body: {} }, async () => {
+    ran += 1;
+  });
+  assert.equal(ran, 1);
+
+  const throwing = throwingGetter('id', Symbol('id'));
+  throwing.kind = 'merge';
+  throwing.body = {};
+  const quiet = journalStepInbox();
+  await assert.rejects(runJournalStep(quiet, throwing, () => {}), TypeError);
+  assert.deepEqual(quiet.calls, []);
+
+  const nullRow = nullProto({ id: 'null-row', kind: 'merge', body: nullProto({ n: 1 }) });
+  const nullInboxOk = Object.create(null);
+  const seen = [];
+  nullInboxOk.applied = (id) => {
+    seen.push(id);
+    return false;
+  };
+  nullInboxOk.row = () => undefined;
+  nullInboxOk.append = (row) => {
+    seen.push(row.id);
+  };
+  nullInboxOk.markApplied = (id) => {
+    seen.push(id);
+  };
+  await runJournalStep(nullInboxOk, nullRow, () => {});
+  assert.deepEqual(seen, ['null-row', 'null-row', 'null-row', 'null-row']);
+
+  for (const badRow of [null, undefined, 1, 'row', true, Symbol('row'), [], Object.create({ id: 'proto' }), { id: '' }, { id: '   ' }, { id: 1 }, { id: null }]) {
+    await assert.rejects(runJournalStep(journalStepInbox(), badRow, () => {}), TypeError);
+  }
+});
+
+test('blockLabeled guards malformed ctx, inherited fields, throwing getters, and NUL paths', async () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'rt-journal-guard-'));
+  const calls = [];
+  const forge = {
+    async addComment(issueNumber, comment) {
+      calls.push(['comment', issueNumber, comment, this.tag]);
+    },
+    async addLabels(issueNumber, labels) {
+      calls.push(['labels', issueNumber, labels]);
+    },
+    tag: 'own',
+  };
+  const ctx = nullProto({ workspace, forge });
+  await blockLabeled(ctx, 7, 'block:7', 'implementer_blocked', nullProto({ issue: 7 }), 'blocked');
+  assert.deepEqual(calls, [['comment', 7, 'blocked', 'own'], ['labels', 7, ['ss:blocked']]]);
+  assert.equal(openInbox(workspace).row('block:7').kind, 'implementer_blocked');
+
+  calls.length = 0;
+  await blockLabeled(ctx, 7, 'block:7', 'implementer_blocked', { issue: 7 }, 'again');
+  assert.deepEqual(calls, []);
+
+  const unlabeled = [];
+  await blockLabeled(
+    { workspace, forge: { async addComment(_n, comment) { unlabeled.push(comment); }, addLabels: true } },
+    8,
+    'block:8',
+    'review_blocked',
+    { issue: 8 },
+    'no-label',
+  );
+  assert.deepEqual(unlabeled, ['no-label']);
+
+  class LabelForge {
+    constructor() {
+      this.comments = [];
+    }
+    async addComment(_issueNumber, comment) {
+      this.comments.push(comment);
+    }
+  }
+  const classForge = new LabelForge();
+  await blockLabeled({ workspace, forge: classForge }, 9, 'block:9', 'fixer_blocked', { issue: 9 }, 'classy');
+  assert.deepEqual(classForge.comments, ['classy']);
+
+  const sentinel = {
+    async addComment() {
+      calls.push('sentinel-comment');
+    },
+    async addLabels() {
+      calls.push('sentinel-labels');
+    },
+  };
+  calls.length = 0;
+  const badCtx = [
+    null,
+    undefined,
+    [],
+    1,
+    'ctx',
+    Symbol('ctx'),
+    Object.create(null),
+    { forge: sentinel },
+    { workspace: '', forge: sentinel },
+    { workspace: '   ', forge: sentinel },
+    { workspace: 'ok\0path', forge: sentinel },
+    { workspace: '\0', forge: sentinel },
+    { workspace, forge: null },
+    { workspace, forge: {} },
+    { workspace, forge: { addComment: 'nope' } },
+    { workspace, forge: Symbol('forge') },
+    { workspace, forge: Object.create(null) },
+  ];
+  for (const ctxValue of badCtx) {
+    await assert.rejects(blockLabeled(ctxValue, 7, 'block:bad', 'kind', { ok: true }, 'c'), TypeError);
+  }
+  await withPrototype({ workspace: { value: workspace }, forge: { value: sentinel } }, async () => {
+    await assert.rejects(blockLabeled({}, 7, 'block:inherited', 'kind', { ok: true }, 'c'), TypeError);
+  });
+  const throwWorkspace = {};
+  Object.defineProperty(throwWorkspace, 'workspace', {
+    enumerable: true,
+    get() {
+      throw Symbol('workspace');
+    },
+  });
+  throwWorkspace.forge = sentinel;
+  const throwForge = { workspace };
+  Object.defineProperty(throwForge, 'forge', {
+    enumerable: true,
+    get() {
+      throw Object.create(null);
+    },
+  });
+  const throwComment = {
+    workspace,
+    forge: throwingGetter('addComment', Symbol('addComment')),
+  };
+  const throwLabels = {
+    workspace,
+    forge: {
+      addComment() {},
+      get addLabels() {
+        throw Symbol('addLabels');
+      },
+    },
+  };
+  for (const ctxValue of [throwWorkspace, throwForge, throwComment, throwLabels]) {
+    await assert.rejects(blockLabeled(ctxValue, 7, 'block:throw', 'kind', { ok: true }, 'c'), TypeError);
+  }
+  for (const badIssue of JOURNAL_BAD_ISSUES) {
+    await assert.rejects(blockLabeled({ workspace, forge: sentinel }, badIssue, 'block:bad', 'kind', { ok: true }, 'c'), TypeError);
+  }
+  for (const bad of ['', '   ', '\t', null, undefined, 1, Symbol('id'), Object.create(null)]) {
+    await assert.rejects(blockLabeled({ workspace, forge: sentinel }, 7, bad, 'kind', { ok: true }, 'c'), TypeError);
+    await assert.rejects(blockLabeled({ workspace, forge: sentinel }, 7, 'block:bad', bad, { ok: true }, 'c'), TypeError);
+    await assert.rejects(blockLabeled({ workspace, forge: sentinel }, 7, 'block:other', 'kind', { ok: true }, bad), TypeError);
+  }
+  for (const badBody of [null, undefined, [], 'body', 1, Symbol('body'), new Date(), Object.create({ issue: 1 })]) {
+    await assert.rejects(blockLabeled({ workspace, forge: sentinel }, 7, 'block:body', 'kind', badBody, 'c'), TypeError);
+  }
+  await blockLabeled({ workspace, forge: sentinel }, 7, 'block:null-body', 'kind', Object.create(null), 'null-body');
+  assert.deepEqual(calls, ['sentinel-comment', 'sentinel-labels']);
+  rmSync(workspace, { recursive: true, force: true });
+});
+
+test('journal body builders read own properties and ignore inherited or throwing fields', () => {
+  const value = {
+    runId: 'run-1',
+    status: 'ok',
+    verdict: 'pass',
+    head: 'abc123',
+    usage: { input: 3, output: 4, parseOk: true },
+  };
+  assert.deepEqual(implementerRunBody(7, value), {
+    issue: 7,
+    runId: 'run-1',
+    head: 'abc123',
+    usage: value.usage,
+  });
+  assert.equal(implementerFailBody(7, { ...value, status: 'error', detail: '  boom  ' }).detail, '  boom  ');
+  assert.equal('detail' in implementerFailBody(7, { ...value, detail: '  \n  ' }), false);
+  const nullResult = nullProto({ runId: 'null-run', head: 'null-head', usage: nullProto({ input: 1 }) });
+  assert.equal(implementerRunBody(7, nullResult).runId, 'null-run');
+  assert.equal(implementerRunBody(7, Object.create(null)).runId, undefined);
+
+  const thrown = throwingGetter('runId', Symbol('run'));
+  Object.defineProperty(thrown, 'head', { get() { throw Object.create(null); } });
+  Object.defineProperty(thrown, 'usage', { get() { throw new TypeError('usage'); } });
+  Object.defineProperty(thrown, 'status', { get() { throw Symbol('status'); } });
+  Object.defineProperty(thrown, 'detail', { get() { throw Symbol('detail'); } });
+  Object.defineProperty(thrown, 'verdict', { get() { throw Symbol('verdict'); } });
+  const safe = implementerRunBody(3, thrown);
+  assert.equal(safe.runId, undefined);
+  assert.equal(safe.head, undefined);
+  assert.equal(safe.usage, undefined);
+  const failed = implementerFailBody(3, thrown);
+  assert.equal(failed.status, undefined);
+  assert.equal('detail' in failed, false);
+
+  withPrototype(
+    {
+      runId: { value: 'inherited-run' },
+      head: { value: 'inherited-head' },
+      usage: { value: { input: 9 } },
+      status: { value: 'ok' },
+      verdict: { value: 'pass' },
+      detail: { value: 'inherited-detail' },
+      branch: { value: 'ss/inherited' },
+    },
+    () => {
+      const ignored = implementerRunBody(4, {});
+      assert.equal(ignored.runId, undefined);
+      assert.equal(ignored.head, undefined);
+      assert.equal(ignored.usage, undefined);
+      assert.equal(Object.hasOwn(implementerFailBody(4, {}), 'detail'), false);
+      assertTypeError(() => reviewJournalBody(4, {}, value, null), 'inherited input');
+      assertTypeError(() => reviewJournalBody(4, { branch: 'ss/4' }, value, null), 'inherited head');
+    },
+  );
+
+  const throwInput = { head: 'abc' };
+  Object.defineProperty(throwInput, 'branch', { get() { throw Symbol('branch'); } });
+  assertTypeError(() => reviewJournalBody(7, throwInput, value, null), 'throwing branch');
+  assert.deepEqual(reviewJournalBody(7, nullProto({ branch: 'ss/7', head: 'abc' }), nullResult, null), {
+    issue: 7,
+    branch: 'ss/7',
+    head: 'abc',
+    status: undefined,
+    verdict: undefined,
+    runId: 'null-run',
+    implementerRunId: null,
+    usage: nullResult.usage,
+  });
+
+  for (const bad of JOURNAL_BAD_ISSUES) {
+    assertTypeError(() => implementerRunBody(bad, value), 'run issue');
+    assertTypeError(() => implementerFailBody(bad, value), 'fail issue');
+    assertTypeError(() => reviewJournalBody(bad, { branch: 'ss/7', head: 'abc' }, value, null), 'review issue');
+  }
+  for (const bad of [null, undefined, 1, 'row', true, Symbol('result'), false]) {
+    assertTypeError(() => implementerRunBody(7, bad), 'run result');
+    assertTypeError(() => implementerFailBody(7, bad), 'fail result');
+    assertTypeError(() => reviewJournalBody(7, { branch: 'ss/7', head: 'abc' }, bad, null), 'review result');
+    assertTypeError(() => reviewJournalBody(7, bad, value, null), 'review input');
+  }
+});
+
+test('review helpers ignore malformed, inherited, throwing, sparse, Symbol, and null-prototype inputs', () => {
+  const passing = {
+    id: 'review:abc',
+    kind: INBOX_KIND.review,
+    body: { status: 'ok', verdict: 'pass', runId: '  rev-1  ' },
+  };
+  assert.equal(reviewIsTerminal({ kind: INBOX_KIND.review, body: { status: 'timeout' } }), true);
+  assert.equal(reviewIsTerminal(passing), true);
+  assert.equal(reviewPassesMergeGate(passing, 'impl-1', 'fixer-1'), true);
+  assert.equal(reviewPassesMergeGate(passing, '  rev-1  ', null), false);
+  assert.equal(reviewPassesMergeGate(passing, Symbol('impl'), Object.create(null)), true);
+
+  const nullRow = nullProto({
+    kind: INBOX_KIND.review,
+    body: nullProto({ status: 'ok', verdict: 'reject', runId: 'rev-null' }),
+  });
+  assert.equal(reviewIsTerminal(nullRow), true);
+  assert.equal(reviewPassesMergeGate(nullProto({
+    kind: INBOX_KIND.review,
+    body: nullProto({ status: 'ok', verdict: 'pass', runId: 'rev-null' }),
+  }), 'impl-1'), true);
+
+  for (const bad of [null, undefined, 1, 'row', true, Symbol('row'), Object.create(null), []]) {
+    assert.equal(reviewIsTerminal(bad), false);
+    assert.equal(reviewPassesMergeGate(bad, 'impl-1', 'fixer-1'), false);
+  }
+
+  withPrototype(
+    {
+      kind: { value: INBOX_KIND.review },
+      body: { value: { status: 'timeout', verdict: 'pass', runId: 'rev-1', head: 'abc' } },
+      status: { value: 'ok' },
+      verdict: { value: 'pass' },
+      runId: { value: 'rev-1' },
+      head: { value: 'abc' },
+    },
+    () => {
+      assert.equal(reviewIsTerminal({}), false);
+      assert.equal(reviewIsTerminal({ kind: INBOX_KIND.review, body: {} }), false);
+      assert.equal(reviewPassesMergeGate({ kind: INBOX_KIND.review, body: { status: 'ok', verdict: 'pass' } }, 'impl-1'), false);
+      assert.equal(reviewFailCount({ rows: () => [{ body: { head: 'abc' } }] }, 'abc'), 0);
+    },
+  );
+
+  const throwKind = throwingGetter('kind', Symbol('kind'));
+  throwKind.body = { status: 'timeout' };
+  const throwBody = { kind: INBOX_KIND.review };
+  Object.defineProperty(throwBody, 'body', { get() { throw Object.create(null); } });
+  const throwStatus = { kind: INBOX_KIND.review, body: throwingGetter('status', Symbol('status')) };
+  const throwVerdict = { kind: INBOX_KIND.review, body: { status: 'ok' } };
+  Object.defineProperty(throwVerdict.body, 'verdict', { get() { throw Symbol('verdict'); } });
+  const throwRun = { kind: INBOX_KIND.review, body: { status: 'ok', verdict: 'pass' } };
+  Object.defineProperty(throwRun.body, 'runId', { get() { throw new TypeError('runId'); } });
+  for (const bad of [throwKind, throwBody, throwStatus, throwVerdict]) {
+    assert.equal(reviewIsTerminal(bad), false);
+    assert.equal(reviewPassesMergeGate(bad, 'impl-1'), false);
+  }
+  assert.equal(reviewIsTerminal(throwRun), true);
+  assert.equal(reviewPassesMergeGate(throwRun, 'impl-1'), false);
+
+  const rows = new Map([
+    ['implementer:run:10', nullProto({ body: nullProto({ runId: '  run-10  ' }) })],
+    ['implementer:run:11', { body: { runId: '   \t ' } }],
+  ]);
+  const inbox = {
+    row(id) {
+      return rows.get(id);
+    },
+  };
+  assert.equal(implementerRunId(inbox, 10), 'run-10');
+  assert.equal(implementerRunId(inbox, 11), null);
+  assert.equal(implementerRunId(Object.create(null), 10), null);
+  assert.equal(implementerRunId(Symbol('inbox'), 10), null);
+  for (const bad of [null, undefined, 1, 'inbox', {}, { row: 'nope' }, Symbol('inbox')]) {
+    assert.equal(implementerRunId(bad, 10), null);
+  }
+  for (const bad of JOURNAL_BAD_ISSUES) assert.equal(implementerRunId(inbox, bad), null);
+  const throwRow = {};
+  Object.defineProperty(throwRow, 'row', { get() { throw Symbol('row'); } });
+  assert.equal(implementerRunId(throwRow, 10), null);
+  assert.equal(implementerRunId({ row() { throw Object.create(null); } }, 10), null);
+  withPrototype({ runId: { value: 'inherited-run' } }, () => {
+    assert.equal(implementerRunId({ row: () => ({ body: {} }) }, 10), null);
+  });
+
+  const listed = [];
+  listed[2] = { kind: INBOX_KIND.reviewFail, body: { head: 'abc1111' } };
+  listed[4] = nullProto({ kind: INBOX_KIND.reviewFail, body: nullProto({ head: 'abc1111' }) });
+  Object.defineProperty(listed, '0', {
+    enumerable: true,
+    get() {
+      throw Symbol('sparse');
+    },
+  });
+  listed[6] = { kind: INBOX_KIND.review, body: { head: 'abc1111' } };
+  listed[7] = Symbol('row');
+  listed[8] = Object.create(null);
+  const failInbox = {
+    rows() {
+      return listed;
+    },
+  };
+  assert.equal(reviewFailCount(failInbox, '  abc1111  '), 2);
+  assert.equal(reviewFailCount(failInbox, ''), 0);
+  assert.equal(reviewFailCount(failInbox, Symbol('head')), 0);
+  assert.equal(reviewFailCount(failInbox, Object.create(null)), 0);
+  assert.equal(reviewFailCount(Symbol('inbox'), 'abc1111'), 0);
+  assert.equal(reviewFailCount(Object.create(null), 'abc1111'), 0);
+  assert.equal(reviewFailCount({ rows: 'nope' }, 'abc1111'), 0);
+  assert.equal(reviewFailCount({ rows() { return null; } }, 'abc1111'), 0);
+  assert.equal(reviewFailCount({ rows() { return { length: 1, 0: listed[2] }; } }, 'abc1111'), 0);
+  assert.equal(reviewFailCount({ rows() { throw Symbol('rows'); } }, 'abc1111'), 0);
+  const throwRows = {};
+  Object.defineProperty(throwRows, 'rows', { get() { throw Object.create(null); } });
+  assert.equal(reviewFailCount(throwRows, 'abc1111'), 0);
+  const throwHead = { kind: INBOX_KIND.reviewFail, body: {} };
+  Object.defineProperty(throwHead.body, 'head', { get() { throw Symbol('head'); } });
+  assert.equal(reviewFailCount({ rows: () => [throwHead, listed[2]] }, 'abc1111'), 1);
 });
