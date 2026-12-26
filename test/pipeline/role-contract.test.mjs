@@ -9,6 +9,7 @@ import { ROLE_RESULT_CONTRACT as HARNESS_CONTRACT } from '../../runtime/harness.
 import { openInbox } from '../../runtime/inbox.ts';
 import {
   CONFIG_REFUSAL,
+  ROLE_PROMPTS,
   ROLE_RESULT_CONTRACT,
   roleResultContract,
   roleResultSchema,
@@ -432,6 +433,290 @@ test('selectClaimIssueNumber skips malformed rows, bad ids, and non-positive-saf
     return false;
   }), Number.MAX_SAFE_INTEGER);
   assert.equal(appliedThrows, 1);
+});
+
+test('ROLE_RESULT_SCHEMA is deeply frozen and ROLE_PROMPTS is a frozen null-prototype record', () => {
+  const schema = roleResultSchema();
+  assert.equal(schema, roleResultSchema());
+  assert.equal(Object.isFrozen(schema), true);
+  assert.equal(Object.isFrozen(schema.required), true);
+  assert.equal(Object.isFrozen(schema.properties), true);
+  assert.equal(Object.isFrozen(schema.properties.status), true);
+  assert.equal(Object.isFrozen(schema.properties.status.enum), true);
+  assert.equal(Object.isFrozen(schema.properties.verdict.anyOf), true);
+  assert.equal(Object.isFrozen(schema.properties.usage.anyOf), true);
+  assert.equal(Object.isFrozen(schema.properties.usage.anyOf[1]), true);
+  assert.equal(Object.isFrozen(schema.properties.usage.anyOf[1].properties), true);
+  assert.throws(() => { schema.required.push('extra'); }, TypeError);
+  assert.throws(() => { schema.properties.status.enum.push('nope'); }, TypeError);
+  assert.throws(() => { schema.properties.extra = { type: 'string' }; }, TypeError);
+
+  assert.equal(Object.getPrototypeOf(ROLE_PROMPTS), null);
+  assert.equal(Object.isFrozen(ROLE_PROMPTS), true);
+  assert.equal(Object.hasOwn(ROLE_PROMPTS, 'toString'), false);
+  assert.equal(Object.hasOwn(ROLE_PROMPTS, 'constructor'), false);
+  assert.equal(ROLE_PROMPTS.toString, undefined);
+  assert.equal(ROLE_PROMPTS.hasOwnProperty, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(ROLE_PROMPTS, 'implementer'), true);
+  assert.equal(typeof ROLE_PROMPTS.implementer, 'string');
+  assert.equal(typeof ROLE_PROMPTS.reviewer, 'string');
+  assert.equal(typeof ROLE_PROMPTS.fixer, 'string');
+  assert.match(ROLE_PROMPTS.implementer, /RoleResult/);
+  assert.throws(() => { ROLE_PROMPTS.implementer = 'mutated'; }, TypeError);
+  assert.throws(() => { ROLE_PROMPTS.toString = 'x'; }, TypeError);
+});
+
+test('roleResultContract rejects sparse required arrays and throwing index getters', () => {
+  const props = { runId: { type: 'string' }, status: { type: 'number' } };
+  const sparse = ['status'];
+  sparse.length = 3;
+  const sparseText = contractOf({ required: sparse, properties: props });
+  assert.equal(sparseText.includes('runId (string)'), true);
+  assert.equal(sparseText.includes('status (number)'), true);
+
+  const hole = [];
+  hole[0] = 'runId';
+  hole[2] = 'status';
+  const holeText = contractOf({ required: hole, properties: props });
+  assert.equal(holeText.includes('runId (string)'), true);
+  assert.equal(holeText.includes('status (number)'), true);
+
+  const throwing = ['runId', 'status'];
+  Object.defineProperty(throwing, '1', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new TypeError('required index'); },
+  });
+  assert.doesNotThrow(() => contractOf({ required: throwing, properties: props }));
+  const thrownText = contractOf({ required: throwing, properties: props });
+  assert.equal(thrownText.includes('runId (string)'), true);
+  assert.equal(thrownText.includes('status (number)'), true);
+
+  const huge = ['runId'];
+  huge.length = 1_000_000_000;
+  const hugeText = contractOf({ required: huge, properties: props });
+  assert.equal(hugeText.includes('runId (string)'), true);
+  assert.equal(hugeText.includes('status (number)'), true);
+
+  const inherited = [];
+  const proto = Object.create(Array.prototype);
+  Object.defineProperty(proto, '0', { value: 'runId', enumerable: true, configurable: true });
+  Object.setPrototypeOf(inherited, proto);
+  inherited.length = 1;
+  const inheritedText = contractOf({ required: inherited, properties: props });
+  assert.equal(inheritedText.includes('runId (string)'), true);
+  assert.equal(inheritedText.includes('status (number)'), true);
+});
+
+test('schemaTypeText guards sparse and throwing enum and anyOf indexes', () => {
+  const sparseEnum = ['ok'];
+  sparseEnum.length = 2;
+  const throwingEnum = ['ok', 'error'];
+  Object.defineProperty(throwingEnum, '0', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new TypeError('enum index'); },
+  });
+  const hugeEnum = ['ok'];
+  hugeEnum.length = 1_000_000_000;
+  const sparseAny = [{ type: 'string' }];
+  sparseAny.length = 2;
+  const throwingAny = [{ type: 'boolean' }, { type: 'null' }];
+  Object.defineProperty(throwingAny, '1', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new TypeError('anyOf index'); },
+  });
+  const brokenEnum = ['ok', 'error'];
+  Object.defineProperty(brokenEnum, Symbol.iterator, { value() { throw new TypeError('enum iter'); } });
+
+  const text = contractOf({
+    required: ['sparse', 'throwing', 'huge', 'anySparse', 'anyThrow', 'broken', 'dense'],
+    properties: {
+      sparse: { enum: sparseEnum },
+      throwing: { enum: throwingEnum },
+      huge: { enum: hugeEnum },
+      anySparse: { anyOf: sparseAny },
+      anyThrow: { anyOf: throwingAny },
+      broken: { enum: brokenEnum },
+      dense: { enum: ['ok', 'error'] },
+    },
+  });
+  assert.equal(text.includes('sparse (unknown)'), true);
+  assert.equal(text.includes('throwing (unknown)'), true);
+  assert.equal(text.includes('huge (unknown)'), true);
+  assert.equal(text.includes('anySparse (unknown)'), true);
+  assert.equal(text.includes('anyThrow (unknown)'), true);
+  assert.equal(text.includes('broken ("ok" | "error")'), true);
+  assert.equal(text.includes('dense ("ok" | "error")'), true);
+
+  const nullEnum = Object.assign(Object.create(null), { enum: ['ok'] });
+  Object.setPrototypeOf(nullEnum.enum, null);
+  assert.equal(contractOf({ required: ['a'], properties: { a: nullEnum } }).includes('a ("ok")'), true);
+});
+
+test('selectClaimIssueNumber ignores sparse holes, throwing indexes, broken iterators, and inherited indexes', () => {
+  const claim = (id, issue) => ({ kind: 'claim', id, body: { issue } });
+  const lookup = (rows) => selectClaimIssueNumber(rows, () => false);
+
+  const sparse = [];
+  sparse[2] = claim('later', 4);
+  assert.equal(lookup(sparse), 4);
+
+  const throwing = [];
+  Object.defineProperty(throwing, '0', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new TypeError('row index'); },
+  });
+  throwing[1] = claim('ok', 5);
+  assert.equal(lookup(throwing), 5);
+
+  const broken = [claim('ok', 8)];
+  Object.defineProperty(broken, Symbol.iterator, {
+    value() { throw new TypeError('rows iterator'); },
+  });
+  assert.equal(lookup(broken), 8);
+
+  const inherited = [];
+  const proto = Object.create(Array.prototype);
+  Object.defineProperty(proto, '0', {
+    value: claim('leak', 3),
+    enumerable: true,
+    configurable: true,
+  });
+  Object.setPrototypeOf(inherited, proto);
+  inherited.length = 1;
+  assert.equal(lookup(inherited), null);
+
+  const huge = [];
+  huge[0] = claim('huge', 2);
+  huge.length = 1_000_000_000;
+  assert.equal(lookup(huge), 2);
+
+  const nullRow = Object.assign(Object.create(null), {
+    kind: 'claim',
+    id: 'np',
+    body: Object.assign(Object.create(null), { issue: 9 }),
+  });
+  assert.equal(lookup([nullRow, Symbol('row')]), 9);
+  assert.equal(selectClaimIssueNumber(Object.create(null), () => false), null);
+  assert.equal(selectClaimIssueNumber([claim('sym', 1)], Symbol('applied')), null);
+
+  const lengthThrow = new Proxy([claim('len', 6)], {
+    get(target, prop, receiver) {
+      if (prop === 'length') throw new TypeError('length');
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  assert.equal(lookup(lengthThrow), 6);
+});
+
+test('runLoop guards throwing ctx accessors, frozen usagePauseAt, null-prototype ctx, and hostile stdout', async (t) => {
+  const layout = layoutFor(t);
+  const hooks = { called: false, async beforeSwitch() { hooks.called = true; } };
+  const seen = [];
+  const dispatch = {
+    forge: {
+      getIssue: async () => ({}),
+      findPullRequestForBranch: async () => null,
+      createPullRequest: async () => ({}),
+      listOpenIssues: async () => { throw new TypeError('poll list'); },
+    },
+    git: { ensureWorktree: async (issue) => { seen.push(issue); return ''; }, pushBranch: async () => {} },
+    spawn: () => ({}),
+    native: { run: async () => ({}) },
+    upgradeHooks: hooks,
+    upgradeForge: { defaultBranchHead: async () => { throw new TypeError('head'); } },
+  };
+
+  for (const key of ['settings', 'upgradeHooks', 'upgradeForge', 'forge', 'git', 'spawn', 'native', 'usagePauseAt', 'usagePaused', 'stdout']) {
+    const ctx = baseCtx(layout, { ...dispatch });
+    Object.defineProperty(ctx, key, {
+      configurable: true,
+      enumerable: true,
+      get() { throw new TypeError(key); },
+    });
+    const code = await runLoop(ctx);
+    assert.equal(code === 0 || code === CONFIG_REFUSAL, true, `throwing ${key} returned ${code}`);
+  }
+  assert.equal(hooks.called, false);
+  assert.deepEqual(seen, []);
+
+  const frozenAt = baseCtx(layout, {
+    stdout: { write() { return true; } },
+  });
+  Object.defineProperty(frozenAt, 'usagePauseAt', {
+    value: new Date(NaN),
+    writable: false,
+    configurable: false,
+  });
+  assert.equal(await runLoop(frozenAt), 0);
+
+  const sealed = baseCtx(layout);
+  sealed.settings.limits.implementerAttempts = 3;
+  sealed.settings.merge.silentPaths = ['docs/**'];
+  const hostileDate = new Date();
+  Object.defineProperty(hostileDate, 'getTime', {
+    value() { throw new TypeError('getTime'); },
+  });
+  sealed.usagePauseAt = hostileDate;
+  Object.freeze(sealed);
+  assert.equal(await runLoop(sealed), 0);
+
+  const nullCtx = Object.assign(Object.create(null), baseCtx(layout, {
+    settings: Object.assign(Object.create(null), structuredClone(SETTINGS)),
+    stdout: { write() { return true; } },
+  }));
+  assert.equal(await runLoop(nullCtx), 0);
+  assert.equal(await runLoop(Object.create(null)), CONFIG_REFUSAL);
+
+  const inheritedFollow = baseCtx(layout, { upgradeHooks: hooks, upgradeForge: {} });
+  const upgrade = Object.create({ follow: true });
+  inheritedFollow.settings.upgrade = upgrade;
+  assert.equal(await runLoop(inheritedFollow), 0);
+  assert.equal(hooks.called, false);
+
+  const inheritedCtx = Object.assign(Object.create({
+    forge: dispatch.forge,
+    git: dispatch.git,
+    spawn: dispatch.spawn,
+    native: dispatch.native,
+  }), baseCtx(layout));
+  assert.equal(await runLoop(inheritedCtx), CONFIG_REFUSAL);
+  assert.deepEqual(seen, []);
+
+  const lines = [];
+  const originalWrite = process.stdout.write;
+  process.stdout.write = function write(chunk, encoding, cb) {
+    lines.push(String(chunk));
+    if (typeof encoding === 'function') encoding();
+    if (typeof cb === 'function') cb();
+    return true;
+  };
+  try {
+    const throwingWrite = {};
+    Object.defineProperty(throwingWrite, 'write', {
+      enumerable: true,
+      get() { throw new TypeError('write getter'); },
+    });
+    assert.equal(await runLoop(baseCtx(layout, { stdout: throwingWrite })), 0);
+    const throwingCall = {
+      write() { throw new TypeError('write call'); },
+    };
+    assert.equal(await runLoop(baseCtx(layout, { stdout: throwingCall })), 0);
+    const setterCtx = baseCtx(layout);
+    Object.defineProperty(setterCtx, 'usagePaused', {
+      configurable: true,
+      enumerable: true,
+      get() { return Object.freeze({ value: false }); },
+      set() { throw new TypeError('usagePaused setter'); },
+    });
+    assert.equal(await runLoop(setterCtx), 0);
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+  assert.ok(lines.length >= 1);
 });
 
 test('runLoop does not call runImplementerPullRequest for non-positive-safe-integer claim issues', async (t) => {
