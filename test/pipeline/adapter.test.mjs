@@ -987,3 +987,289 @@ test('createAdapter and run reject malformed deps and requests without timer lea
   assert.equal(hugeResult.status, 'ok');
   assert.equal(killed, false);
 });
+
+function throwingGetter(message = 'boom') {
+  return { get() { throw new TypeError(message); } };
+}
+
+test('appendCaptured ignores Object.create(null), Symbol, and throwing chunk conversions', () => {
+  assert.equal(appendCaptured('ab', Object.create(null)), 'ab');
+  assert.equal(appendCaptured('ab', Symbol.iterator), 'ab');
+  const hostile = { toString() { throw new TypeError('nope'); }, valueOf() { throw new TypeError('nope'); } };
+  assert.equal(appendCaptured(hostile, hostile), '');
+});
+
+test('validateRoleResult rejects sparse arrays, inherited fields, and throwing getters', () => {
+  assert.equal(validateRoleResult(validResult({ artifacts: new Array(2) })), false);
+  assert.equal(validateRoleResult(validResult({ evidence: new Array(2) })), false);
+  const hole = ['ok'];
+  hole.length = 3;
+  assert.equal(validateRoleResult(validResult({ artifacts: hole })), false);
+  const huge = [];
+  huge.length = 1_000_000_000;
+  assert.equal(validateRoleResult(validResult({ artifacts: huge })), false);
+  assert.equal(validateRoleResult(validResult({ evidence: huge })), false);
+
+  for (const key of ['runId', 'status', 'verdict', 'head', 'artifacts', 'evidence', 'usage']) {
+    const value = validResult();
+    Object.defineProperty(value, key, throwingGetter(key));
+    assert.equal(validateRoleResult(value), false, key);
+    assert.doesNotThrow(() => validateRoleResult(value), key);
+  }
+  const artifacts = ['ok'];
+  Object.defineProperty(artifacts, '0', throwingGetter('artifact'));
+  assert.equal(validateRoleResult(validResult({ artifacts })), false);
+  const usage = { input: 1, output: 2, parseOk: true };
+  Object.defineProperty(usage, 'input', throwingGetter('input'));
+  assert.equal(validateRoleResult(validResult({ usage })), false);
+
+  Object.defineProperty(Object.prototype, 'runId', { value: 'inherited', configurable: true });
+  try {
+    const inherited = validResult();
+    delete inherited.runId;
+    assert.equal(validateRoleResult(inherited), false);
+  } finally {
+    delete Object.prototype.runId;
+  }
+  assert.equal(validateRoleResult(validResult({ artifacts: ['ok'], evidence: ['seen'] })), true);
+});
+
+test('assertDispatchTarget guards throwing getters, inherited overrides, Symbol, and null-prototype rows', () => {
+  const settings = structuredClone(BASE_SETTINGS);
+  Object.defineProperty(settings, 'roles', throwingGetter('roles'));
+  const rolesErr = throwsNoTypeError(() => assertDispatchTarget(settings, 'implementer'));
+  assert.match(rolesErr.message, /unknown role/);
+
+  const rowSettings = structuredClone(BASE_SETTINGS);
+  Object.defineProperty(rowSettings.roles, 'implementer', throwingGetter('row'));
+  const rowErr = throwsNoTypeError(() => assertDispatchTarget(rowSettings, 'implementer'));
+  assert.match(rowErr.message, /unknown role/);
+
+  const modeSettings = structuredClone(BASE_SETTINGS);
+  Object.defineProperty(modeSettings.roles.implementer, 'mode', throwingGetter('mode'));
+  const modeErr = throwsNoTypeError(() => assertDispatchTarget(modeSettings, 'implementer'));
+  assert.match(modeErr.message, /is not dispatch/);
+
+  const harnessSettings = structuredClone(BASE_SETTINGS);
+  Object.defineProperty(harnessSettings.roles.implementer, 'harness', throwingGetter('harness'));
+  const harnessErr = throwsNoTypeError(() => assertDispatchTarget(harnessSettings, 'implementer'));
+  assert.match(harnessErr.message, /requires a harness/);
+
+  const attempt = {};
+  Object.defineProperty(attempt, 'model', throwingGetter('model'));
+  const attemptErr = throwsNoTypeError(() => assertDispatchTarget(BASE_SETTINGS, 'implementer', attempt));
+  assert.match(attemptErr.message, /invalid dispatch attempt/);
+
+  const inheritedAttempt = Object.create({ harness: 'codex', model: 'other' });
+  assert.deepEqual(assertDispatchTarget(BASE_SETTINGS, 'implementer', inheritedAttempt), {
+    harness: 'grok',
+    model: 'composer-2.5',
+  });
+
+  const nullRow = Object.assign(Object.create(null), {
+    mode: 'dispatch',
+    harness: 'grok',
+    model: 'composer-2.5',
+  });
+  const nullRoles = Object.assign(Object.create(null), { implementer: nullRow });
+  assert.deepEqual(assertDispatchTarget(Object.assign(Object.create(null), { roles: nullRoles }), 'implementer'), {
+    harness: 'grok',
+    model: 'composer-2.5',
+  });
+  const symbolRole = throwsNoTypeError(() => assertDispatchTarget(BASE_SETTINGS, Symbol('implementer')));
+  assert.match(symbolRole.message, /unknown role/);
+  assert.doesNotMatch(symbolRole.message, /Cannot convert/);
+});
+
+test('clipRedacted ignores throwing text and non-positive max without slice surprises', () => {
+  const throwing = { toString() { throw new TypeError('text'); }, valueOf() { throw new TypeError('text'); } };
+  const tokenText = '  ' + 'tok' + 'en=' + 'hunter2  ';
+  const passwordText = 'pass' + 'word=' + 'hunter2 tail';
+  assert.equal(clipRedacted(throwing, 10), '');
+  assert.equal(clipRedacted(Symbol('label'), -0), '');
+  assert.equal(clipRedacted(tokenText, -0), '');
+  assert.equal(clipRedacted(tokenText, 0), '');
+  assert.equal(clipRedacted(passwordText, 4), 'tail');
+  assert.equal(throwsNoTypeError(() => clipRedacted(Object.create(null), Object.create(null))), null);
+});
+
+test('createAdapter and run guard throwing getters, inherited methods, sparse safetyPaths, NUL, Symbol, and non-Error throws', async () => {
+  const worktree = await makeWorktree();
+  const native = { run: async () => validResult() };
+  const spawn = mockSpawn(async (ctx) => {
+    ctx.emitStdout(JSON.stringify(validResult()));
+    return { code: 0 };
+  });
+
+  const throwingSpawn = {};
+  Object.defineProperty(throwingSpawn, 'spawn', throwingGetter('spawn'));
+  throwingSpawn.settings = BASE_SETTINGS;
+  throwingSpawn.native = native;
+  const spawnErr = throwsNoTypeError(() => createAdapter(throwingSpawn));
+  assert.match(spawnErr.message, /requires spawn/);
+
+  const inheritedSpawn = Object.create({ spawn });
+  inheritedSpawn.settings = BASE_SETTINGS;
+  inheritedSpawn.native = native;
+  const inheritedErr = throwsNoTypeError(() => createAdapter(inheritedSpawn));
+  assert.match(inheritedErr.message, /requires spawn/);
+
+  const throwingRun = {};
+  Object.defineProperty(throwingRun, 'run', throwingGetter('run'));
+  const runErr = throwsNoTypeError(() => createAdapter({ settings: BASE_SETTINGS, native: throwingRun, spawn }));
+  assert.match(runErr.message, /native\.run/);
+
+  const inheritedNative = Object.create({ run: async () => validResult() });
+  const inheritedNativeErr = throwsNoTypeError(() => createAdapter({
+    settings: BASE_SETTINGS,
+    native: inheritedNative,
+    spawn,
+  }));
+  assert.match(inheritedNativeErr.message, /native\.run/);
+
+  let nativeCalls = 0;
+  const nativeAdapter = createAdapter({
+    settings: {
+      ...BASE_SETTINGS,
+      roles: {
+        ...BASE_SETTINGS.roles,
+        implementer: Object.create({ mode: 'native', harness: 'grok', model: 'composer-2.5' }),
+      },
+    },
+    native: { run: async () => { nativeCalls += 1; return validResult(); } },
+    spawn,
+  });
+  await assert.rejects(() => nativeAdapter.run(defaultRequest(worktree)), /is not dispatch|unknown role/);
+  assert.equal(nativeCalls, 0);
+
+  const adapter = createAdapter({ settings: BASE_SETTINGS, native, spawn, grokCommand: 'grok' });
+  const request = defaultRequest(worktree);
+  Object.defineProperty(request, 'prompt', throwingGetter('prompt'));
+  await assert.rejects(() => adapter.run(request), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /prompt must be a string/);
+    return true;
+  });
+  const roleRequest = defaultRequest(worktree, { role: Symbol('implementer') });
+  await assert.rejects(() => adapter.run(roleRequest), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /unknown role/);
+    assert.doesNotMatch(err.message, /Cannot convert/);
+    return true;
+  });
+  await assert.rejects(() => adapter.run(defaultRequest(worktree, { role: Object.create(null) })), /unknown role/);
+
+  const inheritedPrompt = Object.create({ prompt: 'inherited', worktree, timeoutMs: 30, maxTurns: 1, role: 'implementer' });
+  await assert.rejects(() => adapter.run(inheritedPrompt), /prompt must be a string/);
+
+  const nullProtoSettings = Object.assign(Object.create(null), {
+    roles: Object.assign(Object.create(null), {
+      implementer: { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' },
+    }),
+    merge: Object.assign(Object.create(null), { safetyPaths: ['docs/design/v2.md', 1, 'docs/other.md'] }),
+  });
+  let denyArgs;
+  const nullProtoAdapter = createAdapter({
+    settings: nullProtoSettings,
+    native,
+    spawn: mockSpawn(async (ctx) => {
+      denyArgs = ctx.args;
+      ctx.emitStdout(JSON.stringify(validResult()));
+      return { code: 0 };
+    }),
+    grokCommand: 'grok',
+  });
+  const nullProtoResult = await nullProtoAdapter.run(defaultRequest(worktree));
+  assert.equal(nullProtoResult.status, 'ok');
+  assert.ok(denyArgs.includes('docs/design/v2.md'));
+  assert.ok(denyArgs.includes('docs/other.md'));
+
+  const sparseSettings = structuredClone(BASE_SETTINGS);
+  const sparsePaths = [];
+  sparsePaths.length = 1_000_000_000;
+  sparsePaths[0] = 'docs/design/v2.md';
+  sparseSettings.merge.safetyPaths = sparsePaths;
+  let sparseDeny;
+  const sparseAdapter = createAdapter({
+    settings: sparseSettings,
+    native,
+    spawn: mockSpawn(async (ctx) => {
+      sparseDeny = ctx.args;
+      ctx.emitStdout(JSON.stringify(validResult()));
+      return { code: 0 };
+    }),
+    grokCommand: 'grok',
+  });
+  const sparseResult = await sparseAdapter.run(defaultRequest(worktree));
+  assert.equal(sparseResult.status, 'ok');
+  assert.equal(sparseDeny[sparseDeny.indexOf('--deny') + 1], 'docs/design/v2.md');
+
+  const nulSettings = structuredClone(BASE_SETTINGS);
+  nulSettings.merge.safetyPaths = ['docs/design/v2.md', 'bad\0path'];
+  const nulAdapter = createAdapter({
+    settings: nulSettings,
+    native,
+    spawn,
+    grokCommand: 'grok',
+  });
+  await assert.rejects(() => nulAdapter.run(defaultRequest(worktree)), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /NUL|safetyPaths/);
+    return true;
+  });
+
+  const boomPaths = ['docs/design/v2.md'];
+  Object.defineProperty(boomPaths, '1', throwingGetter('path'));
+  const boomSettings = structuredClone(BASE_SETTINGS);
+  boomSettings.merge.safetyPaths = boomPaths;
+  const boomAdapter = createAdapter({ settings: boomSettings, native, spawn, grokCommand: 'grok' });
+  await assert.rejects(() => boomAdapter.run(defaultRequest(worktree)), (err) => {
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /safetyPaths/);
+    assert.doesNotMatch(err.message, /Cannot convert/);
+    return true;
+  });
+
+  const constructorSettings = structuredClone(BASE_SETTINGS);
+  constructorSettings.roles.constructor = { mode: 'dispatch', harness: 'grok', model: 'composer-2.5' };
+  const constructorAdapter = createAdapter({
+    settings: constructorSettings,
+    native,
+    spawn,
+    grokCommand: 'grok',
+  });
+  await assert.rejects(
+    () => constructorAdapter.run(defaultRequest(worktree, { role: 'constructor' })),
+    /unknown role/,
+  );
+
+  const before = activeTimeouts();
+  const symbolSpawn = createAdapter({
+    settings: BASE_SETTINGS,
+    native,
+    spawn: () => { throw Symbol('nope'); },
+    grokCommand: 'grok',
+  });
+  await assert.rejects(() => symbolSpawn.run(defaultRequest(worktree, { timeoutMs: 60_000 })), (err) => {
+    assert.equal(err instanceof Error, true);
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /Symbol\(nope\)/);
+    return true;
+  });
+  const stringNative = createAdapter({
+    settings: {
+      ...BASE_SETTINGS,
+      roles: { ...BASE_SETTINGS.roles, implementer: { mode: 'native' } },
+    },
+    native: { run: async () => { throw 'boom'; } },
+    spawn,
+  });
+  await assert.rejects(() => stringNative.run(defaultRequest(worktree)), (err) => {
+    assert.equal(err instanceof Error, true);
+    assert.equal(err instanceof TypeError, false);
+    assert.match(err.message, /boom/);
+    return true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(activeTimeouts(), before);
+});
