@@ -17,6 +17,7 @@ import {
   runReviewerPullRequest,
 } from '../../runtime/pipeline.ts';
 import { reviewFailCount } from '../../runtime/pipeline/journal.ts';
+import { DEFAULT_IMPLEMENTER_ATTEMPTS } from '../../runtime/pipeline/doctor.ts';
 
 const SETTINGS = {
   version: 1,
@@ -525,4 +526,245 @@ test('implementerFailBody omits whitespace-only detail', () => {
   assert.equal('detail' in implementerFailBody(1, { ...base, detail: '' }), false);
   assert.equal('detail' in implementerFailBody(1, { ...base, detail: '  \t\n  ' }), false);
   assert.equal(implementerFailBody(1, { ...base, detail: 'boom' }).detail, 'boom');
+});
+
+function throwingGet(target, key) {
+  Object.defineProperty(target, key, {
+    configurable: true,
+    enumerable: true,
+    get() { throw new TypeError(`throwing ${key}`); },
+  });
+  return target;
+}
+
+function reviewEdge(t, issueNumber) {
+  const layout = pinLayout(t);
+  const worktree = join(layout.workspace, 'wt', String(issueNumber));
+  mkdirSync(worktree, { recursive: true });
+  const calls = { find: 0, issue: 0, ensure: 0, checkout: 0, run: 0, comment: 0 };
+  const settings = {
+    ...SETTINGS,
+    limits: { ...SETTINGS.limits, implementerAttempts: DEFAULT_IMPLEMENTER_ATTEMPTS },
+    roles: { ...SETTINGS.roles, reviewer: { mode: 'native' } },
+  };
+  const ctx = {
+    ...layout,
+    settings,
+    forge: {
+      findPullRequestForBranch: async () => {
+        calls.find += 1;
+        return { number: 1, headSha: IMPLEMENTER_HEAD };
+      },
+      getIssue: async () => {
+        calls.issue += 1;
+        return { number: issueNumber, body: 'Review me', labels: [] };
+      },
+      addComment: async () => { calls.comment += 1; },
+      addLabels: async () => {},
+    },
+    git: {
+      ensureWorktree: async () => { calls.ensure += 1; return worktree; },
+      checkoutHead: async () => { calls.checkout += 1; },
+    },
+    spawn: () => { throw new Error('must not spawn'); },
+    native: {
+      run: async () => {
+        calls.run += 1;
+        return {
+          status: 'ok',
+          verdict: 'pass',
+          runId: 'rev-edge',
+          head: IMPLEMENTER_HEAD,
+          artifacts: [],
+          evidence: [],
+          usage: null,
+        };
+      },
+    },
+  };
+  return { layout, worktree, calls, ctx, issueNumber, settings };
+}
+
+test('reviewer skips inherited ctx fields and accepts a null-prototype ctx', async (t) => {
+  const edge = reviewEdge(t, 260);
+  let inheritedReads = 0;
+  const inherited = Object.create({
+    get workspace() { inheritedReads += 1; return edge.layout.workspace; },
+    get forge() { inheritedReads += 1; throw new TypeError('inherited forge'); },
+    get git() { inheritedReads += 1; throw new TypeError('inherited git'); },
+    get settings() { inheritedReads += 1; return edge.settings; },
+    get native() { inheritedReads += 1; return edge.ctx.native; },
+    get spawn() { inheritedReads += 1; return edge.ctx.spawn; },
+    get parentEnv() { inheritedReads += 1; return { LEAK: 'inherited' }; },
+  });
+  await runReviewerPullRequest(inherited, 260);
+  assert.equal(inheritedReads, 0);
+  assert.equal(edge.calls.find, 0);
+
+  for (const key of ['workspace', 'forge', 'git', 'settings', 'native', 'spawn']) {
+    const hostile = { ...edge.ctx };
+    throwingGet(hostile, key);
+    await runReviewerPullRequest(hostile, edge.issueNumber);
+  }
+  const limits = { ...edge.settings.limits };
+  throwingGet(limits, 'reviewTimeoutMs');
+  const settings = { ...edge.settings, limits };
+  throwingGet(settings, 'limits');
+  await runReviewerPullRequest({ ...edge.ctx, settings }, edge.issueNumber);
+  assert.equal(edge.calls.find, 2);
+  assert.equal(edge.calls.run, 0);
+
+  const nullCtx = Object.create(null);
+  nullCtx.workspace = edge.layout.workspace;
+  nullCtx.settings = edge.settings;
+  nullCtx.forge = edge.ctx.forge;
+  nullCtx.git = edge.ctx.git;
+  nullCtx.spawn = edge.ctx.spawn;
+  nullCtx.native = edge.ctx.native;
+  await runReviewerPullRequest(nullCtx, edge.issueNumber);
+  assert.equal(edge.calls.run, 1);
+  assert.equal(openInbox(edge.layout.workspace).row(reviewJournalId(IMPLEMENTER_HEAD)).body.verdict, 'pass');
+});
+
+test('reviewer rejects Symbol, null-prototype, NUL, and non-function inputs', { timeout: 2000 }, async (t) => {
+  const edge = reviewEdge(t, 261);
+  for (const issueNumber of [Symbol('261'), Object.create(null), Number.NaN, 0]) {
+    await runReviewerPullRequest(edge.ctx, issueNumber);
+  }
+  for (const workspace of ['', '   ', `${edge.layout.workspace}\0`, Symbol('ws')]) {
+    await runReviewerPullRequest({ ...edge.ctx, workspace }, edge.issueNumber);
+  }
+  assert.equal(edge.calls.find, 0);
+
+  for (const key of ['findPullRequestForBranch', 'getIssue']) {
+    const forge = { ...edge.ctx.forge, [key]: null };
+    await runReviewerPullRequest({ ...edge.ctx, forge }, edge.issueNumber);
+    throwingGet(forge, key);
+    await runReviewerPullRequest({ ...edge.ctx, forge }, edge.issueNumber);
+  }
+  for (const key of ['ensureWorktree', 'checkoutHead']) {
+    const git = { ...edge.ctx.git, [key]: 'nope' };
+    await runReviewerPullRequest({ ...edge.ctx, git }, edge.issueNumber);
+    throwingGet(git, key);
+    await runReviewerPullRequest({ ...edge.ctx, git }, edge.issueNumber);
+  }
+  assert.equal(edge.calls.ensure, 0);
+
+  const sparse = [];
+  sparse.length = 2 ** 32 - 1;
+  sparse.headSha = IMPLEMENTER_HEAD;
+  const badHeads = [
+    null,
+    Symbol('pr'),
+    sparse,
+    Object.create({ headSha: IMPLEMENTER_HEAD }),
+    { headSha: Symbol('sha') },
+    { headSha: Object.create(null) },
+    { headSha: '' },
+    { headSha: ` ${IMPLEMENTER_HEAD}\0` },
+    throwingGet({}, 'headSha'),
+  ];
+  for (const result of badHeads) {
+    edge.ctx.forge.findPullRequestForBranch = async () => result;
+    await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  }
+  assert.equal(edge.calls.issue, 0);
+
+  const ok = Object.create(null);
+  ok.headSha = `  ${IMPLEMENTER_HEAD}  `;
+  edge.ctx.forge.findPullRequestForBranch = async () => ok;
+  edge.ctx.git.ensureWorktree = async () => { edge.calls.ensure += 1; return Symbol('wt'); };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  edge.ctx.git.ensureWorktree = async () => { edge.calls.ensure += 1; return Object.create(null); };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  edge.ctx.git.ensureWorktree = async () => { edge.calls.ensure += 1; return `${edge.worktree}\0`; };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  assert.equal(edge.calls.checkout, 0);
+  assert.equal(edge.calls.ensure, 3);
+});
+
+test('reviewer falls back on hostile implementerAttempts and skips hostile review limits', async (t) => {
+  const edge = reviewEdge(t, 262);
+  const limits = Object.create({ implementerAttempts: 1, reviewTimeoutMs: 50, maxTurns: 1 });
+  for (const [key, value] of Object.entries(edge.settings.limits)) {
+    if (key !== 'implementerAttempts') limits[key] = value;
+  }
+  edge.ctx.settings = { ...edge.settings, limits };
+  edge.ctx.native = {
+    run: async () => {
+      edge.calls.run += 1;
+      return { status: 'error', runId: 'rev', verdict: null, head: null, artifacts: [], evidence: [], usage: null };
+    },
+  };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  assert.equal(edge.calls.run, 1);
+  assert.equal(openInbox(edge.layout.workspace).row(`block:review:${IMPLEMENTER_HEAD}`), undefined);
+
+  const throwingAttempts = { ...edge.settings.limits };
+  throwingGet(throwingAttempts, 'implementerAttempts');
+  edge.ctx.settings = { ...edge.settings, limits: throwingAttempts };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  assert.equal(edge.calls.run, 2);
+  assert.equal(openInbox(edge.layout.workspace).row(`block:review:${IMPLEMENTER_HEAD}`), undefined);
+
+  const ensured = edge.calls.ensure;
+  for (const reviewTimeoutMs of [Symbol('ms'), Object.create(null), 0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    edge.ctx.settings = { ...edge.settings, limits: { ...edge.settings.limits, reviewTimeoutMs } };
+    await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  }
+  const hostile = { ...edge.settings.limits };
+  throwingGet(hostile, 'maxTurns');
+  edge.ctx.settings = { ...edge.settings, limits: hostile };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  const inherited = Object.create({ maxTurns: 2, reviewTimeoutMs: 1000 });
+  Object.assign(inherited, edge.settings.limits);
+  delete inherited.maxTurns;
+  delete inherited.reviewTimeoutMs;
+  edge.ctx.settings = { ...edge.settings, limits: inherited };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  assert.equal(edge.calls.ensure, ensured);
+});
+
+test('reviewer guards inherited, throwing, Symbol, and null-prototype adapter results', async (t) => {
+  const edge = reviewEdge(t, 263);
+  edge.ctx.settings = {
+    ...edge.settings,
+    limits: { ...edge.settings.limits, implementerAttempts: 10 },
+  };
+  edge.ctx.native = {
+    run: async () => Object.create({ status: 'ok', verdict: 'pass', runId: 'inherited', head: IMPLEMENTER_HEAD }),
+  };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  const fail = openInbox(edge.layout.workspace).row(`review:fail:${IMPLEMENTER_HEAD}:1`);
+  assert.equal(fail.body.status, 'error');
+  assert.equal(fail.body.head, IMPLEMENTER_HEAD);
+  assert.equal(openInbox(edge.layout.workspace).row(reviewJournalId(IMPLEMENTER_HEAD)), undefined);
+
+  const throwing = { status: 'ok', runId: 'throw-verdict' };
+  throwingGet(throwing, 'verdict');
+  throwingGet(throwing, 'usage');
+  edge.ctx.native = { run: async () => throwing };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  assert.equal(openInbox(edge.layout.workspace).row(`review:fail:${IMPLEMENTER_HEAD}:2`).body.status, 'ok');
+
+  edge.ctx.native = { run: async () => Symbol('result') };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  assert.equal(openInbox(edge.layout.workspace).row(`review:fail:${IMPLEMENTER_HEAD}:3`).body.status, 'error');
+
+  const ok = Object.create(null);
+  ok.status = 'ok';
+  ok.verdict = 'pass';
+  ok.runId = 'null-review';
+  ok.head = IMPLEMENTER_HEAD;
+  ok.usage = Object.create(null);
+  ok.usage.input = 3;
+  ok.usage.output = 4;
+  ok.usage.parseOk = true;
+  edge.ctx.native = { run: async () => ok };
+  await runReviewerPullRequest(edge.ctx, edge.issueNumber);
+  const review = openInbox(edge.layout.workspace).row(reviewJournalId(IMPLEMENTER_HEAD));
+  assert.equal(review.body.verdict, 'pass');
+  assert.equal(review.body.runId, 'null-review');
+  assert.equal(review.body.usage.input, 3);
+  assert.equal(edge.calls.checkout, 4);
 });
