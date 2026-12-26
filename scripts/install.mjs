@@ -8,10 +8,11 @@ import { installSkill } from '../runtime/skill-install.ts';
 
 const root = resolve(import.meta.dirname, '..');
 export const skillSource = join(root, '.agents', 'skills', 'roundtable-work');
-export const harnessDirs = {
+// Null prototype so inherited keys (`toString`, `constructor`) cannot resolve as harness directories.
+export const harnessDirs = Object.freeze(Object.assign(Object.create(null), {
   claude: join('.claude', 'skills', 'roundtable-work'),
   codex: join('.agents', 'skills', 'roundtable-work'),
-};
+}));
 const DEPRECATED = 'DEPRECATED: --workspace-skill writes into the repository';
 const usage = `Usage: node scripts/install.mjs --target <repo> [--in-repo] [--skill-root <dir>] [--dry-run] [--json]
 
@@ -26,11 +27,214 @@ external project roots for the repository. Writes nothing into the repository.
   --routing          with --workspace-skill: routing table JSON; writes ${IN_REPO_DIR}/harness-candidates.json
 User-owned files in ${IN_REPO_DIR}/ are never overwritten.`;
 
+/** Format untrusted values, including Symbol and null-prototype objects, without throwing. */
+function describe(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value);
+    if (typeof value === 'symbol') return Symbol.prototype.toString.call(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (Array.isArray(value)) return 'array';
+    if (typeof value === 'number') {
+      if (Number.isNaN(value)) return 'NaN';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '-Infinity';
+      return String(value);
+    }
+    if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Reads `.message` without stringifying Symbol or invoking a throwing getter into an unhandled TypeError. */
+function errorMessage(err) {
+  try {
+    if (typeof err === 'string') return err;
+    if (typeof err === 'symbol') return Symbol.prototype.toString.call(err);
+    if (err !== null && typeof err === 'object') {
+      const message = err.message;
+      if (typeof message === 'string') return message;
+    }
+  } catch {
+    return 'unknown error';
+  }
+  return describe(err);
+}
+
+function isBlankOrNul(value) {
+  return value.trim().length === 0 || value.includes('\0');
+}
+
+/** Plain objects and null-prototype dictionaries. Arrays, Date, Map, and RegExp are not plain. */
+function isPlainObject(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function assertPlainObject(value, label) {
+  if (!isPlainObject(value)) throw new TypeError(`${label} must be a plain object, got ${describe(value)}`);
+  return value;
+}
+
+/** Own-property read. A throwing getter becomes a clear TypeError, never an unhandled throw. */
+function readOwn(record, key) {
+  try {
+    if (!Object.hasOwn(record, key)) return undefined;
+    return record[key];
+  } catch (err) {
+    throw new TypeError(`${key} is malformed (${errorMessage(err)})`);
+  }
+}
+
+function assertPathString(value, label) {
+  if (typeof value !== 'string' || isBlankOrNul(value)) {
+    throw new TypeError(`${label} must be a non-empty string without NUL bytes, got ${describe(value)}`);
+  }
+  return value.trim();
+}
+
+function isUsablePath(value) {
+  return typeof value === 'string' && !isBlankOrNul(value);
+}
+
+function assertCliString(value, flag) {
+  if (typeof value !== 'string' || isBlankOrNul(value)) {
+    throw new Error(`${flag} must be a non-blank string without NUL bytes`);
+  }
+  return value.trim();
+}
+
+function isKnownHarness(name) {
+  return typeof name === 'string' && Object.hasOwn(harnessDirs, name) && typeof harnessDirs[name] === 'string' && !isBlankOrNul(harnessDirs[name]);
+}
+
+function knownHarnessDir(name) {
+  if (!isKnownHarness(name)) {
+    throw new TypeError(`unknown harness: ${typeof name === 'string' ? name : describe(name)}; use claude and/or codex`);
+  }
+  return harnessDirs[name];
+}
+
+function assertDenseList(value, label) {
+  if (!Array.isArray(value)) throw new TypeError(`${label} must be an array, got ${describe(value)}`);
+  let length;
+  try {
+    length = value.length;
+  } catch (err) {
+    throw new TypeError(`${label} is malformed (${errorMessage(err)})`);
+  }
+  if (!Number.isInteger(length) || length < 0) throw new TypeError(`${label} is malformed (invalid length)`);
+  const items = [];
+  for (let i = 0; i < length; i++) {
+    try {
+      if (!Object.hasOwn(value, i)) throw new TypeError(`${label}[${i}] is missing (sparse array)`);
+      items.push(value[i]);
+    } catch (err) {
+      if (err instanceof TypeError && String(err.message).includes('sparse array')) throw err;
+      throw new TypeError(`${label}[${i}] is malformed (${errorMessage(err)})`);
+    }
+  }
+  return items;
+}
+
+function assertJsonValue(value, label, seen) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError(`${label} is not JSON-serializable (${describe(value)})`);
+    return;
+  }
+  if (typeof value !== 'object') throw new TypeError(`${label} is not JSON-serializable (${describe(value)})`);
+  if (seen.has(value)) throw new TypeError(`${label} is not JSON-serializable (circular)`);
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const items = assertDenseList(value, label);
+      items.forEach((item, index) => assertJsonValue(item, `${label}[${index}]`, seen));
+      return;
+    }
+    if (!isPlainObject(value)) throw new TypeError(`${label} is not JSON-serializable (${describe(value)})`);
+    let symbols;
+    try {
+      symbols = Object.getOwnPropertySymbols(value);
+    } catch (err) {
+      throw new TypeError(`${label} is malformed (${errorMessage(err)})`);
+    }
+    if (symbols.length) throw new TypeError(`${label} must not contain symbol keys`);
+    let keys;
+    try {
+      keys = Object.keys(value);
+    } catch (err) {
+      throw new TypeError(`${label} is malformed (${errorMessage(err)})`);
+    }
+    for (const key of keys) {
+      if (key.includes('\0')) throw new TypeError(`${label} keys must not contain NUL bytes`);
+      assertJsonValue(readOwn(value, key), `${label}.${key}`, seen);
+    }
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function serializeTable(table) {
+  if (!isPlainObject(table)) throw new TypeError(`candidates.table must be a plain object, got ${describe(table)}`);
+  assertJsonValue(table, 'candidates.table', new Set());
+  let text;
+  try {
+    text = JSON.stringify(table, null, 2);
+  } catch (err) {
+    throw new TypeError(`candidates.table is not JSON-serializable (${errorMessage(err)})`);
+  }
+  if (typeof text !== 'string') throw new TypeError('candidates.table is not JSON-serializable');
+  return `${text}\n`;
+}
+
+function normalizeCandidates(candidates) {
+  const record = assertPlainObject(candidates, 'candidates');
+  if (!Object.hasOwn(record, 'file')) throw new TypeError('candidates.file is required');
+  if (!Object.hasOwn(record, 'table')) throw new TypeError('candidates.table is required');
+  return {
+    op: 'write',
+    to: assertPathString(readOwn(record, 'file'), 'candidates.file'),
+    content: serializeTable(readOwn(record, 'table')),
+  };
+}
+
+function normalizeAction(action, index) {
+  const record = assertPlainObject(action, `actions[${index}]`);
+  const op = readOwn(record, 'op');
+  if (typeof op !== 'string' || isBlankOrNul(op)) {
+    throw new TypeError(`actions[${index}].op must be a non-blank string without NUL bytes, got ${describe(op)}`);
+  }
+  if (op !== 'create' && op !== 'update' && op !== 'write') return null;
+  if (op === 'write') {
+    const content = readOwn(record, 'content');
+    if (typeof content !== 'string') {
+      throw new TypeError(`actions[${index}].content must be a string, got ${describe(content)}`);
+    }
+    return { op, to: assertPathString(readOwn(record, 'to'), `actions[${index}].to`), content };
+  }
+  return {
+    op,
+    from: assertPathString(readOwn(record, 'from'), `actions[${index}].from`),
+    to: assertPathString(readOwn(record, 'to'), `actions[${index}].to`),
+  };
+}
+
 export async function exists(path) {
+  if (!isUsablePath(path)) return false;
   try { await stat(path); return true; } catch { return false; }
 }
 
 export async function skillVersion(dir) {
+  if (!isUsablePath(dir)) return null;
   try {
     const text = await readFile(join(dir, 'SKILL.md'), 'utf8');
     return text.match(/^\s*version:\s*"?([\w.-]+)"?\s*$/m)?.[1] ?? null;
@@ -59,12 +263,24 @@ async function planFile(from, to, { update, owned }) {
 }
 
 // Deprecated --workspace-skill plan: everything it writes is inside the repository.
-export async function plan({ target, harnesses, update, candidates }) {
+export async function plan(options) {
+  const record = assertPlainObject(options, 'plan options');
+  const target = assertPathString(readOwn(record, 'target'), 'target');
+  const harnesses = assertDenseList(readOwn(record, 'harnesses'), 'harnesses').map((harness, index) => {
+    if (typeof harness !== 'string' || isBlankOrNul(harness)) {
+      throw new TypeError(`harnesses[${index}] must be a non-empty string without NUL bytes, got ${describe(harness)}`);
+    }
+    const name = harness.trim();
+    if (!isKnownHarness(name)) throw new TypeError(`unknown harness: ${name}; use claude and/or codex`);
+    return name;
+  });
+  const update = Boolean(readOwn(record, 'update'));
+  const candidates = readOwn(record, 'candidates');
   const actions = [];
   const version = await skillVersion(skillSource);
   const sourceReal = await realpath(skillSource);
   for (const harness of harnesses) {
-    const dest = join(target, harnessDirs[harness]);
+    const dest = join(target, knownHarnessDir(harness));
     if (await exists(dest) && await realpath(dest) === sourceReal) {
       actions.push({ op: 'skip', to: dest, reason: 'this is the source skill' });
     } else {
@@ -92,12 +308,13 @@ export async function plan({ target, harnesses, update, candidates }) {
       actions.push(await planFile(join(templates, file), join(target, IN_REPO_DIR, file), { update: false, owned: false }));
     }
   }
-  if (candidates) actions.push({ op: 'write', to: candidates.file, content: `${JSON.stringify(candidates.table, null, 2)}\n` });
+  if (candidates !== undefined && candidates !== null) actions.push(normalizeCandidates(candidates));
   return { actions };
 }
 
 export async function apply(actions) {
-  for (const action of actions) {
+  const planned = assertDenseList(actions, 'actions').map((action, index) => normalizeAction(action, index)).filter(Boolean);
+  for (const action of planned) {
     if (action.op === 'create' || action.op === 'update') {
       await mkdir(dirname(action.to), { recursive: true });
       await copyFile(action.from, action.to);
@@ -108,8 +325,9 @@ export async function apply(actions) {
   }
 }
 
-async function main() {
+export async function runInstall(argv = process.argv.slice(2)) {
   const { values } = parseArgs({
+    args: argv,
     options: {
       target: { type: 'string' },
       harness: { type: 'string', default: 'claude,codex' },
@@ -123,29 +341,37 @@ async function main() {
       help: { type: 'boolean', default: false },
     },
   });
-  if (values.help || !values.target) {
+  if (values.help) {
     console.log(usage);
-    if (!values.help) process.exitCode = 2;
     return;
   }
-  const target = resolve(values.target);
+  if (values.target === undefined) {
+    console.log(usage);
+    process.exitCode = 2;
+    return;
+  }
+  const targetArg = assertCliString(values.target, '--target');
+  const harnessArg = assertCliString(values.harness, '--harness');
+  const skillRootArg = values['skill-root'] === undefined ? undefined : assertCliString(values['skill-root'], '--skill-root');
+  const routingArg = values.routing === undefined ? undefined : assertCliString(values.routing, '--routing');
+  const target = resolve(targetArg);
   if (!await exists(target) || !(await stat(target)).isDirectory()) throw new Error(`target is not a directory: ${target}`);
-  const harnesses = [...new Set(values.harness.split(',').map((h) => h.trim()).filter(Boolean))];
-  const unknown = harnesses.filter((h) => !harnessDirs[h]);
+  const harnesses = [...new Set(harnessArg.split(',').map((h) => h.trim()).filter(Boolean))];
+  const unknown = harnesses.filter((h) => !isKnownHarness(h));
   if (unknown.length || !harnesses.length) throw new Error(`unknown harness: ${unknown.join(', ') || '(none)'}; use claude and/or codex`);
-  if (values.routing && !values['workspace-skill']) throw new Error('--routing needs --workspace-skill');
+  if (routingArg && !values['workspace-skill']) throw new Error('--routing needs --workspace-skill');
 
   const workspace = values['workspace-skill'];
   const dryRun = values['dry-run'];
-  const skillRoot = resolve(values['skill-root'] ?? homedir());
+  const skillRoot = resolve(skillRootArg ?? homedir());
   const paths = await resolveProjectPaths({ workspace: target });
   let candidates;
-  if (values.routing) {
+  if (routingArg) {
     // Loaded lazily: the runtime is only needed for candidate generation, and the installer may run without it.
     const { applyDeny, buildCandidates, CANDIDATES_FILE, HARNESS_CONFIG, loadHarnessConfig, validateCandidates } = await import('../runtime/harness-config.ts');
     const { loadRouting } = await import('../runtime/routing.ts');
     const config = await loadHarnessConfig(HARNESS_CONFIG);
-    const routing = await loadRouting(resolve(values.routing));
+    const routing = await loadRouting(resolve(routingArg));
     const table = { version: 1, roles: applyDeny(buildCandidates({ config, routing, now: Date.now() }), config.deny), ...(config.fallbackChain && { fallbackChain: config.fallbackChain }) };
     candidates = { file: join(target, CANDIDATES_FILE), table: validateCandidates(table, { routing, deny: config.deny }) };
   }
@@ -188,6 +414,10 @@ async function main() {
   }
 }
 
+export function formatInstallError(error) {
+  return errorMessage(error);
+}
+
 if (isEntry(import.meta.url)) {
-  main().catch((error) => { console.error(`install: ${error.message}`); process.exitCode = 1; });
+  runInstall().catch((error) => { console.error(`install: ${formatInstallError(error)}`); process.exitCode = 1; });
 }
