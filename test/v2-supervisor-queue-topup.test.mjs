@@ -129,6 +129,60 @@ test('formatQueueStatus returns undefined when queuedRtGoCount >= idleLanes or n
   }
 });
 
+test('formatQueueStatus prefers promote/split, allows hold, and curbs low-ROI create when autoCreate is true', () => {
+  const text = formatQueueStatus({
+    fingerprint: 'fp',
+    allLanesIdle: true,
+    idleLanes: 3,
+    goCount: 0,
+    queuedRtGoCount: 0,
+    queueEmpty: true,
+    autoCreate: true,
+    createDisabledProjects: [],
+    activeLanes: [],
+    candidates: [],
+    stalledLanes: [],
+  });
+  assert.ok(text);
+  assert.match(text, /The ss:go queue is empty and all 3 lane\(s\) are idle/);
+  assert.match(text, /Prefer `promote` or `split` from real existing backlog candidates first/);
+  assert.match(text, /Use `create` only for genuinely high-ROI work/);
+  assert.match(text, /low-ROI defensive micro-hardening/);
+  assert.match(text, /throwing getters/);
+  assert.match(text, /`hold` instead of inventing work/);
+  assert.doesNotMatch(text, /instead of `hold`/);
+  assert.doesNotMatch(text, /autoCreate: false/);
+});
+
+test('formatQueueStatus tells the supervisor create is disabled when autoCreate is false', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'rt-sup-topup-autocreate-off-'));
+  try {
+    const cfg = defaultProjectConfig({ owner: 'acme', repo: 'widget', checkout: home });
+    cfg.lanes = 2;
+    cfg.autoCreate = false;
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+    await saveState(home, 'acme__widget', emptyState(2));
+
+    const snapshot = await collectSupervisorSnapshot(home, {
+      openForge: async () => mockForge([
+        { number: 21, title: 'Real backlog candidate', body: 'Files: docs/guide.md\n', labels: ['enhancement'], state: 'open' },
+      ]),
+    });
+    assert.equal(snapshot.autoCreate, false);
+    assert.deepEqual(snapshot.createDisabledProjects, ['acme/widget']);
+
+    const text = formatQueueStatus(snapshot);
+    assert.ok(text);
+    assert.match(text, /`create` is disabled for acme\/widget \(autoCreate: false\)/);
+    assert.match(text, /Only `promote` or `split` existing candidates, or `hold` if none remain/);
+    assert.doesNotMatch(text, /Use `create` only for genuinely high-ROI work/);
+    assert.match(text, /#21 \[enhancement\] Real backlog candidate/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('formatQueueStatus caps suggested top-up at 3 new ss:go per wake', () => {
   const text = formatQueueStatus({
     fingerprint: 'fp',

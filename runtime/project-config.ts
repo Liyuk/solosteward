@@ -74,6 +74,8 @@ export type ProjectConfig = {
   maxLaneTokens?: number;
   maxDailyInvocations?: number;
   maxDailyTokens?: number;
+  /** When false, supervisor `create` is refused. Omitted configs default to true. */
+  autoCreate: boolean;
 };
 
 export type GlobalConfig = {
@@ -191,6 +193,7 @@ export function defaultProjectConfig(): ProjectConfig {
     cycleMs: DEFAULT_CYCLE_MS,
     maxFixRounds: DEFAULT_FIX_ROUNDS,
     askTimeout: DEFAULT_ASK_TIMEOUT,
+    autoCreate: true,
   };
 }
 
@@ -549,6 +552,8 @@ export function projectConfigFromDocument(value: Yaml): ProjectConfig {
       config[key] = Math.floor(raw);
     }
   }
+  const autoCreate = ownYaml(root, 'autoCreate');
+  config.autoCreate = autoCreate === false ? false : true;
   return config;
 }
 
@@ -757,6 +762,7 @@ export function formatProjectConfig(config: ProjectConfig): string {
   formatStringList(lines, 'sensitivePaths', readOwn(config, 'sensitivePaths'));
   formatStringList(lines, 'requiredChecks', readOwn(config, 'requiredChecks'));
   lines.push(`pinAfterMerge: ${readOwn(config, 'pinAfterMerge') === true ? 'true' : 'false'}`);
+  lines.push(`autoCreate: ${readOwn(config, 'autoCreate') === false ? 'false' : 'true'}`);
   for (const key of ['implementTimeoutSec', 'fixTimeoutSec', 'reviewTimeoutSec', 'maxLaneInvocations', 'maxLaneTokens', 'maxDailyInvocations', 'maxDailyTokens'] as const) {
     const val = readOwn(config, key);
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) lines.push(`${key}: ${Math.floor(val)}`);

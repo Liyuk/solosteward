@@ -1305,3 +1305,34 @@ test('document readers and fallback chains tolerate Symbol and null-prototype in
   assert.equal(chain[0].command, HARNESS_PRESETS.claude);
   assert.equal(clampLanes(Symbol('lanes')), DEFAULT_LANES);
 });
+
+test('autoCreate defaults to true when omitted and round-trips explicit false', () => {
+  assert.equal(defaultProjectConfig().autoCreate, true);
+
+  const omitted = projectConfigFromDocument(parseConfigDocument('checkCommand: npm test\nlanes: 2\n'));
+  assert.equal(omitted.autoCreate, true);
+
+  const enabled = projectConfigFromDocument(parseConfigDocument('autoCreate: true\n'));
+  assert.equal(enabled.autoCreate, true);
+
+  const disabled = projectConfigFromDocument(parseConfigDocument('autoCreate: false\n'));
+  assert.equal(disabled.autoCreate, false);
+
+  const invalid = projectConfigFromDocument(parseConfigDocument('autoCreate: maybe\n'));
+  assert.equal(invalid.autoCreate, true);
+
+  const inherited = Object.create({ autoCreate: false });
+  inherited.checkCommand = 'npm test';
+  assert.equal(projectConfigFromDocument(inherited).autoCreate, true);
+
+  const original = defaultProjectConfig();
+  original.autoCreate = false;
+  const yaml = formatProjectConfig(original);
+  assert.match(yaml, /^autoCreate: false$/m);
+  const roundTripped = projectConfigFromDocument(parseConfigDocument(yaml));
+  assert.equal(roundTripped.autoCreate, false);
+
+  original.autoCreate = true;
+  assert.match(formatProjectConfig(original), /^autoCreate: true$/m);
+  assert.equal(projectConfigFromDocument(parseConfigDocument(formatProjectConfig(original))).autoCreate, true);
+});

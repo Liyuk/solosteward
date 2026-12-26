@@ -633,3 +633,52 @@ test('close guards invalid issues, reasons, forge payloads, lanes, and now()', a
     assert.equal(listThrow.skippedCloses?.[0].issue, 48);
   });
 });
+
+test('executeSupervisorActions skips create when autoCreate is false and still allows promote and split', async () => {
+  await withHome(async (home) => {
+    const cfg = defaultProjectConfig();
+    cfg.autoCreate = false;
+    await writeProjectConfig(home, cfg);
+    await addProject(home, { slug: 'acme__widget', owner: 'acme', repo: 'widget', checkout: home });
+
+    const created = [];
+    const labeled = [];
+    const issues = [
+      { number: 11, title: 'Existing candidate', body: 'Files: docs/guide.md\n', labels: ['enhancement'], state: 'open' },
+      { number: 12, title: 'Parent requirement', body: 'Files: runtime/a.ts\n', labels: ['ss:requirement'], state: 'open' },
+    ];
+    const forge = baseForge({
+      async listIssues() { return issues; },
+      async createIssue(input) {
+        created.push(input.title);
+        const number = 80 + created.length;
+        issues.push({ number, title: input.title, body: input.body, labels: input.labels ?? ['ss:go'], state: 'open' });
+        return { number };
+      },
+      async addLabels(issue, labels) { labeled.push({ issue, labels }); },
+    });
+
+    const notes = [];
+    const blocked = await executeSupervisorActions(
+      [{ type: 'create', title: 'Invented hardening', body: 'Guard every getter', files: ['a.ts'] }],
+      { home, onNote: (line) => { notes.push(line); }, openForge: async () => forge },
+    );
+    assert.equal(created.length, 0);
+    assert.match(blocked.skippedActions?.[0].reason ?? '', /create skipped: autoCreate is disabled/);
+    assert.deepEqual(notes, ['create skipped: autoCreate is disabled']);
+
+    const promoted = await executeSupervisorActions(
+      [{ type: 'promote', issue: 11 }],
+      { home, openForge: async () => forge },
+    );
+    assert.equal(promoted.skippedActions, undefined);
+    assert.deepEqual(labeled, [{ issue: 11, labels: ['ss:go'] }]);
+
+    const split = await executeSupervisorActions(
+      [{ type: 'split', issue: 12, children: [{ title: 'Child from parent', body: 'Part 1', files: ['runtime/a.ts'] }] }],
+      { home, openForge: async () => forge },
+    );
+    assert.equal(split.skippedActions, undefined);
+    assert.deepEqual(created, ['Child from parent']);
+  });
+});

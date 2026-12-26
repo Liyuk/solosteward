@@ -9,22 +9,23 @@ pinAfterMerge: true
 implementTimeoutSec: 1800
 maxDailyInvocations: 300
 maxDailyTokens: 20000000
-fallbackModel: radius/gemini-helium
-escalationModel: google-ai-ultra/gemini-4-neon
+fallbackModel: xai/grok-4.7
+escalationModel: xai/grok-4.7
+autoCreate: false
 roles:
   implementer:
     harness: pi
-    model: google-ai-ultra/gemini-helium
+    model: xai/grok-4.7
     effort: medium
   reviewer:
     harness: pi
-    model: google-ai-ultra/gemini-helium
+    model: xai/grok-4.7
     effort: medium
   fixer:
     harness: pi
-    model: google-ai-ultra/gemini-helium
+    model: xai/grok-4.7
     effort: medium
   splitter:
     harness: pi
-    model: google-ai-ultra/gemini-helium
+    model: xai/grok-4.7
     effort: medium

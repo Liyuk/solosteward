@@ -478,6 +478,17 @@ export async function executeSupervisorActions(
   };
 }
 
+async function projectAutoCreateEnabled(project: ProjectRecord): Promise<boolean> {
+  const checkout = readOwn(project, 'checkout');
+  if (typeof checkout !== 'string' || checkout.includes('\0')) return true;
+  try {
+    const config = await loadProjectConfig(checkout);
+    return readOwn(config, 'autoCreate') !== false;
+  } catch {
+    return true;
+  }
+}
+
 async function applyCreate(
   home: string,
   action: object,
@@ -505,13 +516,22 @@ async function applyCreate(
     onNote: input.onNote,
   });
   if (!resolved.projects.length) return { created: 0, skippedReason: resolved.skippedReason };
+  const allowedProjects: ProjectRecord[] = [];
+  for (const project of resolved.projects) {
+    if (await projectAutoCreateEnabled(project)) allowedProjects.push(project);
+  }
+  if (!allowedProjects.length) {
+    const reason = 'create skipped: autoCreate is disabled';
+    await noteSkip(home, reason, input);
+    return { created: 0, skippedReason: reason };
+  }
   const opener = forgeOpener(home, input);
   let openedAny = false;
   let lastForgeError: unknown;
   let sawValidList = false;
   let sawMalformedList = false;
   let lastListError: unknown;
-  for (const project of resolved.projects) {
+  for (const project of allowedProjects) {
     const opened = await openProjectForge(opener, project);
     if (!opened.forge) {
       lastForgeError = opened.error;
