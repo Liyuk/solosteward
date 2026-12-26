@@ -335,6 +335,7 @@ export async function collectSupervisorSnapshot(
   const stalledLanes: StalledLane[] = [];
   const projectFingerprints: unknown[] = [];
   const queueSnapshots: Array<{ slug: string; snapshot: QueueSnapshot }> = [];
+  const createDisabledProjects: string[] = [];
 
   for (const project of projects) {
     let config;
@@ -342,6 +343,9 @@ export async function collectSupervisorSnapshot(
       config = await loadProjectConfig(project.checkout);
     } catch {
       config = undefined;
+    }
+    if (isRecord(config) && readOwn(config, 'autoCreate') === false) {
+      createDisabledProjects.push(`${project.owner}/${project.repo}`);
     }
     const state = await loadState(home, project.slug, config);
     const lanes = Array.isArray(state?.lanes) ? state.lanes : [];
@@ -619,6 +623,8 @@ export async function collectSupervisorSnapshot(
     closedIssueTitles,
     activePrs: [...activePrs].sort((a, b) => a - b),
     openBlockers,
+    autoCreate: createDisabledProjects.length === 0 || createDisabledProjects.length < projects.length,
+    createDisabledProjects,
   };
 }
 
@@ -656,9 +662,21 @@ export function formatQueueStatus(snapshot: SupervisorSnapshot | null | undefine
   const activeLanes = Array.isArray(readOwn(snapshot, 'activeLanes')) ? readOwn(snapshot, 'activeLanes') as unknown[] : [];
   const candidates = Array.isArray(readOwn(snapshot, 'candidates')) ? readOwn(snapshot, 'candidates') as unknown[] : [];
 
+  const disabledProjects = stringList(readOwn(snapshot, 'createDisabledProjects'));
+  const createFullyDisabled = readOwn(snapshot, 'autoCreate') === false
+    || (disabledProjects.length > 0 && readOwn(snapshot, 'autoCreate') !== true);
+  const disabledLabel = disabledProjects.length ? disabledProjects.join(', ') : 'this project';
+  const fillCap = `up to ${targetNew} new ss:go issue(s) (cap ${MAX_NEW_GO_PER_WAKE} per wake)`;
+  const highRoiGuidance = 'Prefer `promote` or `split` from real existing backlog candidates first. Use `create` only for genuinely high-ROI work (real reproducible bugs, concrete CI/reliability/security failures, or explicitly requested features/gaps). Do not proactively `create` low-ROI defensive micro-hardening (synthetic throwing getters, sparse arrays, `Object.create(null)`, `Symbol` inputs, `Object.prototype` inherited-property micro-guards, or pure churn refactors) unless requested. If no high-ROI work remains, `hold` instead of inventing work to fill idle lanes.';
+  const disabledGuidance = `\`create\` is disabled for ${disabledLabel} (autoCreate: false). Only \`promote\` or \`split\` existing candidates, or \`hold\` if none remain.`;
+  const mixedGuidance = `\`create\` is disabled for ${disabledLabel} (autoCreate: false). For those projects, only \`promote\` or \`split\` existing candidates, or \`hold\`.`;
+  const fillGuidance = createFullyDisabled
+    ? `Fill ${fillCap} using \`promote\` or \`split\` from existing candidates. ${disabledGuidance}`
+    : `Fill ${fillCap}. ${highRoiGuidance}${disabledProjects.length ? ` ${mixedGuidance}` : ''}`;
+
   const header = allLanesIdle && queuedRtGoCount === 0
-    ? `The ss:go queue is empty and all ${idleLanes} lane(s) are idle. Top up with up to ${targetNew} new ss:go issue(s) (cap ${MAX_NEW_GO_PER_WAKE} per wake) using \`split\`, \`promote\`, or \`create\` instead of \`hold\`.`
-    : `${idleLanes} idle lane(s) outnumber ${queuedRtGoCount} queued ss:go issue(s). Top up with up to ${targetNew} new ss:go issue(s) (cap ${MAX_NEW_GO_PER_WAKE} per wake) using \`split\`, \`promote\`, or \`create\`, preferring issues whose Files: do not overlap with active lanes.`;
+    ? `The ss:go queue is empty and all ${idleLanes} lane(s) are idle. ${fillGuidance}`
+    : `${idleLanes} idle lane(s) outnumber ${queuedRtGoCount} queued ss:go issue(s). ${fillGuidance} Prefer issues whose Files: do not overlap with active lanes.`;
 
   const lines = [header];
   if (activeLanes.length) {

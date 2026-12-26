@@ -281,6 +281,8 @@ function emptySnapshot(): SupervisorSnapshot {
     activeLanes: [],
     candidates: [],
     stalledLanes: [],
+    autoCreate: true,
+    createDisabledProjects: [],
   };
 }
 

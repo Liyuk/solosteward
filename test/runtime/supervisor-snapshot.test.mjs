@@ -427,7 +427,7 @@ test('formatActiveLaneNextCheck and formatQueueStatus tolerate malformed lane an
   assert.equal(typeof text, 'string');
   assert.equal(text.includes('NaN'), false);
   assert.equal(text.includes('Infinity'), false);
-  assert.equal(text.includes('Symbol'), false);
+  assert.equal(text.includes('Symbol('), false);
   assert.match(text, /The ss:go queue is empty and all 1 lane\(s\) are idle/);
   assert.match(text, /inspect stall \(1m\)/);
   assert.match(text, /acme\/widget 1: #10 Busy \| Files: a\.ts/);

@@ -136,6 +136,10 @@ export type SupervisorSnapshot = {
   closedIssueTitles?: Record<number, string>;
   activePrs?: number[];
   openBlockers?: OpenBlockerInfo[];
+  /** False when every bound project has `autoCreate: false`. Omitted snapshots default to true. */
+  autoCreate?: boolean;
+  /** Repos whose `.solosteward.yml` set `autoCreate: false`. */
+  createDisabledProjects?: string[];
 };
 
 export type MemoryCompactionContext = {
