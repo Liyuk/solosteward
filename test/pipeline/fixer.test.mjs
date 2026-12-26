@@ -1117,3 +1117,330 @@ test('reviewer falls back to DEFAULT_IMPLEMENTER_ATTEMPTS for zero, negative, an
     assert.equal(openInbox(layout.workspace).row(`review:fail:${OLD_HEAD}:1`).body.status, 'error');
   }
 });
+
+function throwingGet(target, key) {
+  Object.defineProperty(target, key, {
+    configurable: true,
+    enumerable: true,
+    get() { throw new TypeError(`throwing ${key}`); },
+  });
+  return target;
+}
+
+function edgeFixer(t, issueNumber) {
+  const layout = pinLayout(t);
+  const worktree = join(layout.workspace, 'wt', String(issueNumber));
+  mkdirSync(worktree, { recursive: true });
+  const calls = { find: 0, list: 0, issue: 0, log: [], checkout: 0, push: 0, run: 0 };
+  const settings = {
+    ...SETTINGS,
+    roles: {
+      ...SETTINGS.roles,
+      fixer: { mode: 'native' },
+      reviewer: { mode: 'native' },
+    },
+  };
+  const ctx = guardCtx(layout, {
+    settings,
+    forge: {
+      findPullRequestForBranch: async () => { calls.find += 1; return { number: 1, headSha: OLD_HEAD }; },
+      listCheckRuns: async () => {
+        calls.list += 1;
+        return [{ name: 'check', status: 'completed', conclusion: 'failure', runId: '55' }];
+      },
+      getIssue: async () => { calls.issue += 1; return { number: issueNumber, body: 'Test', labels: [] }; },
+      getFailedCheckLog: async (runId) => { calls.log.push(runId); return 'AssertionError: red'; },
+      addComment: async () => {},
+      addLabels: async () => {},
+    },
+    git: {
+      ensureWorktree: async () => worktree,
+      checkoutHead: async () => { calls.checkout += 1; },
+      pushBranch: async () => { calls.push += 1; },
+    },
+    native: {
+      run: async () => {
+        calls.run += 1;
+        return roleResult({ runId: 'edge-run', head: NEW_HEAD });
+      },
+    },
+  });
+  return { layout, worktree, calls, ctx, issueNumber, settings };
+}
+
+test('collectFixerRows ignores inherited, throwing, sparse, Symbol, and null-prototype holes', { timeout: 2000 }, () => {
+  const good = { id: 'fixer:run:7:1', kind: 'fixer_run', body: { issue: 7, head: 'abc' } };
+  const nullRow = Object.create(null);
+  nullRow.id = 'fixer:fail:7:2';
+  nullRow.kind = 'fixer_fail';
+  nullRow.body = Object.create(null);
+  nullRow.body.issue = 7;
+  nullRow.body.head = 'def';
+  const inheritedKind = Object.create({ kind: 'fixer_run', id: 'inherited', body: { issue: 7, head: 'nope' } });
+  inheritedKind.id = 'own-id';
+  const inheritedBody = {
+    id: 'fixer:run:7:9',
+    kind: 'fixer_run',
+    body: Object.create({ issue: 7, head: 'nope' }),
+  };
+  const throwing = { id: 'fixer:run:7:3', kind: 'fixer_run' };
+  throwingGet(throwing, 'body');
+  const throwingIssue = { id: 'fixer:run:7:4', kind: 'fixer_run', body: {} };
+  throwingGet(throwingIssue.body, 'issue');
+  throwingGet(throwingIssue.body, 'head');
+  const sparse = [];
+  sparse[1] = throwing;
+  sparse[2] = inheritedKind;
+  sparse[3] = inheritedBody;
+  sparse[5] = Symbol('row');
+  sparse[8] = nullRow;
+  sparse[9] = good;
+  sparse.length = 2 ** 32 - 1;
+
+  assert.deepEqual(collectFixerRows(sparse, 7).map((row) => [row.id, row.kind, row.body.issue, row.body.head]), [
+    ['fixer:fail:7:2', 'fixer_fail', 7, 'def'],
+    ['fixer:run:7:1', 'fixer_run', 7, 'abc'],
+  ]);
+  assert.deepEqual(collectFixerRows(sparse, Symbol('7')), []);
+  assert.deepEqual(collectFixerRows(sparse, Object.create(null)), []);
+  assert.deepEqual(collectFixerRows(Symbol('rows'), 7), []);
+  assert.deepEqual(collectFixerRows(Object.create(null), 7), []);
+});
+
+test('fixer skips inherited ctx fields and does not invoke their throwing getters', async (t) => {
+  const edge = edgeFixer(t, 181);
+  let inheritedReads = 0;
+  const inherited = Object.create({
+    get workspace() { inheritedReads += 1; return edge.layout.workspace; },
+    get forge() { inheritedReads += 1; throw new TypeError('inherited forge'); },
+    get git() { inheritedReads += 1; throw new TypeError('inherited git'); },
+    get settings() { inheritedReads += 1; return edge.settings; },
+    get native() { inheritedReads += 1; return edge.ctx.native; },
+    get spawn() { inheritedReads += 1; return edge.ctx.spawn; },
+    get parentEnv() { inheritedReads += 1; return { LEAK: 'inherited' }; },
+  });
+  assert.equal(await runFixerForRedHead(inherited, 181, edge.worktree), 'skipped');
+  assert.equal(inheritedReads, 0);
+  assert.equal(edge.calls.find, 0);
+
+  const nullCtx = Object.create(null);
+  nullCtx.workspace = edge.layout.workspace;
+  nullCtx.settings = edge.settings;
+  nullCtx.forge = edge.ctx.forge;
+  nullCtx.git = edge.ctx.git;
+  nullCtx.spawn = edge.ctx.spawn;
+  nullCtx.native = edge.ctx.native;
+  assert.equal(await runFixerForRedHead(nullCtx, 181, edge.worktree), 'fixed');
+  assert.equal(edge.calls.run, 1);
+});
+
+test('fixer does not throw on throwing ctx, forge, git, settings, or limit getters', async (t) => {
+  const edge = edgeFixer(t, 182);
+  for (const key of ['workspace', 'forge', 'git', 'settings', 'native', 'spawn']) {
+    const hostile = { ...edge.ctx };
+    throwingGet(hostile, key);
+    assert.equal(await runFixerForRedHead(hostile, edge.issueNumber, edge.worktree), 'skipped');
+  }
+  const limits = { ...SETTINGS.limits };
+  throwingGet(limits, 'cycleDeadlineMs');
+  const settings = { ...edge.settings, limits };
+  throwingGet(settings, 'limits');
+  assert.equal(await runFixerForRedHead({ ...edge.ctx, settings }, edge.issueNumber, edge.worktree), 'skipped');
+  assert.equal(edge.calls.find, 2);
+  assert.equal(edge.calls.run, 0);
+
+  const parentEnv = {};
+  throwingGet(parentEnv, 'PATH');
+  const withParent = { ...edge.ctx, parentEnv };
+  assert.equal(edge.calls.find, 2);
+  assert.equal(edge.calls.run, 0);
+  throwingGet(withParent, 'parentEnv');
+  assert.equal(await runFixerForRedHead(withParent, edge.issueNumber, edge.worktree), 'fixed');
+  assert.equal(edge.calls.run, 1);
+});
+
+test('fixer rejects Symbol, null-prototype, and non-function inputs before side effects', async (t) => {
+  const edge = edgeFixer(t, 183);
+  for (const issueNumber of [Symbol('183'), Object.create(null)]) {
+    assert.equal(await runFixerForRedHead(edge.ctx, issueNumber, edge.worktree), 'skipped');
+  }
+  for (const worktree of [Symbol('wt'), Object.create(null), `ok\0${edge.worktree}`]) {
+    assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, worktree), 'skipped');
+  }
+  assert.equal(edge.calls.find, 0);
+
+  for (const key of ['findPullRequestForBranch', 'listCheckRuns', 'getIssue', 'getFailedCheckLog']) {
+    const forge = { ...edge.ctx.forge, [key]: 'nope' };
+    if (key === 'getFailedCheckLog') {
+      assert.equal(await runFixerForRedHead({ ...edge.ctx, forge }, edge.issueNumber, edge.worktree), 'fixed');
+    } else {
+      assert.equal(await runFixerForRedHead({ ...edge.ctx, forge }, edge.issueNumber, edge.worktree), 'skipped');
+    }
+    throwingGet(forge, key);
+    if (key === 'getFailedCheckLog') {
+      assert.equal(await runFixerForRedHead({ ...edge.ctx, forge }, edge.issueNumber, edge.worktree), 'fixed');
+    } else {
+      assert.equal(await runFixerForRedHead({ ...edge.ctx, forge }, edge.issueNumber, edge.worktree), 'skipped');
+    }
+  }
+  const git = { ...edge.ctx.git, checkoutHead: null };
+  assert.equal(await runFixerForRedHead({ ...edge.ctx, git }, edge.issueNumber, edge.worktree), 'skipped');
+  throwingGet(git, 'checkoutHead');
+  assert.equal(await runFixerForRedHead({ ...edge.ctx, git }, edge.issueNumber, edge.worktree), 'skipped');
+  const pushGit = { ...edge.ctx.git };
+  throwingGet(pushGit, 'pushBranch');
+  const pushed = edge.calls.push;
+  assert.equal(await runFixerForRedHead({ ...edge.ctx, git: pushGit }, edge.issueNumber, edge.worktree), 'fixed');
+  assert.equal(edge.calls.push, pushed);
+});
+
+test('fixer ignores inherited, throwing, Symbol, and null-prototype pull request heads', async (t) => {
+  const edge = edgeFixer(t, 184);
+  const badResults = [
+    null,
+    Symbol('pr'),
+    Object.create({ headSha: OLD_HEAD }),
+    { headSha: Symbol('sha') },
+    { headSha: Object.create(null) },
+    { headSha: ` ${OLD_HEAD}\0` },
+    throwingGet({ number: 1 }, 'headSha'),
+  ];
+  for (const result of badResults) {
+    edge.ctx.forge.findPullRequestForBranch = async () => result;
+    assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'skipped');
+  }
+  assert.equal(edge.calls.list, 0);
+  const ok = Object.create(null);
+  ok.headSha = `  ${OLD_HEAD}  `;
+  edge.ctx.forge.findPullRequestForBranch = async () => ok;
+  edge.ctx.forge.listCheckRuns = async () => { edge.calls.list += 1; return []; };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'skipped');
+  assert.equal(edge.calls.list, 1);
+});
+
+test('fixer walks only own check indexes and ignores inherited, throwing, Symbol, and null-prototype fields', { timeout: 2000 }, async (t) => {
+  const edge = edgeFixer(t, 185);
+  const inherited = Object.create({ name: 'check', status: 'completed', conclusion: 'failure', runId: 'inherited' });
+  const throwing = {};
+  throwingGet(throwing, 'name');
+  throwingGet(throwing, 'conclusion');
+  const symbolCheck = {
+    name: Symbol('check'),
+    status: Symbol('completed'),
+    conclusion: Symbol('failure'),
+    runId: Symbol('id'),
+  };
+  const nullValues = {
+    name: Object.create(null),
+    status: Object.create(null),
+    conclusion: Object.create(null),
+    runId: Object.create(null),
+  };
+  edge.ctx.forge.listCheckRuns = async () => {
+    edge.calls.list += 1;
+    return [null, inherited, throwing, symbolCheck, nullValues, Object.create(null), Symbol('check')];
+  };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'skipped');
+  assert.equal(edge.calls.run, 0);
+  assert.deepEqual(edge.calls.log, []);
+  edge.ctx.forge.listCheckRuns = async () => [{ name: 'check', status: 'completed', conclusion: 'failure', runId: 'bad\0id' }];
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'fixed');
+  assert.deepEqual(edge.calls.log, []);
+
+  const sparse = [];
+  sparse[4] = { name: 'check', status: 'completed', conclusion: 'failure', runId: '55' };
+  const nullProto = Object.create(null);
+  nullProto.name = 'check';
+  nullProto.status = 'completed';
+  nullProto.conclusion = 'timed_out';
+  nullProto.runId = 'np-1';
+  sparse[8] = nullProto;
+  sparse.length = 2 ** 32 - 1;
+  edge.ctx.forge.listCheckRuns = async () => sparse;
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'fixed');
+  assert.equal(edge.calls.run, 2);
+  assert.deepEqual(edge.calls.log, ['55', 'np-1']);
+});
+
+test('fixer falls back on unreadable acceptanceRounds and skips hostile timeout or maxTurns', async (t) => {
+  const edge = edgeFixer(t, 186);
+  const limits = Object.create({ acceptanceRounds: 1, cycleDeadlineMs: 50, maxTurns: 1 });
+  for (const [key, value] of Object.entries(SETTINGS.limits)) {
+    if (key !== 'acceptanceRounds') limits[key] = value;
+  }
+  edge.ctx.settings = { ...edge.settings, limits };
+  edge.ctx.native = {
+    run: async () => {
+      edge.calls.run += 1;
+      return roleResult({ status: 'error', head: null, runId: 'cap-fallback' });
+    },
+  };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'failed');
+  assert.equal(openInbox(edge.layout.workspace).row(`block:fixer:${edge.issueNumber}`), undefined);
+
+  const throwingRounds = { ...SETTINGS.limits };
+  throwingGet(throwingRounds, 'acceptanceRounds');
+  edge.ctx.settings = { ...edge.settings, limits: throwingRounds };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'failed');
+  assert.equal(openInbox(edge.layout.workspace).row(`block:fixer:${edge.issueNumber}`), undefined);
+
+  edge.ctx.native = { run: async () => { edge.calls.run += 1; return roleResult(); } };
+  const before = edge.calls.checkout;
+  for (const cycleDeadlineMs of [Symbol('ms'), Object.create(null), Number.NaN, 0, Number.POSITIVE_INFINITY]) {
+    edge.ctx.settings = { ...edge.settings, limits: { ...SETTINGS.limits, cycleDeadlineMs } };
+    assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'skipped');
+  }
+  const hostileLimits = { ...SETTINGS.limits };
+  throwingGet(hostileLimits, 'maxTurns');
+  edge.ctx.settings = { ...edge.settings, limits: hostileLimits };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'skipped');
+  const inheritedLimits = Object.create({ maxTurns: 4, cycleDeadlineMs: 1000 });
+  Object.assign(inheritedLimits, { ...SETTINGS.limits, maxTurns: undefined });
+  delete inheritedLimits.maxTurns;
+  edge.ctx.settings = { ...edge.settings, limits: inheritedLimits };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'skipped');
+  assert.equal(edge.calls.checkout, before);
+});
+
+test('fixer treats inherited, throwing, Symbol, and null-prototype adapter results as data, not crashes', async (t) => {
+  const edge = edgeFixer(t, 187);
+  edge.ctx.settings = {
+    ...edge.settings,
+    limits: { ...edge.settings.limits, acceptanceRounds: 10 },
+  };
+  edge.ctx.native = {
+    run: async () => Object.create({ status: 'ok', head: NEW_HEAD, runId: 'inherited-run', usage: { input: 9, output: 9, parseOk: true } }),
+  };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'failed');
+  assert.equal(edge.calls.push, 0);
+  assert.equal(openInbox(edge.layout.workspace).row(`fixer:fail:${edge.issueNumber}:1`).body.status, 'error');
+
+  const throwing = { status: 'ok', runId: 'throw-head' };
+  throwingGet(throwing, 'head');
+  throwingGet(throwing, 'usage');
+  edge.ctx.native = { run: async () => throwing };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'fixed');
+  const thrownRow = openInbox(edge.layout.workspace).row(`fixer:run:${edge.issueNumber}:2`);
+  assert.equal(thrownRow.body.head, null);
+  assert.equal(thrownRow.body.usage, null);
+  assert.equal(edge.calls.push, 0);
+
+  edge.ctx.native = { run: async () => Symbol('result') };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'failed');
+
+  const ok = Object.create(null);
+  ok.status = 'ok';
+  ok.head = `  ${NEW_HEAD}  `;
+  ok.runId = 'null-run';
+  ok.usage = Object.create(null);
+  ok.usage.input = 1;
+  ok.usage.output = 2;
+  ok.usage.parseOk = true;
+  edge.ctx.native = { run: async () => ok };
+  assert.equal(await runFixerForRedHead(edge.ctx, edge.issueNumber, edge.worktree), 'fixed');
+  const row = openInbox(edge.layout.workspace).row(`fixer:run:${edge.issueNumber}:4`);
+  assert.equal(row.body.head, NEW_HEAD);
+  assert.equal(row.body.runId, 'null-run');
+  assert.equal(row.body.usage.input, 1);
+  assert.equal(edge.calls.push, 1);
+});
