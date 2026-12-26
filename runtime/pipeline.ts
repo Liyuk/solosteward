@@ -11,6 +11,9 @@ import { doctor } from './pipeline/doctor.ts';
 import { runImplementerPullRequest } from './pipeline/pr-implement.ts';
 import { ConfigRefusal, CONFIG_REFUSAL, type RoleName, type RunContext } from './pipeline/types.ts';
 import { formatPollCycleLine, readWeeklyUsage, syncUsagePauseJournal, usageShouldPause } from './pipeline/usage.ts';
+import { deepFreeze, denseItems, isHost, nestedOwn, readOwn, readPollStats, selectClaimIssueNumber, usageReadContext, validDate, writeLine } from './pipeline/guard.ts';
+
+export { selectClaimIssueNumber } from './pipeline/guard.ts';
 
 export {
   CONFIG_REFUSAL,
@@ -62,7 +65,7 @@ export {
   validateRoleResult,
 } from './pipeline/adapter.ts';
 
-const ROLE_RESULT_SCHEMA = {
+const ROLE_RESULT_SCHEMA = deepFreeze({
   type: 'object',
   required: ['runId', 'status', 'verdict', 'head', 'artifacts', 'evidence', 'usage'],
   properties: {
@@ -78,21 +81,12 @@ const ROLE_RESULT_SCHEMA = {
       properties: { input: { type: 'number' }, output: { type: 'number' }, parseOk: { type: 'boolean' } },
     }] },
   },
-};
+});
 
 export const roleResultSchema = () => ROLE_RESULT_SCHEMA;
 
 function isSchemaRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function readOwn(record: object, key: string): unknown {
-  try {
-    if (!Object.hasOwn(record, key)) return undefined;
-    return (record as Record<string, unknown>)[key];
-  } catch {
-    return undefined;
-  }
 }
 
 function ownKeys(record: object): string[] {
@@ -141,13 +135,25 @@ function formatEnumValue(value: unknown): string {
 
 function schemaTypeText(node: unknown, seen: WeakSet<object> = new WeakSet()): string {
   if (!isSchemaRecord(node) && !Array.isArray(node)) return 'unknown';
-  if (seen.has(node)) return 'unknown';
-  seen.add(node);
+  try {
+    if (seen.has(node)) return 'unknown';
+    seen.add(node);
+  } catch {
+    return 'unknown';
+  }
   try {
     const enumerated = readOwn(node, 'enum');
-    if (Array.isArray(enumerated)) return enumerated.map((value) => formatEnumValue(value)).join(' | ');
+    if (Array.isArray(enumerated)) {
+      const items = denseItems(enumerated);
+      if (!items) return 'unknown';
+      return items.map((value) => formatEnumValue(value)).join(' | ');
+    }
     const anyOf = readOwn(node, 'anyOf');
-    if (Array.isArray(anyOf)) return anyOf.map((branch) => schemaTypeText(branch, seen)).join(' | ');
+    if (Array.isArray(anyOf)) {
+      const branches = denseItems(anyOf);
+      if (!branches) return 'unknown';
+      return branches.map((branch) => schemaTypeText(branch, seen)).join(' | ');
+    }
     const type = readOwn(node, 'type');
     if (type === 'array') {
       const items = readOwn(node, 'items');
@@ -160,15 +166,24 @@ function schemaTypeText(node: unknown, seen: WeakSet<object> = new WeakSet()): s
     }
     return typeof type === 'string' ? type : 'unknown';
   } finally {
-    seen.delete(node);
+    try {
+      seen.delete(node);
+    } catch {
+      // A hostile WeakSet must not escape schema rendering.
+    }
   }
 }
 
 function contractKeys(schema: unknown, props: Record<string, unknown>): string[] {
   const required = isSchemaRecord(schema) ? readOwn(schema, 'required') : undefined;
-  if (!Array.isArray(required) || required.length === 0) return ownKeys(props);
-  if (!required.every((key) => typeof key === 'string' && key.length > 0)) return ownKeys(props);
-  return required;
+  const items = denseItems(required);
+  if (!items || items.length === 0) return ownKeys(props);
+  const keys: string[] = [];
+  for (const key of items) {
+    if (typeof key !== 'string' || key.length === 0) return ownKeys(props);
+    keys.push(key);
+  }
+  return keys;
 }
 
 export function roleResultContract(schema: unknown = ROLE_RESULT_SCHEMA): string {
@@ -195,52 +210,24 @@ const WRITER_TASK = [
   'Then reply with only the RoleResult JSON. Set status to "ok" and set head to the output of `git rev-parse HEAD`.',
 ].join('\n');
 
-export const ROLE_PROMPTS: Record<RoleName, string> = {
+export const ROLE_PROMPTS: Record<RoleName, string> = Object.freeze(Object.assign(Object.create(null), {
   implementer: `You are the implementer for SoloSteward.\n${WRITER_TASK}\n${ROLE_RESULT_CONTRACT}`,
   reviewer: `You are the reviewer for SoloSteward.\n${ROLE_RESULT_CONTRACT}`,
   fixer: `You are the fixer for SoloSteward.\n${WRITER_TASK}\n${ROLE_RESULT_CONTRACT}`,
-};
-
-function readField(record: object, key: string): unknown {
-  try {
-    return (record as Record<string, unknown>)[key];
-  } catch {
-    return undefined;
-  }
-}
-
-function nestedGet(root: unknown, ...keys: string[]): unknown {
-  let current = root;
-  for (const key of keys) {
-    if (current == null || (typeof current !== 'object' && typeof current !== 'function')) return undefined;
-    current = readField(current, key);
-  }
-  return current;
-}
+}));
 
 function usablePath(value: unknown): string | null {
   if (typeof value !== 'string' || value.includes('\0') || value.trim() === '') return null;
   return value;
 }
 
-function validDate(value: unknown): Date | null {
-  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) return null;
-  return value;
-}
-
-function writableStdout(value: unknown): { write: (chunk: string) => unknown } | null {
-  if (value == null || (typeof value !== 'object' && typeof value !== 'function')) return null;
-  const write = readField(value, 'write');
-  return typeof write === 'function' ? value as { write: (chunk: string) => unknown } : null;
-}
-
-function pauseThreshold(ctx: RunContext): number {
-  const raw = nestedGet(ctx, 'settings', 'limits', 'usagePausePercent');
+function pauseThreshold(ctx: object): number {
+  const raw = nestedOwn(ctx, 'settings', 'limits', 'usagePausePercent');
   return typeof raw === 'number' ? raw : Number.NaN;
 }
 
-function assignUsagePaused(ctx: RunContext, paused: boolean): void {
-  const current = readField(ctx, 'usagePaused');
+function assignUsagePaused(ctx: object, paused: boolean): void {
+  const current = readOwn(ctx, 'usagePaused');
   if (current != null && typeof current === 'object') {
     try {
       (current as { value: boolean }).value = paused;
@@ -250,110 +237,130 @@ function assignUsagePaused(ctx: RunContext, paused: boolean): void {
     }
   }
   try {
-    ctx.usagePaused = { value: paused };
+    (ctx as { usagePaused?: { value: boolean } }).usagePaused = { value: paused };
   } catch {
     // A sealed context cannot store the pause flag; the cycle can still finish.
   }
 }
 
-function positiveSafeIssue(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-}
-
-function readClaim(row: unknown): { id: string; issue: unknown } | null {
-  if (row == null || typeof row !== 'object') return null;
-  const kind = readOwn(row, 'kind');
-  const id = readOwn(row, 'id');
-  if (kind !== 'claim' || typeof id !== 'string' || id.trim() === '') return null;
-  const body = readOwn(row, 'body');
-  const issue = body != null && typeof body === 'object' ? readOwn(body, 'issue') : undefined;
-  return { id, issue };
-}
-
-export function selectClaimIssueNumber(rows: unknown, applied: (id: string) => unknown): number | null {
-  if (!Array.isArray(rows) || typeof applied !== 'function') return null;
-  for (const row of rows) {
-    const claim = readClaim(row);
-    if (!claim) continue;
-    let isApplied: unknown;
-    try {
-      isApplied = applied(claim.id);
-    } catch {
-      continue;
-    }
-    if (isApplied) continue;
-    if (!positiveSafeIssue(claim.issue)) continue;
-    return claim.issue;
-  }
-  return null;
-}
-
 export async function runLoop(ctx: RunContext): Promise<number> {
+  if (!isHost(ctx)) return CONFIG_REFUSAL;
   try {
     await doctor(ctx);
   } catch (err) {
     if (err instanceof ConfigRefusal) return CONFIG_REFUSAL;
+    if (err instanceof TypeError) return CONFIG_REFUSAL;
     throw err;
   }
 
-  const workspace = usablePath(readField(ctx, 'workspace'));
-  const entryPath = usablePath(readField(ctx, 'entryPath'));
-  const follow = nestedGet(ctx, 'settings', 'upgrade', 'follow');
-  if (follow && workspace && ctx.upgradeHooks && ctx.upgradeForge && entryPath) {
-    const releasesRoot = releasesRootForEntry(entryPath);
-    const pinnedSha = await resolvePinnedSha(entryPath, releasesRoot);
-    const upgradeOutcome = await runUpgradeOneShot({
-      workspace,
-      entryPath,
-      settings: ctx.settings,
-      releasesRoot,
-      pinnedSha,
-      forge: ctx.upgradeForge,
-      hooks: ctx.upgradeHooks,
-    });
+  const workspace = usablePath(readOwn(ctx, 'workspace'));
+  const entryPath = usablePath(readOwn(ctx, 'entryPath'));
+  const follow = nestedOwn(ctx, 'settings', 'upgrade', 'follow');
+  const upgradeHooks = readOwn(ctx, 'upgradeHooks');
+  const upgradeForge = readOwn(ctx, 'upgradeForge');
+  const settings = readOwn(ctx, 'settings');
+  if (follow && workspace && upgradeHooks && upgradeForge && entryPath) {
+    let upgradeOutcome: unknown = 'skipped';
+    try {
+      const releasesRoot = releasesRootForEntry(entryPath);
+      const pinnedSha = await resolvePinnedSha(entryPath, releasesRoot);
+      upgradeOutcome = await runUpgradeOneShot({
+        workspace,
+        entryPath,
+        settings,
+        releasesRoot,
+        pinnedSha,
+        forge: upgradeForge,
+        hooks: upgradeHooks,
+      });
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+    }
     if (upgradeOutcome === 'upgraded') return UPGRADE_RESTART_EXIT;
   }
 
-  const rawPauseAt = readField(ctx, 'usagePauseAt');
+  const rawPauseAt = readOwn(ctx, 'usagePauseAt');
   const pauseAt = validDate(rawPauseAt) ?? new Date();
-  const usageCtx = validDate(rawPauseAt)
-    ? ctx
-    : new Proxy(ctx, {
-        get(target, prop, receiver) {
-          if (prop === 'usagePauseAt') return pauseAt;
-          return Reflect.get(target, prop, receiver);
-        },
-      });
-  const usage = await readWeeklyUsage(usageCtx);
+  const usageCtx = usageReadContext(ctx, pauseAt, rawPauseAt);
+  let usage: Awaited<ReturnType<typeof readWeeklyUsage>>;
+  try {
+    usage = await readWeeklyUsage(usageCtx as RunContext);
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+    usage = { percent: null, windowKey: '0000-W00' };
+  }
   const threshold = pauseThreshold(ctx);
   const paused = usageShouldPause(usage.percent, threshold);
   assignUsagePaused(ctx, paused);
   if (workspace) {
-    syncUsagePauseJournal(workspace, usage.windowKey, paused, usage.percent);
+    try {
+      syncUsagePauseJournal(workspace, usage.windowKey, paused, usage.percent);
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+    }
   }
 
-  const pollStats = await poll(ctx);
-  const out = writableStdout(readField(ctx, 'stdout')) ?? process.stdout;
-  out.write(`${formatPollCycleLine(pauseAt, pollStats.eligibleCount, pollStats.claimedIssue, usage, paused, threshold)}\n`);
-  await maybeWriteHeartbeat(ctx, { at: pauseAt, eligibleCount: pollStats.eligibleCount, claimedIssue: pollStats.claimedIssue, usage, paused });
-
-  if (workspace && ctx.forge && ctx.git && ctx.spawn && ctx.native) {
-    const inbox = openInbox(workspace);
-    let rows: unknown;
-    try {
-      rows = inbox.rows();
-    } catch {
-      rows = null;
-    }
-    const issueNumber = selectClaimIssueNumber(rows, (id) => {
-      try {
-        return inbox.applied(id);
-      } catch {
-        return true;
-      }
+  let pollStats: unknown = null;
+  try {
+    pollStats = await poll(ctx);
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+  }
+  const cycle = readPollStats(pollStats);
+  let line = '';
+  try {
+    line = `${formatPollCycleLine(
+      pauseAt,
+      cycle.eligibleCount as number,
+      cycle.claimedIssue as number | null,
+      usage,
+      paused,
+      threshold,
+    )}\n`;
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+  }
+  if (line) writeLine(readOwn(ctx, 'stdout'), line);
+  try {
+    await maybeWriteHeartbeat(ctx, {
+      at: pauseAt,
+      eligibleCount: cycle.eligibleCount as number,
+      claimedIssue: cycle.claimedIssue as number | null,
+      usage,
+      paused,
     });
-    if (issueNumber != null) {
-      await runImplementerPullRequest(ctx, issueNumber);
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err;
+  }
+
+  const forge = readOwn(ctx, 'forge');
+  const git = readOwn(ctx, 'git');
+  const spawn = readOwn(ctx, 'spawn');
+  const native = readOwn(ctx, 'native');
+  if (workspace && forge && git && spawn && native) {
+    let inbox: ReturnType<typeof openInbox> | null = null;
+    try {
+      inbox = openInbox(workspace);
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+    }
+    if (inbox) {
+      let rows: unknown;
+      try {
+        rows = inbox.rows();
+      } catch {
+        rows = null;
+      }
+      const issueNumber = selectClaimIssueNumber(rows, (id) => {
+        try {
+          return inbox.applied(id);
+        } catch {
+          return true;
+        }
+      });
+      if (issueNumber != null) {
+        await runImplementerPullRequest(ctx, issueNumber);
+      }
     }
   }
 
